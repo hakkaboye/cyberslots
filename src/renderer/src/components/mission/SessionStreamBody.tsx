@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode, type RefObject } from 'react';
+import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode, type RefObject } from 'react';
 
 import { sliceRecentTurns, type TurnSliceResult } from '@shared/turnSlice';
 import type { UnifiedMessage } from '@shared/types';
@@ -94,6 +94,8 @@ export interface SessionStreamBodyProps {
   omittedTurnsOverride?: number | null;
   hasEarlierOverride?: boolean;
   footerOverlay?: ReactNode;
+  /** Quick Zoom 打开期间冻结底层实况卡整份流 props，进入/退出边界各恢复一次渲染，期间零重渲染。 */
+  frozen?: boolean;
   className?: string;
 }
 
@@ -106,7 +108,7 @@ export interface SessionStreamBodyProps {
  * - 支持卡内滚到顶部自动续加载更早轮次与前插锚点零跳变归位；
  * - 注入 `StreamNavigateContext`，使流内文件/变更/链接在点击预览前先切回完整会话。
  */
-export function SessionStreamBody({
+function SessionStreamBodyInner({
   sessionId,
   messages,
   surface,
@@ -378,4 +380,23 @@ export function SessionStreamBody({
   );
 }
 
+function areSessionStreamBodyPropsEqual(
+  prev: Readonly<SessionStreamBodyProps>,
+  next: Readonly<SessionStreamBodyProps>,
+): boolean {
+  // 冻结态（Quick Zoom 覆盖底层实况卡）整份流 props 保持稳定跳过重渲染；进入/退出冻结边界照常渲染一次。
+  if (prev.frozen === true && next.frozen === true && prev.sessionId === next.sessionId && prev.surface === next.surface) {
+    return true;
+  }
+  const prevKeys = Object.keys(prev) as Array<keyof SessionStreamBodyProps>;
+  const nextKeys = Object.keys(next) as Array<keyof SessionStreamBodyProps>;
+  if (prevKeys.length !== nextKeys.length) return false;
+  for (let i = 0; i < prevKeys.length; i += 1) {
+    const key = prevKeys[i]!;
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  return true;
+}
+
+export const SessionStreamBody = memo(SessionStreamBodyInner, areSessionStreamBodyPropsEqual);
 export default SessionStreamBody;

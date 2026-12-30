@@ -55,7 +55,11 @@ import { Ic } from '../components/TurnParts';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useI18nStore, useT } from '../i18n';
-import { resolveEffectiveDshPreset } from '@shared/dshPresets';
+import {
+  filterDshPresetsForContext,
+  resolveEffectiveDshPreset,
+  sanitizeDshPresetForContext,
+} from '@shared/dshPresets';
 import { haptics } from '../services/haptics';
 import {
   buildMobileHostKey,
@@ -607,7 +611,7 @@ export default function HomePage(): JSX.Element {
       .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false, engines: ['dsh'] })
       .then((cat) => {
         const list = cat?.dsh?.presets ?? [];
-        if (Array.isArray(list)) setDshPresets(list);
+        if (Array.isArray(list)) setDshPresets(filterDshPresetsForContext(list, true));
       })
       .catch(() => undefined);
   }, [supportsAgentPreset, dshPresets.length]);
@@ -615,6 +619,15 @@ export default function HomePage(): JSX.Element {
   const dshDefaultPreset = useRemoteStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset);
   const effectiveAgentPreset =
     supportsAgentPreset ? resolveEffectiveDshPreset(dshPresets, agentPreset || dshDefaultPreset) : undefined;
+  // 组头预置新建（project/workspace）属于 work 会话，过滤掉仅限 chat 的预设；
+  // chat 组头保留完整列表。
+  const groupAllowChatPreset = groupNewChatShown?.kind === 'chat';
+  const groupDshPresets = useMemo(
+    () => filterDshPresetsForContext(dshPresets, groupAllowChatPreset),
+    [dshPresets, groupAllowChatPreset],
+  );
+  const groupEffectiveAgentPreset =
+    supportsAgentPreset ? resolveEffectiveDshPreset(groupDshPresets, agentPreset || dshDefaultPreset) : undefined;
   const createSession = async (
     opts: { cwd?: string; workspaceId?: string; worktree?: boolean; agentPreset?: string },
     targetLabel?: string,
@@ -625,9 +638,12 @@ export default function HomePage(): JSX.Element {
     const name = targetLabel || (opts.cwd ? opts.cwd.split(/[\\/]/).filter(Boolean).pop() : undefined);
     setCreatingTarget({ kind, id, name });
     try {
-      // dsh agent preset：未显式传时用新建页已解析的生效值（与附翼显示同源）；
-      // 仅 dsh 且非空才带 → 否则主进程按 settings → roster 默认回退。
-      const preset = opts.agentPreset ?? (supportsAgentPreset ? effectiveAgentPreset : '');
+      // dsh agent preset：未显式传时用目标场景对应的生效值（与附翼显示同源）；
+      // 非 chat 场景统一剥离 chat-only preset。
+      const allowChatPreset = kind === 'chat';
+      const allowedPresets = filterDshPresetsForContext(dshPresets, allowChatPreset);
+      const rawPreset = opts.agentPreset ?? (supportsAgentPreset ? resolveEffectiveDshPreset(allowedPresets, agentPreset || dshDefaultPreset) : '');
+      const preset = sanitizeDshPresetForContext(rawPreset, allowChatPreset) ?? '';
       const { agentPreset: _ignored, ...rest } = opts;
       const r = await client.call<SessionCreateResult>(
         'session.create',
@@ -1253,8 +1269,8 @@ export default function HomePage(): JSX.Element {
         enginesLoading={enginesLoading}
         engineId={engineId}
         onSelectEngine={setEngineId}
-        effectiveAgentPreset={effectiveAgentPreset}
-        dshPresets={dshPresets}
+        effectiveAgentPreset={groupEffectiveAgentPreset}
+        dshPresets={groupDshPresets}
         onSelectPreset={setAgentPreset}
         worktreeOn={worktreeOn}
         onWorktreeToggle={handleWorktreeToggle}

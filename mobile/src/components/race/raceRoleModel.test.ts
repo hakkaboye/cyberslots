@@ -90,7 +90,7 @@ describe('raceRoleModel', () => {
     expect(emptyModelState.effortDisabled).toBe(false);
   });
 
-  it('DSH 附翼按角色分流：builder 为 editable，只读角色为 readonly', () => {
+  it('DSH 附翼按角色分流：builder 为 editable，只读角色不渲染附翼并走角色提示', () => {
     const builder = deriveRaceRoleFieldState({
       role: 'builder',
       value: { engine: 'dsh', modelId: 'deepseek-r1', effort: 'max', agentPreset: 'minimal' },
@@ -101,6 +101,7 @@ describe('raceRoleModel', () => {
     });
     expect(builder.engineShortText).toBe('DSH');
     expect(builder.presetWing).toBe('editable');
+    expect(builder.showRolePresetHint).toBe(false);
     expect(builder.effectivePreset).toBe('minimal');
 
     const racer = deriveRaceRoleFieldState({
@@ -111,7 +112,8 @@ describe('raceRoleModel', () => {
       locale: 'zh',
       showAgentPreset: true,
     });
-    expect(racer.presetWing).toBe('readonly');
+    expect(racer.presetWing).toBe('none');
+    expect(racer.showRolePresetHint).toBe(true);
     expect(racer.effectivePreset).toBe('standard');
   });
 
@@ -126,6 +128,7 @@ describe('raceRoleModel', () => {
       builderPresetEditable: false,
     });
     expect(locked.presetWing).toBe('readonly');
+    expect(locked.showRolePresetHint).toBe(false);
     expect(locked.effectivePreset).toBe('minimal');
   });
 

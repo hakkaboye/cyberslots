@@ -14,6 +14,8 @@ import { join } from 'node:path';
 import type { AppUpdateState } from '@shared/appUpdate';
 import { parseLatestTagRedirect } from '@shared/appUpdate';
 import { IPC } from '@shared/ipc';
+import { isRaceActive } from '@shared/race';
+import type { StarPromptState } from '@shared/starPrompt';
 import {
   APP_UPDATE_REQUEST_TIMEOUT_MS,
   APP_UPDATE_SCOPE,
@@ -21,13 +23,20 @@ import {
   type AppUpdateFetch,
   type AppUpdateFetchResponse,
 } from '../app/appUpdate';
+import { attachStarPromptDomainBus, STAR_PROMPT_SCOPE, StarPromptService } from '../app/starPrompt';
+import { harnessEnabled } from '../devHarness/isolationPolicy';
 import { log } from '../log/logger';
 import { handleIpc as handle } from '../util/ipcHandle';
+import { sendToRenderer } from '../util/ipcSend';
 import type { IpcRegistrar } from './types';
 
-/** 从 package.json 的 `repository.url` 派生 `owner/name`（元数据单一真源，不硬编码仓库地址）。 */
+/** 从 package.json 的 `repository.url` 派生 `owner/name`（元数据单一真源，仅缓存成功结果避免瞬时读盘错误固化）。 */
+let cachedRepo: { appPath: string; repo: string } | undefined;
 function readRepo(): string {
+  let appPath = '';
   try {
+    appPath = app.getAppPath();
+    if (cachedRepo?.appPath === appPath) return cachedRepo.repo;
     const raw = readFileSync(join(app.getAppPath(), 'package.json'), 'utf8');
     const pkg = JSON.parse(raw) as { repository?: unknown };
     const url =
@@ -36,7 +45,9 @@ function readRepo(): string {
         : ((pkg.repository as { url?: unknown } | undefined)?.url ?? '');
     if (typeof url !== 'string') return '';
     const m = /github\.com[/:]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/.exec(url.trim());
-    return m?.[1] ?? '';
+    const repo = m?.[1] ?? '';
+    if (repo) cachedRepo = { appPath, repo };
+    return repo;
   } catch (err) {
     log.warn(APP_UPDATE_SCOPE, 'read repository from package.json failed; update checks disabled', undefined, err);
     return '';
@@ -190,4 +201,111 @@ export const registerAppUpdateIpc: IpcRegistrar = () => {
   // before-quit 可能随后被 QuitConfirmation preventDefault 取消；只有 will-quit
   // 才代表退出确定发生，否则用户点「取消」后自动检查会永久停摆。
   app.on('will-quit', () => service.dispose());
+};
+
+/** 克制 Star 引导状态推送（合并最新帧，遵守渲染层 IPC 发送守卫；loading 窗在完成加载后补推最新态）。 */
+function pushStarPromptState(
+  state: StarPromptState,
+  pendingReplay?: WeakSet<Electron.WebContents>,
+  getLatest?: () => StarPromptState,
+): void {
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (w.isDestroyed()) continue;
+    if (w.webContents.isLoading()) {
+      if (pendingReplay && !pendingReplay.has(w.webContents)) {
+        pendingReplay.add(w.webContents);
+        w.webContents.once('did-finish-load', () => {
+          pendingReplay.delete(w.webContents);
+          if (!w.isDestroyed() && !w.webContents.isDestroyed()) {
+            sendToRenderer(w, IPC.starPromptState, getLatest ? getLatest() : state, { mode: 'coalesce-latest' });
+          }
+        });
+      }
+      continue;
+    }
+    sendToRenderer(w, IPC.starPromptState, state, { mode: 'coalesce-latest' });
+  }
+}
+
+export const registerStarPromptIpc: IpcRegistrar = ({ sessions, race, cron, xagent, domainBus, registerQuitFlush }) => {
+  const allowPromptAndPersist = (): boolean => app.isPackaged === true && !harnessEnabled();
+  const pendingReplay = new WeakSet<Electron.WebContents>();
+  let latestState: StarPromptState | undefined;
+  // 主窗 = 首个拉取 Star 状态且仍存活的渲染端（存活期间不被辅助弹窗覆盖）。
+  let primarySenderId: number | null = null;
+  const findLiveWindow = (id: number | null) =>
+    id === null
+      ? undefined
+      : BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.webContents?.id === id);
+  const isPrimaryWindowActive = (): boolean => {
+    const win = findLiveWindow(primarySenderId);
+    if (!win) return false;
+    return win.isVisible() && !win.isMinimized() && win.isFocused();
+  };
+
+  let service: StarPromptService;
+  try {
+    service = new StarPromptService({
+      repo: readRepo(),
+      filePath: join(app.getPath('userData'), 'star-prompt.json'),
+      canPrompt: allowPromptAndPersist,
+      canPersist: allowPromptAndPersist,
+      isQuiet: () => {
+        if (!isPrimaryWindowActive()) return false;
+        const anySessionBusy = sessions.list().some((m) => {
+          if (typeof sessions.hasPendingWork === 'function') {
+            if (sessions.hasPendingWork(m.id, true)) return true;
+          } else if (m.status === 'running' || m.status === 'starting' || m.status === 'awaiting') {
+            return true;
+          }
+          if (xagent?.hasActiveTasksForParent?.(m.id)) return true;
+          if (xagent?.hasPendingAutoReturn?.(m.id)) return true;
+          if ((xagent?.countPendingAskReturns?.(m.id) ?? 0) > 0) return true;
+          return false;
+        });
+        if (anySessionBusy) return false;
+        if (race.list().some(isRaceActive)) return false;
+        if (cron.runningCount() > 0) return false;
+        return true;
+      },
+      openExternal: (url) => shell.openExternal(url),
+      onState: (state) => {
+        latestState = state;
+        pushStarPromptState(state, pendingReplay, () => latestState ?? state);
+      },
+      log: (level, msg, data, err) => {
+        if (level === 'warn') log.warn(STAR_PROMPT_SCOPE, msg, data, err);
+        else log[level](STAR_PROMPT_SCOPE, msg, data);
+      },
+    });
+  } catch (err) {
+    log.error(STAR_PROMPT_SCOPE, 'star prompt service init failed; prompt disabled', undefined, err);
+    return;
+  }
+
+  handle(IPC.starPromptGet, (e) => {
+    if (typeof e?.sender?.id === 'number' && !findLiveWindow(primarySenderId)) {
+      primarySenderId = e.sender.id;
+    }
+    return service.getState();
+  }, STAR_PROMPT_SCOPE);
+  handle(IPC.starPromptClaimReveal, () => service.claimReveal(), STAR_PROMPT_SCOPE);
+  handle(IPC.starPromptConfirmReveal, (_e, token: string) => service.confirmReveal(typeof token === 'string' ? token : ''), STAR_PROMPT_SCOPE);
+  handle(IPC.starPromptOpen, () => service.openRepo(), STAR_PROMPT_SCOPE);
+  handle(IPC.starPromptSnooze, () => service.snooze(), STAR_PROMPT_SCOPE);
+  handle(IPC.starPromptDismiss, () => service.dismiss(), STAR_PROMPT_SCOPE);
+  handle(IPC.starPromptHideCard, () => service.hideCard(), STAR_PROMPT_SCOPE);
+
+  const detachBus = domainBus
+    ? attachStarPromptDomainBus(domainBus, service, (id) => sessions.metaOf(id))
+    : undefined;
+  const shutdown = (): void => {
+    detachBus?.();
+    service.dispose();
+  };
+  registerQuitFlush?.(async () => {
+    shutdown();
+    await service.flush();
+  });
+  app.on('will-quit', shutdown);
 };

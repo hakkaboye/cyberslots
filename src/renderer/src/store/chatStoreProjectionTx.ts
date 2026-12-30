@@ -28,8 +28,18 @@ import { rlog } from '../log/logger';
 import { projectorPerfTracker } from '../log/perfMonitor';
 import type { DesktopGetFn, DesktopProjectorHost, DesktopSetFn } from './desktopEventProjector';
 import type { SessionUiState } from './chatStoreTypes';
+import { syncPlanVisibilityMap, type SessionPlanVisibilityProjection } from './chatStorePlanVisibility';
+import {
+  isHistoricalPagedSessionWindow,
+  isPagedSessionWindow,
+  reconcilePagedTurnEnd,
+  useSessionPageStore,
+} from './chatStorePageState';
 import { applyOpsWithFileToolTick, bumpFileToolTick } from './fileToolTick';
-import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
+import {
+  removePendingMessage as removePendingMessageFromState,
+  scheduleDeferredTailRefresh,
+} from './pendingMessages';
 import { useWebAcceptStore } from './webAcceptStore';
 
 export { applyOpsWithFileToolTick };
@@ -83,6 +93,7 @@ export function isTxEligibleEnvelope(envelope: EngineEventEnvelope): boolean {
 export interface DesktopProjectionTx {
   sessions?: SessionMeta[];
   ui: Record<string, SessionUiState>;
+  planVisibilityBySession?: Record<string, SessionPlanVisibilityProjection | undefined>;
   pendingMessages?: Record<string, UnifiedMessage[]>;
   dispatching?: Record<string, boolean>;
   dispatchAcked?: Record<string, boolean>;
@@ -111,6 +122,7 @@ export function commitDesktopProjectionTx(
     set(() => ({
       ...(tx.sessions !== undefined ? { sessions: tx.sessions } : {}),
       ...(tx.ui !== baseUi ? { ui: tx.ui } : {}),
+      ...(tx.planVisibilityBySession !== undefined ? { planVisibilityBySession: tx.planVisibilityBySession } : {}),
       ...(tx.pendingMessages !== undefined ? { pendingMessages: tx.pendingMessages } : {}),
       ...(tx.dispatching !== undefined ? { dispatching: tx.dispatching } : {}),
       ...(tx.dispatchAcked !== undefined ? { dispatchAcked: tx.dispatchAcked } : {}),
@@ -203,6 +215,7 @@ export function processProjectionTxBatch(
     ops: MessageOp[];
     hydratedAtOps: boolean;
     lastTextDeltaTurnId?: number;
+    lastTailId?: string;
     lastActivityEvent?: EngineEvent;
   }
   const pendingStreamBySession = new Map<string, PendingStreamRun>();
@@ -216,21 +229,52 @@ export function processProjectionTxBatch(
     tx.ui[sid] = next;
     tx.dirty = true;
   };
+  const basePlanVisibility = initialState.planVisibilityBySession;
+  const syncTxPlanVisibility = (
+    sid: string,
+    prevMsgs: readonly UnifiedMessage[],
+    nextMsgs: readonly UnifiedMessage[],
+    ops: readonly MessageOp[],
+  ): void => {
+    const curMap = tx.planVisibilityBySession ?? basePlanVisibility;
+    const nextMap = syncPlanVisibilityMap(curMap, sid, prevMsgs, nextMsgs, { ops });
+    if (nextMap !== curMap) {
+      tx.planVisibilityBySession = nextMap;
+      tx.dirty = true;
+    }
+  };
   const flushSessionStream = (sid: string): void => {
     const run = pendingStreamBySession.get(sid);
     if (!run) return;
     pendingStreamBySession.delete(sid);
     let nextUi = ensureUi(sid);
     if (run.ops.length > 0) {
-      const applied = applyOpsWithFileToolTick(nextUi.messages, run.ops, (op) => {
-        if (nextUi.hydrated) {
-          tx.postCommitEffects.push(() => {
-            projectorPerfTracker.noteRehydrate('missingAnchor');
-            deps.scheduleMissingAnchorHydration(get, sid, op.afterId ?? '');
-          });
+      const prevMsgs = nextUi.messages;
+      const prevTailId = prevMsgs[prevMsgs.length - 1]?.id;
+      const pagedTailDrifted = Boolean(run.lastTailId && run.lastTailId !== prevTailId);
+      let pagedTailRecoveryQueued = false;
+      const applied = applyOpsWithFileToolTick(prevMsgs, run.ops, (op) => {
+        if (!nextUi.hydrated || isHistoricalPagedSessionWindow(sid)) return;
+        if (isPagedSessionWindow(sid)) {
+          if (!pagedTailRecoveryQueued && (pagedTailDrifted || op.id === run.lastTailId)) {
+            pagedTailRecoveryQueued = true;
+            tx.postCommitEffects.push(() => {
+              projectorPerfTracker.noteRehydrate('missingAnchor');
+              void get().hydrateSessionPage(sid, { direction: 'tail' }).catch(() => undefined);
+            });
+          }
+          return;
         }
+        tx.postCommitEffects.push(() => {
+          projectorPerfTracker.noteRehydrate('missingAnchor');
+          deps.scheduleMissingAnchorHydration(get, sid, op.afterId ?? '');
+        });
       });
+      if (applied.hitDeferredAppendText && nextUi.hydrated && !isHistoricalPagedSessionWindow(sid)) {
+        tx.postCommitEffects.push(() => scheduleDeferredTailRefresh(get, sid));
+      }
       if (applied.fileToolChanged) bumpedFileToolSessions.add(sid);
+      syncTxPlanVisibility(sid, prevMsgs, applied.messages, run.ops);
       nextUi = { ...nextUi, messages: applied.messages };
       writeUi(sid, nextUi);
       const opsCopy = run.ops;
@@ -287,7 +331,14 @@ export function processProjectionTxBatch(
   };
 
   for (const envelope of envelopes) {
-    const { sessionId, event, ops, digest, runtimePatch } = envelope;
+    const { sessionId, event, ops, digest, runtimePatch, storeRev, totalCount, tailId } = envelope;
+    if (
+      event.type !== 'turn.ended' &&
+      (storeRev !== undefined || totalCount !== undefined || tailId !== undefined)
+    ) {
+      const revMeta = { storeRev, totalCount, tailId };
+      tx.postCommitEffects.push(() => useSessionPageStore.getState().noteEnvelopeMeta(sessionId, revMeta));
+    }
     const isQueueOnly = deps.isMainOwnedQueueEvent(event);
     const hasOps = Boolean(ops?.length);
     // 连续交错的纯流式增量（text.delta / thinking.delta）按会话聚合后单遍 applyOps，
@@ -314,6 +365,7 @@ export function processProjectionTxBatch(
       if (hasOps) {
         for (const op of ops!) run.ops.push(op);
       }
+      if (typeof tailId === 'string') run.lastTailId = tailId;
       if (event.type === 'text.delta') run.lastTextDeltaTurnId = event.turnId;
       if (deps.isActivitySideEffectEvent(event) && !(event.type === 'text.delta' && !event.text)) {
         run.lastActivityEvent = event;
@@ -335,15 +387,23 @@ export function processProjectionTxBatch(
 
     let nextUi = deps.touchActivity(ensureUi(sessionId), now);
     if (hasOps) {
-      const applied = applyOpsWithFileToolTick(nextUi.messages, ops!, (op) => {
-        if (nextUi.hydrated) {
-          tx.postCommitEffects.push(() => {
-            projectorPerfTracker.noteRehydrate('missingAnchor');
+      const prevMsgs = nextUi.messages;
+      const applied = applyOpsWithFileToolTick(prevMsgs, ops!, (op) => {
+        if (!nextUi.hydrated || isHistoricalPagedSessionWindow(sessionId)) return;
+        tx.postCommitEffects.push(() => {
+          projectorPerfTracker.noteRehydrate('missingAnchor');
+          if (isPagedSessionWindow(sessionId)) {
+            void get().hydrateSessionPage(sessionId, { direction: 'tail' }).catch(() => undefined);
+          } else {
             deps.scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
-          });
-        }
+          }
+        });
       });
+      if (applied.hitDeferredAppendText && nextUi.hydrated && !isHistoricalPagedSessionWindow(sessionId)) {
+        tx.postCommitEffects.push(() => scheduleDeferredTailRefresh(get, sessionId));
+      }
       if (applied.fileToolChanged) bumpedFileToolSessions.add(sessionId);
+      syncTxPlanVisibility(sessionId, prevMsgs, applied.messages, ops!);
       nextUi = { ...nextUi, messages: applied.messages };
       const hydratedAtOps = Boolean(nextUi.hydrated);
       const opsCopy = ops!;
@@ -543,9 +603,12 @@ export function processProjectionTxBatch(
           };
         }
         writeUi(sessionId, nextUi);
+        const pagedMode = isPagedSessionWindow(sessionId);
         const digestMismatch = Boolean(
-          digest && nextUi.hydrated && messagesDigest(nextUi.messages) !== digest,
+          !pagedMode && digest && nextUi.hydrated && messagesDigest(nextUi.messages) !== digest,
         );
+        const turnEndRevMeta = { storeRev, totalCount, tailId };
+        const committedMsgsSnap = nextUi.messages;
         let planPreviewMsgId: string | undefined;
         if (nextUi.modes.planMode === true && event.stopReason !== 'error') {
           for (let i = nextUi.messages.length - 1; i >= 0; i -= 1) {
@@ -572,7 +635,12 @@ export function processProjectionTxBatch(
             deps.markActiveSessionRead(sessionId, activeView);
           }
           deps.clearPromptDispatchEpoch(sessionId);
-          if (digestMismatch) {
+          if (pagedMode && nextUi.hydrated) {
+            const verdict = reconcilePagedTurnEnd(sessionId, committedMsgsSnap, turnEndRevMeta);
+            if (verdict === 'refresh-tail') {
+              void get().hydrateSessionPage(sessionId, { direction: 'tail' }).catch(() => undefined);
+            }
+          } else if (digestMismatch) {
             projectorPerfTracker.noteRehydrate('digestMismatch');
             rlog.warn('chat', 'message view digest mismatch; rehydrate', { sessionId });
             get().hydrateSession(sessionId, { force: true });

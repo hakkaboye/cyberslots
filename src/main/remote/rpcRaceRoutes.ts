@@ -4,12 +4,14 @@
 
 import * as raceDistillHandlers from './rpcRaceDistillHandlers';
 import * as raceHandlers from './rpcRaceHandlers';
+import * as raceSeedHandlers from './rpcRaceSeedHandlers';
 import { defineRpcRoutes, type RpcRouteTable } from './rpcRoutes';
 
 export function createRaceRoutes(raceHost: () => raceHandlers.RpcRaceHost): RpcRouteTable {
   return defineRpcRoutes({
     'race.list': (params) => raceHandlers.raceList(raceHost(), params),
     'race.defaults': () => raceHandlers.raceDefaults(raceHost()),
+    'race.seedCandidates': (params, ctx) => raceSeedHandlers.raceSeedCandidates(raceHost(), params, ctx),
     'race.create': (params) => raceHandlers.raceCreate(raceHost(), params),
     'race.get': (params) => raceHandlers.raceGet(raceHost(), params),
     'race.messages': (params, ctx) => raceHandlers.raceMessages(raceHost(), params, ctx),

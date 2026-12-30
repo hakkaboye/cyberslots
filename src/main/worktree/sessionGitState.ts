@@ -10,8 +10,10 @@
  */
 
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { lstat as lstatAsync, readFile as readFileAsync } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 
+import { BoundedLruCache } from '@shared/boundedCache';
 import type { ChangeGitState } from '@shared/changesVisibility';
 
 import { chunkPathspecs, parsePorcelainV1Z, PathspecTooLongError } from '../util/gitPathspec';
@@ -25,9 +27,14 @@ import {
   gitReadExact,
   gitReadRaw,
   LIT,
-  NOT_GIT_REPO_RE,
   probeRepoHead,
 } from './gitRunner';
+import {
+  checkoutGitSnapshotService,
+  computeCheckoutMetaFingerprint,
+  readSmallUtf8,
+  statToken,
+} from './checkoutGitSnapshotService';
 
 const IGNORED_STATUS_PREFIX = ['status', '--porcelain', '-z', '-uall', '--ignored=traditional', '--no-renames', '--'] as const;
 
@@ -50,6 +57,10 @@ export interface ClassifySessionChangesOptions {
   baselineGitHeads?: ReadonlyMap<string, string>;
   /** 跳过单飞共享表，强制现场现查（回退/接受安全闸必传，严禁读提交前在飞承诺）。 */
   fresh?: boolean;
+  /** 跳过 2s 工作树快照短缓存（不触发双 HEAD 探测），用于 revalidate 或文件 mtime 变动后防止读到旧 porcelain。 */
+  snapshotFresh?: boolean;
+  /** 仅跳过起始序列号 `<= minSnapshotSeq` 的既有工作树快照缓存（冷分类未命中防旧干净快照误判脏文件，同时保留同批并发共享）。 */
+  minSnapshotSeq?: number;
 }
 
 export interface ClassifySessionChangesDetailedResult {
@@ -380,10 +391,7 @@ function isIndexOnlyStaged(xy: string): boolean {
 }
 
 async function detectCaseInsensitive(canonicalTop: string): Promise<boolean> {
-  return (
-    process.platform === 'win32' ||
-    (await gitRead(canonicalTop, ['config', '--get', '--bool', 'core.ignorecase']).catch(() => '')) === 'true'
-  );
+  return checkoutGitSnapshotService.detectCaseInsensitive(canonicalTop, workspacePathKey(canonicalTop));
 }
 
 const BAD_OBJECT_RE = /(?:bad object|unknown revision|invalid object name|not a valid object|not a commit)/i;
@@ -508,10 +516,22 @@ async function scanIgnoredDirty(
   rels: readonly string[],
   caseInsensitive: boolean,
   timeoutMs: number,
+  cacheCtx?: { checkoutKey: string; ignoreSig: string },
 ): Promise<PorcelainDirtyIndex | null> {
   const exact = new Map<string, string[]>();
   const dirs: Array<{ prefix: string; xy: string }> = [];
   const exactEntries: Array<{ key: string; xy: string }> = [];
+  const relsCacheKey = cacheCtx ? [...rels].sort().join('\0') : '';
+  if (cacheCtx) {
+    const cachedRaw = checkoutGitSnapshotService.getCachedPathIgnore(
+      cacheCtx.checkoutKey,
+      cacheCtx.ignoreSig,
+      relsCacheKey,
+    );
+    if (cachedRaw !== undefined) {
+      return cachedRaw ? indexPorcelainDirty(cachedRaw, caseInsensitive) : { exact, dirs, exactEntries };
+    }
+  }
   let chunks: string[][];
   try {
     chunks = chunkPathspecs(rels, { prefixArgs: IGNORED_STATUS_PREFIX });
@@ -528,8 +548,16 @@ async function scanIgnoredDirty(
     } catch {
       return null;
     }
-    return out ? indexPorcelainDirty(out, caseInsensitive) : { exact, dirs, exactEntries };
+    const fallbackDirty = out ? indexPorcelainDirty(out, caseInsensitive) : { exact, dirs, exactEntries };
+    const pureIgnoredFallback =
+      fallbackDirty.dirs.every((d) => d.xy === '!!') &&
+      fallbackDirty.exactEntries.every((e) => e.xy === '!!');
+    if (cacheCtx && pureIgnoredFallback) {
+      checkoutGitSnapshotService.setCachedPathIgnore(cacheCtx.checkoutKey, cacheCtx.ignoreSig, relsCacheKey, out);
+    }
+    return fallbackDirty;
   }
+  const rawParts: string[] = [];
   for (const chunk of chunks) {
     let out: string;
     try {
@@ -538,6 +566,7 @@ async function scanIgnoredDirty(
       return null;
     }
     if (!out) continue;
+    rawParts.push(out);
     const chunkDirty = indexPorcelainDirty(out, caseInsensitive);
     for (const [k, list] of chunkDirty.exact) {
       const cur = exact.get(k);
@@ -546,6 +575,17 @@ async function scanIgnoredDirty(
     }
     dirs.push(...chunkDirty.dirs);
     exactEntries.push(...chunkDirty.exactEntries);
+  }
+  const pureIgnored =
+    dirs.every((d) => d.xy === '!!') &&
+    exactEntries.every((e) => e.xy === '!!');
+  if (cacheCtx && pureIgnored) {
+    checkoutGitSnapshotService.setCachedPathIgnore(
+      cacheCtx.checkoutKey,
+      cacheCtx.ignoreSig,
+      relsCacheKey,
+      rawParts.join(''),
+    );
   }
   return { exact, dirs, exactEntries };
 }
@@ -647,6 +687,7 @@ async function isLikelyAmendChainOfBaseline(
  *  - `error`：git 子进程超时或瞬时 I/O 异常（安全闸据此 fail-closed）。 */
 async function readCommittedPathsSinceBaseline(
   canonicalTop: string,
+  repoLockKey: string,
   baselineGitHead: string | undefined,
   headSha: string,
   candidateRels: readonly string[],
@@ -685,6 +726,18 @@ async function readCommittedPathsSinceBaseline(
   }
   if (!GIT_SHA_RE.test(baselineGitHead)) return { kind: 'unknown' };
 
+  const cachedRange = checkoutGitSnapshotService.getCachedCommitRangeDiff(
+    repoLockKey,
+    baselineGitHead,
+    headSha,
+    caseInsensitive,
+  );
+  if (cachedRange) {
+    return cachedRange.kind === 'unknown'
+      ? { kind: 'unknown' }
+      : { kind: 'paths', paths: new Set(cachedRange.paths) };
+  }
+
   // 1. 先判定 headSha 是否为 baselineGitHead 的后代（常规前向提交）。
   const fwd = await gitReadRaw(canonicalTop, ['merge-base', '--is-ancestor', baselineGitHead, headSha], 8000);
   if (fwd.code !== 0) {
@@ -692,18 +745,37 @@ async function readCommittedPathsSinceBaseline(
       // HEAD 未包含基线提交：要么严格回退到基线祖先（git reset HEAD~1），要么 amend，要么跳到无关分支。
       const back = await gitReadRaw(canonicalTop, ['merge-base', '--is-ancestor', headSha, baselineGitHead], 8000);
       if (back.code === 0) {
+        const empty = new Set<string>();
+        checkoutGitSnapshotService.setCachedCommitRangeDiff(repoLockKey, baselineGitHead, headSha, caseInsensitive, {
+          kind: 'paths',
+          paths: empty,
+        });
         return { kind: 'paths', paths: new Set() };
       }
       if (back.code !== 1) {
-        return BAD_OBJECT_RE.test(back.stderr) ? { kind: 'unknown' } : { kind: 'error' };
+        if (BAD_OBJECT_RE.test(back.stderr)) {
+          checkoutGitSnapshotService.setCachedCommitRangeDiff(repoLockKey, baselineGitHead, headSha, caseInsensitive, {
+            kind: 'unknown',
+          });
+          return { kind: 'unknown' };
+        }
+        return { kind: 'error' };
       }
       const amended = await isLikelyAmendChainOfBaseline(canonicalTop, baselineGitHead, headSha);
       if (amended === 'error') return { kind: 'error' };
       if (!amended) {
         // 跳到其他分支的无关提交（不含会话基线且非 amend）：不把两分支历史差异误认成本会话提交。
+        const empty = new Set<string>();
+        checkoutGitSnapshotService.setCachedCommitRangeDiff(repoLockKey, baselineGitHead, headSha, caseInsensitive, {
+          kind: 'paths',
+          paths: empty,
+        });
         return { kind: 'paths', paths: new Set() };
       }
     } else if (BAD_OBJECT_RE.test(fwd.stderr)) {
+      checkoutGitSnapshotService.setCachedCommitRangeDiff(repoLockKey, baselineGitHead, headSha, caseInsensitive, {
+        kind: 'unknown',
+      });
       return { kind: 'unknown' };
     } else {
       return { kind: 'error' };
@@ -716,28 +788,202 @@ async function readCommittedPathsSinceBaseline(
     15000,
   );
   if (diffRes.code !== 0) {
-    return BAD_OBJECT_RE.test(diffRes.stderr) ? { kind: 'unknown' } : { kind: 'error' };
+    if (BAD_OBJECT_RE.test(diffRes.stderr)) {
+      checkoutGitSnapshotService.setCachedCommitRangeDiff(repoLockKey, baselineGitHead, headSha, caseInsensitive, {
+        kind: 'unknown',
+      });
+      return { kind: 'unknown' };
+    }
+    return { kind: 'error' };
   }
   const out = new Set<string>();
   for (const p of diffRes.stdout.split('\0')) {
     if (p) out.add(normalizeRepoRelKey(p, caseInsensitive));
   }
+  checkoutGitSnapshotService.setCachedCommitRangeDiff(repoLockKey, baselineGitHead, headSha, caseInsensitive, {
+    kind: 'paths',
+    paths: new Set(out),
+  });
   return { kind: 'paths', paths: out };
 }
 
-/** 同请求单飞表 + 失效代次：提交/推送/合流后推进代次，阻断在途陈旧分类结果复用。 */
-let classifyEpoch = 0;
-const classifyInflight = new Map<string, { epoch: number; promise: Promise<ClassifySessionChangesDetailedResult> }>();
+/** 同请求单飞表 + 2s 短 TTL 有界 LRU 结果缓存（带 fs/git 指纹强校验）+ 按 checkoutKey 隔离代次（零跨仓全局误伤）。 */
+const CLASSIFY_RESULT_TTL_MS = 2_000;
+const CLASSIFY_RESULT_MAX_ENTRIES = 32;
+const CLASSIFY_RESULT_MAX_BYTES = 2 * 1024 * 1024;
+const CLASSIFY_CACHE_MAX_FILES = 200;
+const MAX_SMALL_GIT_META_BYTES = 4096;
+interface PreFlightFsFingerprints {
+  readonly entryFp: string;
+  readonly ignoreFp: string;
+  readonly ignoreDirs: readonly string[];
+}
 
-export function invalidateGitClassifyInflight(checkoutKey?: string): void {
-  classifyEpoch += 1;
-  if (!checkoutKey) {
+interface ClassifyFlightOutput {
+  readonly resolved: ClassifyRunOutput;
+  readonly preFp: PreFlightFsFingerprints | null;
+  readonly preFpDoneSeq: number;
+}
+
+const classifyInflight = new Map<string, { epoch: string; promise: Promise<ClassifyFlightOutput> }>();
+interface ClassifyCachedEntry {
+  epoch: string;
+  at: number;
+  startedSeq: number;
+  repoTops: readonly string[];
+  fsFingerprint: string;
+  result: ClassifySessionChangesDetailedResult;
+}
+const classifyResultCache = new BoundedLruCache<string, ClassifyCachedEntry>({
+  maxEntries: CLASSIFY_RESULT_MAX_ENTRIES,
+  maxBytes: CLASSIFY_RESULT_MAX_BYTES,
+  sizeOf: (k, v) => k.length * 2 + v.fsFingerprint.length * 2 + v.result.states.size * 128 + 256,
+});
+
+function compositeEpochForRoots(roots: readonly string[]): string {
+  const keys = [...new Set(roots.map((r) => workspacePathKey(canonicalWorkspaceRoot(r))))].sort();
+  return keys.map((k) => `${k}=${checkoutGitSnapshotService.epochOf(k)}`).join('|');
+}
+
+interface RepoSnapshotAuditMeta {
+  readonly metaSig: string | null;
+  readonly startedSeq: number;
+}
+
+interface ClassifyRunOutput extends ClassifySessionChangesDetailedResult {
+  readonly repoTops: readonly string[];
+  readonly repoSnapMeta: ReadonlyMap<string, RepoSnapshotAuditMeta>;
+}
+
+async function resolveGitDirs(repoTop: string): Promise<{ gitDir: string; commonDir: string } | null> {
+  const dotGit = join(repoTop, '.git');
+  try {
+    const st = await lstatAsync(dotGit);
+    if (st.isDirectory()) {
+      return { gitDir: dotGit, commonDir: dotGit };
+    }
+    if (!st.isFile() || st.size > MAX_SMALL_GIT_META_BYTES) return null;
+    const raw = (await readFileAsync(dotGit, 'utf8')).trim();
+    if (!raw.startsWith('gitdir:')) return null;
+    const gitDir = resolvePath(repoTop, raw.slice('gitdir:'.length).trim());
+    const commondirText = await readSmallUtf8(join(gitDir, 'commondir'));
+    if (commondirText === null) return null;
+    const commonDir = commondirText ? resolvePath(gitDir, commondirText) : gitDir;
+    return { gitDir, commonDir };
+  } catch {
+    return null;
+  }
+}
+
+/** 收集从条目父目录向上直至所属仓库顶层（含中间全部祖先目录）的目录集合，防嵌套 `.gitignore` 改动命中陈旧缓存。 */
+function collectAncestorDirsUpToTops(
+  entries: readonly { path: string }[],
+  stopRoots: readonly string[],
+): string[] {
+  const stopKeys = new Set(stopRoots.map((r) => workspacePathKey(r)));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const e of entries) {
+    let cur = dirname(e.path);
+    for (let depth = 0; depth < 64; depth += 1) {
+      if (!seen.has(cur)) {
+        seen.add(cur);
+        out.push(cur);
+      }
+      if (stopKeys.has(workspacePathKey(cur))) break;
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  return out.sort();
+}
+
+/** 轻量异步条目文件 + 祖先 `.gitignore` 指纹（须在启动 git 采样之前完成，封闭并发编辑污染 `classifyResultCache` 窗口）。 */
+async function computePreFlightFsFingerprints(
+  entries: readonly SessionChangeGitInput[],
+  stopRoots: readonly string[],
+): Promise<PreFlightFsFingerprints | null> {
+  if (entries.length > CLASSIFY_CACHE_MAX_FILES) return null;
+  const ignoreDirs = collectAncestorDirsUpToTops(entries, stopRoots);
+  const [entryParts, ignoreParts] = await Promise.all([
+    Promise.all(entries.map(async (e) => `E:${e.path}|${await statToken(e.path, false)}`)),
+    Promise.all(ignoreDirs.map(async (d) => `IG:${d}|${await statToken(join(d, '.gitignore'), false)}`)),
+  ]);
+  return {
+    entryFp: entryParts.join('\n'),
+    ignoreFp: ignoreParts.join('\n'),
+    ignoreDirs,
+  };
+}
+
+/**
+ * 轻量异步文件系统与 Git 元数据指纹（零子进程、不阻塞事件循环）：
+ * 复用 `computeCheckoutMetaFingerprint`（单一真源）并叠加全祖先目录 `.gitignore` 与条目文件 stat 指纹。
+ */
+async function computeClassifyFsFingerprint(
+  repoTops: readonly string[],
+  entries: readonly SessionChangeGitInput[],
+): Promise<{
+  fullFp: string;
+  entryFp: string;
+  ignoreFp: string;
+  ignoreDirs: readonly string[];
+  repoMetaSigs: ReadonlyMap<string, string>;
+} | null> {
+  if (repoTops.length === 0 || entries.length > CLASSIFY_CACHE_MAX_FILES) return null;
+  const repoMetaSigs = new Map<string, string>();
+  const repoParts = await Promise.all(
+    repoTops.map(async (top): Promise<string | null> => {
+      const dirs = await resolveGitDirs(top);
+      if (!dirs) return null;
+      const fp = await computeCheckoutMetaFingerprint({
+        canonicalTop: top,
+        gitDir: dirs.gitDir,
+        commonDir: dirs.commonDir,
+      });
+      if (!fp) return null;
+      repoMetaSigs.set(top, fp.metaSig);
+      return `R:${top}|${fp.metaSig}`;
+    }),
+  );
+  if (repoParts.some((p) => p === null)) return null;
+
+  const ignoreDirs = collectAncestorDirsUpToTops(entries, repoTops);
+  const [entryParts, ignoreParts] = await Promise.all([
+    Promise.all(entries.map(async (e) => `E:${e.path}|${await statToken(e.path, false)}`)),
+    Promise.all(ignoreDirs.map(async (d) => `IG:${d}|${await statToken(join(d, '.gitignore'), false)}`)),
+  ]);
+  const entryFp = entryParts.join('\n');
+  const ignoreFp = ignoreParts.join('\n');
+  return {
+    fullFp: [...(repoParts as string[]), ...entryParts, ...ignoreParts].join('\n'),
+    entryFp,
+    ignoreFp,
+    ignoreDirs,
+    repoMetaSigs,
+  };
+}
+
+export function invalidateGitClassifyInflight(
+  checkoutKey?: string,
+  scope: 'checkout' | 'repo' = 'checkout',
+): void {
+  checkoutGitSnapshotService.invalidate(checkoutKey, scope);
+  if (!checkoutKey || scope === 'repo') {
     classifyInflight.clear();
+    classifyResultCache.clear();
     return;
   }
-  const needle = checkoutKey.toLowerCase();
+  const needle = workspacePathKey(canonicalWorkspaceRoot(checkoutKey)).toLowerCase();
+  const rawNeedle = checkoutKey.toLowerCase();
   for (const k of [...classifyInflight.keys()]) {
-    if (k.toLowerCase().includes(needle)) classifyInflight.delete(k);
+    const lk = k.toLowerCase();
+    if (lk.includes(needle) || lk.includes(rawNeedle)) classifyInflight.delete(k);
+  }
+  for (const k of classifyResultCache.keys()) {
+    const lk = k.toLowerCase();
+    if (lk.includes(needle) || lk.includes(rawNeedle)) classifyResultCache.delete(k);
   }
 }
 
@@ -788,7 +1034,8 @@ export async function classifySessionChangeGitStatesDetailed(
   }
 
   if (opts?.fresh) {
-    return runClassifySessionChangeGitStates(trackable, roots, opts);
+    const { states, checkFailed } = await runClassifySessionChangeGitStates(trackable, roots, opts);
+    return { states, checkFailed };
   }
 
   const multiHeadSig = opts?.baselineGitHeads
@@ -810,26 +1057,115 @@ export async function classifySessionChangeGitStatesDetailed(
   ].join('\u0002');
 
   let retries = 0;
+  let forceSnapshotFresh = opts?.snapshotFresh === true;
   for (;;) {
-    const startEpoch = classifyEpoch;
-    const existing = classifyInflight.get(key);
-    if (existing && existing.epoch === startEpoch) {
-      const shared = await existing.promise;
-      if (classifyEpoch !== startEpoch && retries < 1) {
-        retries += 1;
-        continue;
+    const callStartedSeq = checkoutGitSnapshotService.nextSnapshotSeq();
+    const startEpoch = compositeEpochForRoots(roots);
+    if (!forceSnapshotFresh) {
+      const cached = classifyResultCache.get(key);
+      if (cached && cached.epoch === startEpoch && Date.now() - cached.at < CLASSIFY_RESULT_TTL_MS) {
+        const currentFp = await computeClassifyFsFingerprint(cached.repoTops, trackable);
+        if (compositeEpochForRoots(roots) !== startEpoch) {
+          forceSnapshotFresh = true;
+          continue;
+        }
+        if (classifyResultCache.get(key) !== cached) {
+          // 并发刷新已更新或淘汰旧缓存槽位：重查最新槽位，严禁返回已被替换的旧缓存。
+          if (retries < 2) {
+            retries += 1;
+            continue;
+          }
+          forceSnapshotFresh = true;
+          continue;
+        }
+        if (currentFp !== null && currentFp.fullFp === cached.fsFingerprint) {
+          return { states: new Map(cached.result.states), checkFailed: cached.result.checkFailed };
+        }
+        if (classifyResultCache.get(key) === cached) classifyResultCache.delete(key);
+        // 工作树文件 mtime 或 .gitignore 已变：必须穿透 2s snapshotCache 重新采样 porcelain，严禁拿旧干净快照把脏文件误标 committed。
+        forceSnapshotFresh = true;
       }
-      return { states: new Map(shared.states), checkFailed: shared.checkFailed };
+      if (!forceSnapshotFresh) {
+        const existing = classifyInflight.get(key);
+        if (existing && existing.epoch === startEpoch) {
+          const shared = await existing.promise;
+          if (compositeEpochForRoots(roots) !== startEpoch && retries < 1) {
+            retries += 1;
+            continue;
+          }
+          return { states: new Map(shared.resolved.states), checkFailed: shared.resolved.checkFailed };
+        }
+      }
+    } else {
+      classifyResultCache.delete(key);
     }
 
-    const run = runClassifySessionChangeGitStates(trackable, roots, opts).finally(() => {
-      if (classifyInflight.get(key)?.promise === run) classifyInflight.delete(key);
+    // 同步挂入 classifyInflight 保持同 key 并发 N=4 严格单飞，但在内部**先完成** preFp（条目 stat + 祖先 .gitignore）
+    // 并拍下严格单调序列号 preFpDoneSeq，再启动 git 采样；写回缓存前双向校验：
+    //  1) 每个检出快照启动序号 snapMeta.startedSeq > preFpDoneSeq（保证 preFp 严格先于 git status）；
+    //  2) postFp 与 preFp 的 entryFp、ignoreDirs、ignoreFp 及每个检出 snapMeta.metaSig 全部一致（封闭写盘 / .gitignore / 外部 git reset 竞态）。
+    const effectiveForceSnapshotFresh = forceSnapshotFresh;
+    const runPromise = (async (): Promise<ClassifyFlightOutput> => {
+      const preStopRoots = roots.map(
+        (r) => checkoutGitSnapshotService.peekCanonicalTop(r) ?? canonicalWorkspaceRoot(r),
+      );
+      const preFp = await computePreFlightFsFingerprints(trackable, preStopRoots);
+      const preFpDoneSeq = checkoutGitSnapshotService.nextSnapshotSeq();
+      const effectiveOpts: ClassifySessionChangesOptions = {
+        ...opts,
+        ...(effectiveForceSnapshotFresh ? { snapshotFresh: true } : {}),
+        ...(!effectiveForceSnapshotFresh && opts?.minSnapshotSeq === undefined
+          ? { minSnapshotSeq: callStartedSeq }
+          : {}),
+      };
+      const resolved = await runClassifySessionChangeGitStates(trackable, roots, effectiveOpts);
+      return { resolved, preFp, preFpDoneSeq };
+    })().finally(() => {
+      if (classifyInflight.get(key)?.promise === runPromise) classifyInflight.delete(key);
     });
-    classifyInflight.set(key, { epoch: startEpoch, promise: run });
-    const resolved = await run;
-    if (classifyEpoch !== startEpoch && retries < 1) {
+    classifyInflight.set(key, { epoch: startEpoch, promise: runPromise });
+    const { resolved, preFp, preFpDoneSeq } = await runPromise;
+    if (compositeEpochForRoots(roots) !== startEpoch && retries < 1) {
       retries += 1;
       continue;
+    }
+    if (!resolved.checkFailed && preFp !== null && compositeEpochForRoots(roots) === startEpoch) {
+      const postFp = await computeClassifyFsFingerprint(resolved.repoTops, trackable);
+      const ignoreDirsMatch =
+        postFp !== null &&
+        preFp.ignoreDirs.length === postFp.ignoreDirs.length &&
+        preFp.ignoreDirs.every((d, idx) => d === postFp.ignoreDirs[idx]);
+      const snapsConsistent =
+        postFp !== null &&
+        resolved.repoTops.every((top) => {
+          const snapMeta = resolved.repoSnapMeta.get(top);
+          return (
+            snapMeta !== undefined &&
+            snapMeta.startedSeq > preFpDoneSeq &&
+            snapMeta.metaSig !== null &&
+            postFp.repoMetaSigs.get(top) === snapMeta.metaSig
+          );
+        });
+      if (
+        postFp !== null &&
+        compositeEpochForRoots(roots) === startEpoch &&
+        postFp.entryFp === preFp.entryFp &&
+        ignoreDirsMatch &&
+        postFp.ignoreFp === preFp.ignoreFp &&
+        snapsConsistent
+      ) {
+        const prevCached = classifyResultCache.get(key);
+        if (!prevCached || prevCached.epoch !== startEpoch || preFpDoneSeq >= prevCached.startedSeq) {
+          classifyResultCache.set(key, {
+            epoch: startEpoch,
+            at: Date.now(),
+            startedSeq: preFpDoneSeq,
+            repoTops: resolved.repoTops,
+            fsFingerprint: postFp.fullFp,
+            result: { states: new Map(resolved.states), checkFailed: false },
+          });
+        }
+      }
     }
     return { states: new Map(resolved.states), checkFailed: resolved.checkFailed };
   }
@@ -848,7 +1184,7 @@ async function runClassifySessionChangeGitStates(
   entries: readonly SessionChangeGitInput[],
   roots: readonly string[],
   opts?: ClassifySessionChangesOptions,
-): Promise<ClassifySessionChangesDetailedResult> {
+): Promise<ClassifyRunOutput> {
   const result = new Map<string, ChangeGitState>();
   let checkFailed = false;
   // 请求作用域祖先目录 realpath 缓存：跨 ownerRootForPath 与候选路径解析复用，请求结束即随函数栈释放。
@@ -883,22 +1219,26 @@ async function runClassifySessionChangeGitStates(
     for (const r of opts.baselineGitHeads.keys()) knownBaselineRoots.add(workspacePathKey(r));
   }
 
-  const topByRootKey = new Map<string, { rawTop: string; canonicalTop: string; rawRoot: string; canonicalRoot: string }>();
+  const topByRootKey = new Map<
+    string,
+    { rawTop: string; canonicalTop: string; repoLockKey: string; checkoutKey: string; rawRoot: string; canonicalRoot: string }
+  >();
   await Promise.all(
     [...rootTargets].map(async (r) => {
-      const res = await gitReadRaw(r, ['rev-parse', '--show-toplevel'], 8000);
-      const rawTop = res.stdout.trim();
-      if (res.code === 0 && rawTop) {
+      const idRes = await checkoutGitSnapshotService.resolveCheckoutIdentity(r, { fresh: opts?.fresh });
+      if (idRes.kind === 'git') {
         topByRootKey.set(workspacePathKey(r), {
-          rawTop,
-          canonicalTop: canonicalWorkspaceRoot(rawTop),
+          rawTop: idRes.identity.rawTop,
+          canonicalTop: idRes.identity.canonicalTop,
+          repoLockKey: idRes.identity.repoLockKey,
+          checkoutKey: idRes.identity.checkoutKey,
           rawRoot: r,
           canonicalRoot: canonicalWorkspaceRoot(r),
         });
         return;
       }
       const ownerEntries = byOwnerRoot.get(r);
-      if (res.code === 128 && NOT_GIT_REPO_RE.test(res.stderr)) {
+      if (idRes.kind === 'non-git') {
         // 损坏的 .git/HEAD 或丢失的 .git 也会让 rev-parse 报 not a git repository：
         // 若已知本根/条目曾记录基线 HEAD，或目录向上存在 .git 标记，仍按仓库探测失败 fail-closed。
         const damagedGitRepo =
@@ -940,6 +1280,8 @@ async function runClassifySessionChangeGitStates(
   interface RepoBucket {
     rawTop: string;
     canonicalTop: string;
+    repoLockKey: string;
+    checkoutKey: string;
     folderPairs: Array<{ raw: string; canonical: string }>;
     entries: SessionChangeGitInput[];
   }
@@ -950,7 +1292,14 @@ async function runClassifySessionChangeGitStates(
     const repoKey = workspacePathKey(info.canonicalTop);
     let bucket = byRepo.get(repoKey);
     if (!bucket) {
-      bucket = { rawTop: info.rawTop, canonicalTop: info.canonicalTop, folderPairs: [], entries: [] };
+      bucket = {
+        rawTop: info.rawTop,
+        canonicalTop: info.canonicalTop,
+        repoLockKey: info.repoLockKey,
+        checkoutKey: info.checkoutKey,
+        folderPairs: [],
+        entries: [],
+      };
       byRepo.set(repoKey, bucket);
     }
     bucket.folderPairs.push({ raw: info.rawRoot, canonical: info.canonicalRoot });
@@ -958,14 +1307,14 @@ async function runClassifySessionChangeGitStates(
   }
 
   // 3. 逐仓库分类。
+  const repoSnapMeta = new Map<string, RepoSnapshotAuditMeta>();
   await Promise.all(
     [...byRepo.entries()].map(async ([repoKey, bucket]) => {
-      const { rawTop, canonicalTop, folderPairs } = bucket;
+      const { rawTop, canonicalTop, repoLockKey, checkoutKey, folderPairs } = bucket;
       const repoBaselineHead =
         baselineHeadByRepoKey.get(repoKey) ??
         (opts?.baselineGitRoot === undefined && byRepo.size === 1 ? opts?.baselineGitHead : undefined);
 
-      const caseInsensitive = await detectCaseInsensitive(canonicalTop);
       const nestedCache = new Map<string, boolean>();
       const resolvedEntries: Array<{ entry: SessionChangeGitInput; rels: string[] }> = [];
       for (const entry of bucket.entries) {
@@ -981,50 +1330,22 @@ async function runClassifySessionChangeGitStates(
           : resolvedEntries.find((item) => item.entry.baselineGitHead && GIT_SHA_RE.test(item.entry.baselineGitHead))
               ?.entry.baselineGitHead;
 
-      // 原子一致性采样（HEAD_before → git status → HEAD_after）：
-      // 若 status 期间发生 commit/reset 导致 HEAD 移动（含 unborn → 首个 commit），自动重试一次；连续漂移则 fail-closed。
-      // 0 commit 空仓（headSha === null）同样读取 porcelain，以真实分类 `git add -f` 的 staged/uncommitted 与 ignored。
-      let headSha: string | null = null;
-      let repoStatusOut = '';
-      let stable = false;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const headBefore = await probeRepoHead(canonicalTop, knownHeadForProbe);
-        if (headBefore.kind === 'error') {
-          checkFailed = true;
-          return;
-        }
-
-        try {
-          repoStatusOut = await gitReadExact(
-            canonicalTop,
-            ['status', '--porcelain', '-z', '-unormal', '--no-renames'],
-            15000,
-          );
-        } catch {
-          checkFailed = true;
-          return;
-        }
-
-        const headAfter = await probeRepoHead(canonicalTop, knownHeadForProbe);
-        if (headAfter.kind === 'error') {
-          checkFailed = true;
-          return;
-        }
-        if (headBefore.kind === 'unborn' && headAfter.kind === 'unborn') {
-          headSha = null;
-          stable = true;
-          break;
-        }
-        if (headBefore.kind === 'sha' && headAfter.kind === 'sha' && headBefore.sha === headAfter.sha) {
-          headSha = headAfter.sha;
-          stable = true;
-          break;
-        }
-      }
-      if (!stable) {
+      // 复用按 checkoutKey 单源物化的 Tier-1 快照（fresh 强制原子双检；snapshotFresh / minSnapshotSeq 防旧干净快照误判脏文件）。
+      const snapRes = await checkoutGitSnapshotService.getCheckoutSnapshot(canonicalTop, {
+        fresh: opts?.fresh,
+        bypassSnapshotCache: opts?.snapshotFresh,
+        minSnapshotSeq: opts?.minSnapshotSeq,
+        knownHeadForProbe,
+      });
+      if (snapRes.kind !== 'ok') {
         checkFailed = true;
         return;
       }
+      const { snapshot } = snapRes;
+      repoSnapMeta.set(canonicalTop, { metaSig: snapshot.metaSig, startedSeq: snapRes.startedSeq });
+      const caseInsensitive = snapshot.caseInsensitive;
+      const headSha = snapshot.head.kind === 'sha' ? snapshot.head.sha : null;
+      const repoStatusOut = snapshot.porcelainUnormal;
 
       const repoDirty = indexPorcelainDirty(repoStatusOut, caseInsensitive);
 
@@ -1057,6 +1378,7 @@ async function runClassifySessionChangeGitStates(
         for (const [bh, relList] of relsByBaseline) {
           const committedRes = await readCommittedPathsSinceBaseline(
             canonicalTop,
+            repoLockKey,
             bh,
             headSha,
             relList,
@@ -1142,7 +1464,40 @@ async function runClassifySessionChangeGitStates(
       if (deferredEntries.length > 0) {
         let ignoredDirty: PorcelainDirtyIndex | null = null;
         if (ignoredCheckRels.length > 0) {
-          ignoredDirty = await scanIgnoredDirty(canonicalTop, ignoredCheckRels, caseInsensitive, 15000);
+          let ignoreCacheCtx: { checkoutKey: string; ignoreSig: string } | undefined;
+          if (!opts?.fresh && snapshot.ignoreSig) {
+            // 叠加待检文件全祖先子目录 .gitignore 指纹（含中间祖先目录），防止嵌套 .gitignore 改动命中旧 pathIgnoreCache。
+            const topKey = workspacePathKey(canonicalTop);
+            const ancestorDirs = new Set<string>();
+            for (const rel of ignoredCheckRels) {
+              let cur = dirname(join(canonicalTop, rel));
+              for (let depth = 0; depth < 64; depth += 1) {
+                if (workspacePathKey(cur) === topKey) break;
+                ancestorDirs.add(cur);
+                const parent = dirname(cur);
+                if (parent === cur) break;
+                cur = parent;
+              }
+            }
+            const subIgnoreSig =
+              ancestorDirs.size === 0
+                ? snapshot.ignoreSig
+                : `${snapshot.ignoreSig}|S:${(
+                    await Promise.all(
+                      [...ancestorDirs]
+                        .sort()
+                        .map(async (d) => `${d}=${await statToken(join(d, '.gitignore'), false)}`),
+                    )
+                  ).join(',')}`;
+            ignoreCacheCtx = { checkoutKey, ignoreSig: subIgnoreSig };
+          }
+          ignoredDirty = await scanIgnoredDirty(
+            canonicalTop,
+            ignoredCheckRels,
+            caseInsensitive,
+            15000,
+            ignoreCacheCtx,
+          );
           if (!ignoredDirty) {
             checkFailed = true;
             return; // 无法确认是否忽略时保守不标 committed，并向安全闸报探测失败
@@ -1209,5 +1564,6 @@ async function runClassifySessionChangeGitStates(
     }),
   );
 
-  return { states: result, checkFailed };
+  const repoTops = [...byRepo.values()].map((b) => b.canonicalTop).sort();
+  return { states: result, checkFailed, repoTops, repoSnapMeta };
 }

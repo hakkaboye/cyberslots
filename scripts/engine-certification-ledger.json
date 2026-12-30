@@ -4154,7 +4154,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified",
       "capabilityAudit": {
         "auditedAt": "2026-12-23T14:14:16.859Z",
@@ -4497,7 +4497,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -4536,6 +4536,314 @@
         "gitHead": "808bb6f00dcabd0f332fd52ef194495e15060bed",
         "dirty": true,
         "filesSha256": "9d225f9b6c87c75886cf65c04ccc76a82487f9377f07ecb9018c9cc9e5b09dc6"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.6.5",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "948b688810f756d7c1f352fb5362a4a7d142e3bd81286a02e420161c526c2925",
+      "recordedAt": "2026-12-29T13:30:19.754Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 已逐条审阅 basic-turn、edit、question、question-multi、cancel、approval、shell、shell-error、subagent、plan、resume、background 的 out:proc:session/close 移除：仅录制收尾不再发该 RPC，不影响入站消费；edit 的 $.params.update.rawOutput 与 $.params.update.content[].content(.type/.text) 首轮缺失来自模型未调用 read，同版本 repeat-2/edit 第 27-28 帧仍保留 rawOutput 字符串与 content 文本且 drive=ok，无解码器退化。 (basic-turn:6, edit:10, question:6, question-multi:6, cancel:6, approval:6, shell:6, shell-error:6, subagent:6, plan:6, resume:6, background:6)",
+        "accepted-review: 12 个场景均 drive=ok 且 runtimeInvariantViolations 为空；basic-turn、cancel、approval、shell、shell-error、background、plan、resume 的 commands.update/models.update/thinking.update/usage.update 顺序差异属于启动与 I/O 时序，turn.ended、usage 和终态卡完整；edit 同版本 repeat-2 仍产出 read 文本卡；question 与 question-multi 的 permission.request/resolved 和 ask_user 多问作答完整；subagent 的 tool.upsert、background.status、background.task.upsert、任务书与过程流保留。文本长度、token、事件相对位置及工具选择差异无用户可见卡片、审批或子代理外观退化。"
+      ],
+      "revision": {
+        "gitHead": "e162532d2752e1b27dc943a48204e98e6367b1f8",
+        "dirty": true,
+        "filesSha256": "8b452f4399208aebda69dd99c8ed89e08d1b76a4a541d56229e6ff014939e88f"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-29T13:39:16.436Z",
+        "reason": "S1b-Delta 已核查官方 1.6.4/1.6.5 Changelog 与 agy/acp help：ACP ask_question 修复及错误步骤文本过滤不构成 Goal、steer、compact、swarm、tower、subagentRoles 等原生能力解锁；S1b-Reality 确认 antigravity.subagent.brain:response_id 是 PLANNER_RESPONSE 新增响应标识，不改变 totalTokens、totalDurationMs、totalToolUseCount 的既有来源，证据无 contradiction 或 regression；1.6.5 model-hot-switch 为 rpc-sent-unconfirmed，model 与 effort 均保持 next-turn，其余 unsupported 结论维持。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 19,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 1,
+          "unsupportedSubagentStats": 0,
+          "deferredSubagentStats": 0,
+          "nonHotSettingSwitches": 2,
+          "actionableSettingSwitches": 2,
+          "unclassifiedSettingSwitches": 0,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 1,
+          "total": 32
+        }
+      }
+    },
+    {
+      "engine": "opencode",
+      "version": "2.7.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "steer-ack",
+        "steer-cancel",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "5bdca87923224ad084507fb5302251f605b9ed482cbf6d1b4b370391cfafe776",
+      "recordedAt": "2026-12-29T13:42:36.630Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: opencode 2.6.7→2.7.0 wire 结构差异逐条审阅（19 场景；censusDiff：新增帧类型 0、消失帧类型 0、未分类帧 0、现场独有未覆盖帧 0）：background：in:ws:session.tool.progress 与 in:ws:session.tool.success 的 $.data.metadata.toolCalls[].input.limit 移除 2 处。该键是子代理检索工具的模型自选入参（基线录到 input={query,limit:10}，本次录到 input={query}）；同版本 2.7.0 另一份录制相对基线为 2 处新增、另两份录制整块 metadata.toolCalls 缺失（13–17 处），证明它随模型工具入参抖动而非协议删除；src 与 mobile 全仓零引用 metadata.toolCalls（usageKernel 的 toolCalls 是数值计数，非该数组），后台任务终态与续跑 turn 不受影响；同形态两份独立录制 run1 vs repeat-2/repeat-3 结构方差 0。edit：in:ws:session.tool.success 新增 $.data.metadata.files[].{file,patch,status,additions,deletions} 共 7 处纯加性字段（2.7.0 编辑工具成功帧附带结构化文件变更元数据），无删除、无类型变化、无疑似搬家；opencodeFrames 明确 v2 工具卡内容取自 data.input / data.content、不消费 data.metadata，全仓零引用 metadata.files，无解码器失明；edit 同版本 run1 vs repeat-2 结构方差 0。其余 17 场景 wire 结构差异为 0。 (background:2, edit:7)",
+        "accepted-review: opencode 2.7.0 staging expected.json 语义差异已逐场景核对用户可见后果（19 场景 drive=ok、runtimeInvariantViolations 全空、subagent.stats proven=1、contradiction=0、regressions=0）：approval、question、question-free-text、question-multi、shell、shell-error、background、edit、subagent 的 toolCallId / requestId 为上游动态标识（形态由 call_00_* 变为 call_<hex>，本端按不透明字符串透传，工具卡与审批/提问卡关联不受影响）；approval、basic-turn、capability-probe、compact、plan、question、question-free-text、question-multi、resume、shell、shell-error、steer、steer-ack、steer-cancel、subagent、todowrite 的 used / costUsd / size 为真实 token 与计费波动；basic-turn、edit、question-multi、shell-error、subagent、background、todowrite 的 text.delta ↔ thinking.delta 次序与条目数变化为模型输出差异，推理流仍走既有 thinking 通道；cancel 仅 _chunkCount 值变化；compact 压缩卡文本「已压缩上下文：14955 → ?」为真实压缩前后 token；resume 两段式续接 turn.started / turn.ended 与 usage 齐备；steer、steer-ack、steer-cancel 的 inbox 确认与取消帧与基线同构；subagent 由「主回合结束后子代理续跑 turn.ended(background)」变为「子代理在主回合内 join 收口」，对应上游 2.7.0 移除 subagent_join 特性开关（join 行为无条件化）、合成报告不再带 state=\"running\" 与仍在运行列表，子代理卡仍由 in_progress 走到 completed、background.status started/terminated 齐备、totalTokens 仍 proven，用户可见仅少一次后台续跑回合；工具卡、提问卡、审批卡、子代理卡、压缩卡外观与状态机无回归，故接受。"
+      ],
+      "revision": {
+        "gitHead": "aef303afc06da40d9d4a6040dd58f78d14582726",
+        "dirty": true,
+        "filesSha256": "9116a3f1060b5586c7b555005188b5e568682a5cdd9b7f72213084b8cfe20438"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-29T14:07:17.134Z",
+        "reason": "S1b-Delta（anomalyco/opencode v2.6.7..v2.7.0 源码 diff + packages/protocol/openapi.json 路径级比对）：仅新增 /api/experimental/session/:sessionID/side 与 /side/metadata（side_threads 实验端点）、移除本端未使用的 /api/experimental/location/scratch，已用端点 schema 零变化；packages/schema/src/session-event.ts 零 diff，帧类型集合不变；特性开关 registry 增 tool_updates / side_threads、删 subagent_join / compaction_jobs / codemode_shell_timeout / opencode_api / litellm_gateways / no_project，本端零引用这些开关；subagent_join 移除使子代理 join 行为无条件化（合成报告不再带 state=\"running\" 与仍在运行列表），不构成新能力解锁。S1b-Reality（engine-capability-evidence --check 与 doctor --capability-audit）：opencode.totalTokens 仍 proven，opencode.totalToolUseCount 仍 deferred（client-not-connected，本端未在子会话统计里累计去重工具调用数），opencode.totalDurationMs 仍 unobserved（protocol-absent），contradiction=0、regressions=0、sideChannelErrors=0；unsupported 13 项（goal、goalLiveEdit、swarm、tower、builtinAgentSwitches、builtinAgentTakeovers、nativeSkillPrompt、contextWindowPush、goalState、swarmState、towerState、thinkingTier、contextLostSignal）与 emulated 1 项（subagentRoles）维持原判、无失实理由；side_threads 为实验端点且本端无对应产品能力位，本期不接入。",
+        "triggerLevel": "recommended",
+        "counts": {
+          "unsupportedFaces": 13,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 2,
+          "unsupportedSubagentStats": 2,
+          "deferredSubagentStats": 1,
+          "nonHotSettingSwitches": 0,
+          "actionableSettingSwitches": 0,
+          "unclassifiedSettingSwitches": 0,
+          "waivedParityFaces": 3,
+          "unrecordableScenarios": 0,
+          "total": 21
+        }
+      }
+    },
+    {
+      "engine": "omp",
+      "version": "19.8.15",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "b1030d42a9bb8a33fb2f4ec3b072ef5af1d1b353335c1b8079ae45e8793efc43",
+      "recordedAt": "2026-12-29T13:25:05.386Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: omp 19.8.11→19.8.15 全 15 场景结构变化逐条审阅（basic-turn、edit、question、question-multi、cancel、approval、shell、shell-error、subagent、background、compact、plan、question-choice-free-text、resume、steer）：(1) 全部场景 in:rpc:response 的 get_state/get_available_models 目录漂移——$.data.dumpTools[].parameters.properties.*.description 与 $.data.dumpTools[].examples 上游删除（适配器只读 dumpTools[].name，见 ompRuntimeSync.refreshReadOnlyToolFace）、$.data.models[].supportsTools 删除（src 与 mobile 全仓零引用）、$.data.models[].inputConfig 新增（custom-models 的 input 副本，本端未消费）；(2) question 的 out:rpc:extension_ui_response data.next_step→data.choice 是模型自选 HTML 表单字段名，OmpControlPlane 解析与应答正常；(3) approval 与 shell 的 tool_execution_start/turn_end 工具入参与结果类型变化、background 的 6 处疑似搬家（subagent_event 与 tool_execution_* 字段重组）经 replay drive=ok 与 subagent.stats proven=3 复核无适配器失明；(4) plan 的 task 工具 $.args.items 删除、$.args.task 收敛为 array、edit details 新增 perFileResults/editedPaths/errorKind/firstChangedLine、read details 的 meta/displayContent/rowPrefixes 删除——本端 src 与 mobile 全仓零引用这些键；(5) tool_stream_update 帧本次首次入录，dialect 已登记 safe-ignore，unclassifiedFrames=0；(6) message_end 新增 message.providerRetries、tool_execution_start 少 intent（已有 args/输出回退取标题）。全部场景 drive=ok，未发现适配器消费字段退化。 (basic-turn:19, edit:19, question:21, question-multi:19, cancel:19, approval:25, shell:25, shell-error:19, subagent:26, background:39, compact:23, plan:385, question-choice-free-text:19, resume:19, steer:19)",
+        "accepted-review: omp 19.8.15 staging expected.json 语义差异已逐场景核对用户可见后果（basic-turn、edit、question、question-multi、cancel、approval、shell、shell-error、subagent、background、compact、plan、question-choice-free-text、resume、steer）：background 的 events.counts.background.task.upsert 10→8、shell 的 events.counts.tool.upsert 6→5、shell-error 的 messages 6→5 与 thinking/text/turn_end 位置变化、plan 的 permission.request 3→18 与 tool.upsert 41→122、subagent 的 permission 1→2 与子代理卡位移到 messages[4] 均为模型实际行为与卡片顺序差异（plan 方差 380<385、subagent 方差 10<26 已校准），运行时不变量与 subagent.stats proven=3 无回归；compact 的 events.counts.thinking.delta 21→0 为上游压缩回合不再流式吐 thinking（两遍录制一致 message_update 30→7），但 manual_compaction_start/end 与 compact 结果帧 summary/shortSummary/tokensBefore 齐备且 aborted=false，仅压缩期思考流外观变化；edit 的 messages[1].diff.path 由相对 WIRE_EDIT.txt 变为 <cwd>/WIRE_EDIT.txt 绝对路径，与 claude/pi/antigravity 基线同口径，EditCard 与 workspace 面板路径判定不受影响；其余场景为 VALUE_ONLY 值波动。全部场景 drive=ok，用户可见变化可接受。"
+      ],
+      "revision": {
+        "gitHead": "aef303afc06da40d9d4a6040dd58f78d14582726",
+        "dirty": true,
+        "filesSha256": "642b579b04e926b9d26c575da07b523c658c15788688d9e3abbc0ea8a42a56f6"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-29T14:06:51.827Z",
+        "reason": "S1b required（新增帧类型 tool_stream_update）已按 S1b-Delta + S1b-Reality 双步复查：S1b-Delta（oh-my-pi v19.8.11..v19.8.15 源码 diff 与 engine:protocol:diff）确认 modes/rpc/wire 协议产物 9 个文件零变化，modes/rpc 仅 rpc-btw（ternActions 加性）、rpc-mode（插件重载改走 session.reloadSources）、rpc-prompt-results（errorRequiresCompaction 只作 AIError.classifyMessage 入参、不下发新帧字段）三处非 wire 变更；tool_stream_update 在 19.8.11 上游已存在且 dialect 已登记 safe-ignore，unclassifiedFrames=0，不构成能力解锁。S1b-Reality（engine-capability-evidence --check 与 doctor --capability-audit）subagent.stats proven=3、contradiction=0、regressions=0、sideChannelErrors=0；unsupported 13 项（steerCancel、swarm、tower、builtinAgentSwitches、builtinAgentTakeovers、nativeSlashCommand、nativeSkillPrompt、nativeInject、nativeDocumentAttach、modelDocDetection、swarmState、towerState、contextLostSignal）与 emulated 3 项（fork、subagentRoles、steerAck）维持原判：catalog 新增的 models[].inputConfig 只是 custom-models 的 input 副本、无文档模态权威字段，modelDocDetection 仍不支持；contextLostSignal 仍无专用事件（errorRequiresCompaction 未进 wire）。本期不转 engine-onboard，理由未失实。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 13,
+          "emulatedFaces": 3,
+          "unsupportedSubagentFields": 2,
+          "unsupportedSubagentStats": 0,
+          "deferredSubagentStats": 0,
+          "nonHotSettingSwitches": 1,
+          "actionableSettingSwitches": 0,
+          "unclassifiedSettingSwitches": 0,
+          "waivedParityFaces": 4,
+          "unrecordableScenarios": 0,
+          "total": 23
+        }
+      }
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.6.5",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "6fc8606a9dd2b609c5e2f6fb8de9169e59d079e4c4594efe07763ad5be26b6c6",
+      "recordedAt": "2026-12-29T14:31:36.622Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: edit 的 in:proc:session/update 新增 $.params.update.rawOutput:string 与 $.params.update.content[].content(.type/.text)，来自模型追加 read 工具读取 WIRE_EDIT.txt；现有解码器可产出 completed 读取文本卡，其余 11 个场景结构为 0，全部 drive=ok 且 runtimeInvariantViolations 为空。 (edit:4)",
+        "accepted-review: basic-turn、edit、question、question-multi、cancel、approval、shell、shell-error、subagent、plan、resume、background 均 drive=ok；edit 的 edit diff 卡与新增 read 文本卡均 completed，其余场景仅 events[*].used/usage、messages[*].text、_mergedLength 与模型文本/I/O 方差，permission.request/resolved、background.status、子代理任务书及 turn.ended 均保持完整，无用户可见外观退化。"
+      ],
+      "revision": {
+        "gitHead": "aef303afc06da40d9d4a6040dd58f78d14582726",
+        "dirty": true,
+        "filesSha256": "fd66722a498f7e9364a5f7959e2a01bb3a3163ecf9ef4ad418ec9dea8904afbd"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-29T14:44:45.525Z",
+        "reason": "S1b-Delta 本次为 1.6.5 同版本稳定性转正，goal、goalLiveEdit、steer、steerCancel、compact、swarm、tower、subagentRoles、builtinAgentSwitches、builtinAgentTakeovers、nativeSlashCommand、nativeSkillPrompt、nativeInject、modelDocDetection、goalState、swarmState、towerState、steerAck、contextLostSignal 均未解锁，commandCatalog 仍 emulated，subagent.name 仍 unsupported；S1b-Reality 确认 sideChannel antigravity.subagent.brain:thinking 消失仅是本次子代理记录无可选思考内容，不影响 totalTokens、totalDurationMs、totalToolUseCount 的既有来源，能力证据无 contradiction 或 regression；model 与 effort 保持 next-turn。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 19,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 1,
+          "unsupportedSubagentStats": 0,
+          "deferredSubagentStats": 0,
+          "nonHotSettingSwitches": 2,
+          "actionableSettingSwitches": 2,
+          "unclassifiedSettingSwitches": 0,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 1,
+          "total": 32
+        }
+      }
+    },
+    {
+      "engine": "opencode",
+      "version": "2.7.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "steer-ack",
+        "steer-cancel",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "5bdca87923224ad084507fb5302251f605b9ed482cbf6d1b4b370391cfafe776",
+      "recordedAt": "2026-12-29T13:42:36.630Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "4218715936b54ce14d77932a5eca42dd3bce21e0",
+        "dirty": true,
+        "filesSha256": "54e113d51048a4e08a51b549d1937832ac82a4d2389ef712266c5d26f67ae74c"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-29T15:19:04.597Z",
+        "reason": "S1b-Delta（anomalyco/opencode v2.6.7..v2.7.0 源码 diff + packages/protocol/openapi.json 路径级比对）：仅新增 /api/experimental/session/:sessionID/side 与 /side/metadata（side_threads 实验端点）、移除本端未使用的 /api/experimental/location/scratch，已用端点 schema 零变化；packages/schema/src/session-event.ts 零 diff，帧类型集合不变；特性开关 registry 增 tool_updates / side_threads、删 subagent_join / compaction_jobs / codemode_shell_timeout / opencode_api / litellm_gateways / no_project，本端零引用这些开关；subagent_join 移除使子代理 join 行为无条件化（合成报告不再带 state=\"running\" 与仍在运行列表），不构成新能力解锁。S1b-Reality（engine-capability-evidence --check 与 doctor --capability-audit）：opencode.totalTokens 仍 proven，opencode.totalToolUseCount 仍 deferred（client-not-connected，本端未在子会话统计里累计去重工具调用数），opencode.totalDurationMs 仍 unobserved（protocol-absent），contradiction=0、regressions=0、sideChannelErrors=0；unsupported 13 项（goal、goalLiveEdit、swarm、tower、builtinAgentSwitches、builtinAgentTakeovers、nativeSkillPrompt、contextWindowPush、goalState、swarmState、towerState、thinkingTier、contextLostSignal）与 emulated 1 项（subagentRoles）维持原判、无失实理由；side_threads 为实验端点且本端无对应产品能力位，本期不接入。",
+        "triggerLevel": "none",
+        "counts": {
+          "totalMembers": 3,
+          "proven": 0,
+          "unproven": 1,
+          "deferred": 1,
+          "unobserved": 1,
+          "notApplicable": 0,
+          "contradiction": 0
+        }
+      }
+    },
+    {
+      "engine": "omp",
+      "version": "19.8.15",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "b1030d42a9bb8a33fb2f4ec3b072ef5af1d1b353335c1b8079ae45e8793efc43",
+      "recordedAt": "2026-12-29T13:25:05.386Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "4218715936b54ce14d77932a5eca42dd3bce21e0",
+        "dirty": true,
+        "filesSha256": "74707ad7d47174b44c18f6e4a5cd1848314eb036afe7945c115e568737f0003a"
       },
       "rollbackCompatible": true,
       "wireCompatible": false,

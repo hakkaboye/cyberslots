@@ -56,7 +56,10 @@ import {
   type CliResolveOptions,
 } from '../../platform/cliExecutable';
 import { expandWindowsEnvRefs } from '../../platform/processEnv';
-import { resolveSystemNode as sharedResolveSystemNode } from '../systemNode';
+import {
+  resolveSystemNode as sharedResolveSystemNode,
+  resolveSystemNodeAsync as sharedResolveSystemNodeAsync,
+} from '../systemNode';
 import { classifyEntry, type CliInstallType } from '../cliInstallType';
 
 import type { AppSettings, DshConfigSnapshot } from '@shared/types';
@@ -757,6 +760,17 @@ const cliProbe = createCliVersionProbe<DshResolveInput>({
       env: spec.env,
     };
   },
+  resolveAsync: async (input) => {
+    await sharedResolveSystemNodeAsync('DSH_NODE');
+    const spec = resolveDshLaunch(input, ['--version']);
+    return {
+      command: spec.command,
+      args: spec.args,
+      shell: spec.shell ?? false,
+      ...(spec.windowsCmdPassThrough ? { windowsCmdPassThrough: true } : {}),
+      env: spec.env,
+    };
+  },
   timeoutMs: 8_000,
   parse: (out) => parseCliSemverToken(out),
   readDirect: (input) => {
@@ -788,8 +802,9 @@ const cliProbe = createCliVersionProbe<DshResolveInput>({
 /** 版本探测：CLI 形态跑 `dsh --version`；源码树形态读根 package.json。
  *  **解析输入在这里发布**（唯一的咽喉点：快照路径与适配器路径都过它）——
  *  同步可用性闸门（`dshNativeHandoverAvailable`）拿不到 settings，只能读这里。 */
-function probeVersionAsync(input: DshResolveInput): Promise<string | undefined> {
+async function probeVersionAsync(input: DshResolveInput): Promise<string | undefined> {
   noteDshResolveInput(input);
+  await sharedResolveSystemNodeAsync('DSH_NODE');
   return cliProbe.versionAsync(input);
 }
 

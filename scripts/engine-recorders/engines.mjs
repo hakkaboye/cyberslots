@@ -879,7 +879,10 @@ const ENGINE_RUNNERS = {
   },
 
   async omp({ mod, args, recorder, cwd, plan }) {
-    const observer = createObserver(args);
+    // 传引擎 id：omp 19.x 同样是**延迟落盘**引擎（`#shouldHaveSessionFile` 延后到首条助手消息
+    // 才写 `.jsonl`，契约 604 下 `start()` 不得回未落盘锚点），observer 需要允许用
+    // `session.meta.patch.engineSessionId` 兜底会话锚点，否则 resume 录制必然失败。
+    const observer = createObserver(args, 'omp');
     const sessionDir = plan.sessionDir;
     mkdirSync(sessionDir, { recursive: true });
     const makeAdapter = (extra = {}) =>

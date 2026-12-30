@@ -177,7 +177,7 @@ describe('RaceFireSheet 摘录（携带本对话上下文）', () => {
   it('关掉选项 → 上传空串（显式不携带，服务端不兜底）', async () => {
     await render(HOST_MESSAGES);
     type(host.querySelector('textarea')!, '把 X 改成 Y');
-    const option = [...host.querySelectorAll('input[type="checkbox"]')][0]!;
+    const option = host.querySelector('button[aria-label="携带本对话上下文"]')!;
     click(option);
     const fire = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('发令'))!;
     click(fire);
@@ -357,14 +357,14 @@ describe('RaceFireSheet 摘录（携带本对话上下文）', () => {
 
   it('关闭携带时条目勾选框与助手胶囊禁用', async () => {
     await render(RICH_MESSAGES);
-    const option = host.querySelector('input[type="checkbox"]')!;
+    const option = host.querySelector('button[aria-label="携带本对话上下文"]')!;
     click(option);
     click(host.querySelector('button[aria-label="展开 / 收起"]')!);
-    const editor = option.closest('.rounded-xl') as HTMLElement;
+    const editor = option.closest('.rounded-2xl') as HTMLElement;
     expect(editor).toBeTruthy();
     const boxes = [...editor.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
-    expect(boxes.length).toBeGreaterThan(1);
-    expect(boxes.slice(1).every((b) => b.disabled)).toBe(true);
+    expect(boxes.length).toBeGreaterThan(0);
+    expect(boxes.every((b) => b.disabled)).toBe(true);
     const chip = [...editor.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('含助手分析'))!;
     expect(chip.disabled).toBe(true);
     // 模式分段与桌面同口径：关闭携带时不可切换（Segmented 无 disabled，走容器禁用 + onChange 守卫）。
@@ -558,5 +558,73 @@ describe('RaceFireSheet 摘录（携带本对话上下文）', () => {
     expect(seed).toContain('1. 【我的要求】用户改过的要求');
     expect(seed).toContain('分析完成');
     expect(seed).toContain('涉及文件：src/a.ts');
+  });
+
+  it('长对话窗口未加载完时经 race.seedCandidates 拉全会话提问、隐藏残缺警告并全量入发令配方', async () => {
+    const fullHistory = [
+      { kind: 'user', id: 'u0', turnId: 1, text: '最早一轮架构底线：零外部依赖', createdAt: 1 },
+      { kind: 'text', id: 'a0', turnId: 1, text: '已记录零外部依赖约束', streaming: false, createdAt: 2 },
+      { kind: 'user', id: 'u1', turnId: 2, text: '不要动 X 模块', createdAt: 3 },
+      { kind: 'text', id: 'a1', turnId: 2, text: '已核对 X 模块的调用链', streaming: false, createdAt: 4 },
+    ] as unknown as RemoteMessage[];
+    const fullItems = buildSeedItems(fullHistory as never, '', 'zh');
+    const callMock = client.call as unknown as ReturnType<typeof vi.fn>;
+    callMock.mockImplementation((method: string) => {
+      if (method === 'race.seedCandidates') {
+        return Promise.resolve({ totalMessages: fullHistory.length, items: fullItems });
+      }
+      return defaultImpl(method);
+    });
+    try {
+      // 本地窗口仅持有最后 1 轮（start = 2，incomplete = true）
+      await render(fullHistory.slice(2), true);
+
+      expect(callMock).toHaveBeenCalledWith('race.seedCandidates', { sessionId: 'sess-1', lang: 'zh' }, 15_000);
+      // 全量拉取成功后黄色残缺提示消失，展示全部 2/2 轮（含未加载到聊天页的 u0）
+      expect(host.textContent).not.toContain('只列出本机已加载的提问');
+      expect(host.textContent).toContain('已勾选 2/2 条');
+      click(host.querySelector('button[aria-label="展开 / 收起"]')!);
+      expect(host.textContent).toContain('最早一轮架构底线：零外部依赖');
+      expect(host.textContent).toContain('不要动 X 模块');
+
+      // 切到完整对话脉络并发令：contextRecipe 与 contextSeed 同时包含最早的 u0
+      click([...host.querySelectorAll('button')].find((b) => b.textContent?.includes('完整对话脉络'))!);
+      type(host.querySelector('textarea')!, '审辩完整方案');
+      click([...host.querySelectorAll('button')].find((b) => b.textContent?.includes('发令'))!);
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      const createCall = callMock.mock.calls.find((c) => c[0] === 'race.create');
+      expect(createCall).toBeTruthy();
+      const payload = createCall![1] as { contextSeed?: string; contextRecipe?: { includedIds?: string[]; mode?: string } };
+      expect(payload.contextRecipe?.mode).toBe('conversation');
+      expect(payload.contextRecipe?.includedIds).toEqual(['u0', 'u1']);
+      expect(payload.contextSeed).toContain('最早一轮架构底线：零外部依赖');
+      expect(payload.contextSeed).toContain('已记录零外部依赖约束');
+    } finally {
+      callMock.mockImplementation(defaultImpl);
+    }
+  });
+
+  it('本地窗口已完整时不发多余 race.seedCandidates；RPC 拒绝时自动降级回本地窗口并保留警告', async () => {
+    const callMock = client.call as unknown as ReturnType<typeof vi.fn>;
+    await render(HOST_MESSAGES, false);
+    expect(callMock.mock.calls.some((c) => c[0] === 'race.seedCandidates')).toBe(false);
+
+    // 切到未加载完的窗口且服务端报旧版本 -32601
+    callMock.mockClear();
+    callMock.mockImplementation((method: string) => {
+      if (method === 'race.seedCandidates') return Promise.reject(new Error('method_not_found'));
+      return defaultImpl(method);
+    });
+    try {
+      for (const r of roots.splice(0)) act(() => { r.unmount(); });
+      await render(HOST_MESSAGES, true);
+      expect(callMock).toHaveBeenCalledWith('race.seedCandidates', { sessionId: 'sess-1', lang: 'zh' }, 15_000);
+      expect(host.textContent).toContain('只列出本机已加载的提问');
+      expect(host.textContent).toContain('已勾选 1/2 条');
+    } finally {
+      callMock.mockImplementation(defaultImpl);
+    }
   });
 });

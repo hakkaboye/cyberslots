@@ -11,7 +11,7 @@
  * `test/streamKernel.imports.test.ts` 的宿主叶子窄判据守门：叶子可依赖宿主，
  * 但禁止 import 壳模块）。
  */
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { Braces, Check, ChevronDown, ChevronUp, Copy, Database, Globe, RotateCcw, TerminalSquare } from 'lucide-react';
 
@@ -20,13 +20,14 @@ import { selectionChipMarker } from '@shared/selectionChips';
 import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import { filterStandaloneSessionLinks, formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { escapeHtml } from '@shared/text';
-import type { ChatSelection, UnifiedMessage, WebDebugCard } from '@shared/types';
+import { isSidecarBlobRef, type ChatSelection, type UnifiedMessage, type WebDebugCard } from '@shared/types';
 import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
 import { webDebugCardKindI18nKey } from '@shared/webDebugCard';
 
 import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
 import { useT, type MsgKey } from '../../../i18n';
 import { useChatStore } from '../../../store/chatStore';
+import { showToast } from '../../../store/toastStore';
 import { useUserBubbleStatusContext } from '../MessageContexts';
 import { useRaceStore } from '../../../store/raceStore';
 import { ATTACHMENT_IMAGE_RE, escapeAttr, splitChipMarkers } from '../../../chipMarkers';
@@ -441,6 +442,137 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
   // 排成全文高度（动辄上千 px），下一帧才回缩 —— 离底时这一缩会把 scrollTop 顶过
   // 新的 maxScroll，被钳到会话末尾（手机端实拍复现，见探针 probes/_mobile-scroll）。
   const [viewing, setViewing] = useState<{ list: ChatSelection[]; index: number } | null>(null);
+  const bodyScopeKey = `${sessionId}\0${msg.id}`;
+  // 绑定到具体 msg 对象引用（与 DeferredMessageBodySlot 同口径）：同 id 新修订（如 user.echo 覆写）到达时自动失效旧水合体与在途响应。
+  const [hydratedBody, setHydratedBody] = useState<{
+    scopeKey: string;
+    msgRef: UnifiedMessage;
+    text?: string;
+    selections?: ChatSelection[];
+  } | null>(null);
+  const [bodyStatus, setBodyStatus] = useState<{
+    scopeKey: string;
+    msgRef: UnifiedMessage;
+    state: 'loading' | 'error';
+  } | null>(null);
+  const activeBodyRef = useRef<{ scopeKey: string; msgRef: UnifiedMessage } | null>({
+    scopeKey: bodyScopeKey,
+    msgRef: msg,
+  });
+  activeBodyRef.current = { scopeKey: bodyScopeKey, msgRef: msg };
+  useEffect(() => {
+    return () => {
+      activeBodyRef.current = null;
+    };
+  }, []);
+  const loadingBody = Boolean(
+    bodyStatus && bodyStatus.scopeKey === bodyScopeKey && bodyStatus.msgRef === msg && bodyStatus.state === 'loading',
+  );
+  const bodyLoadError = Boolean(
+    bodyStatus && bodyStatus.scopeKey === bodyScopeKey && bodyStatus.msgRef === msg && bodyStatus.state === 'error',
+  );
+  const hasDeferredSelections = Boolean(
+    !msg.selections?.length && isSidecarBlobRef(msg.selectionsRef),
+  );
+  const hasDeferredText = Boolean(isSidecarBlobRef(msg.bodyRef));
+  const matchedBody =
+    hydratedBody && hydratedBody.scopeKey === bodyScopeKey && hydratedBody.msgRef === msg
+      ? hydratedBody
+      : undefined;
+  const effectiveText = matchedBody?.text ?? msg.text;
+  const effectiveSelections = msg.selections?.length ? msg.selections : matchedBody?.selections;
+  // 若 selections 已外置但带有轻量 selectionSummaries，构造切分用轻量桩以即时原位渲染行内魔法贴胶囊；
+  // 点击时经 loadDeferredBody 按需无损水合完整 ChatSelection 快照再打开详情弹窗。
+  const chipMarkerSelections = useMemo<ChatSelection[] | undefined>(() => {
+    if (effectiveSelections?.length) return effectiveSelections;
+    if (!msg.selectionSummaries?.length) return undefined;
+    return msg.selectionSummaries.map((sum): ChatSelection => {
+      if (sum.kind === 'annotation') {
+        return {
+          kind: 'annotation',
+          id: sum.id,
+          url: sum.url,
+          instruction: sum.instruction,
+          ...(sum.selector ? { selector: sum.selector } : {}),
+        };
+      }
+      if (sum.kind === 'terminal') {
+        return {
+          id: sum.id,
+          termId: '',
+          cwd: sum.cwd,
+          fileName: sum.fileName,
+          text: sum.lineCount > 1 ? '\n'.repeat(sum.lineCount - 1) : '',
+        };
+      }
+      if (sum.kind === 'race_artifact') {
+        return {
+          kind: 'race_artifact',
+          id: sum.id,
+          raceId: sum.raceId,
+          artifactKind: sum.artifactKind,
+          title: sum.title,
+          ...(sum.roleLabel ? { roleLabel: sum.roleLabel } : {}),
+          text: '',
+        };
+      }
+      const dot = sum.fileName.lastIndexOf('.');
+      return {
+        id: sum.id,
+        path: sum.path,
+        fileName: sum.fileName,
+        ext: dot > 0 ? sum.fileName.slice(dot + 1) : '',
+        startLine: sum.startLine,
+        endLine: sum.endLine,
+        text: '',
+      };
+    });
+  }, [effectiveSelections, msg.selectionSummaries]);
+  const loadDeferredBody = async (): Promise<{ text?: string; selections?: ChatSelection[] } | null> => {
+    const fetchFn = window.cyberslots?.sessionMessageBodyGet;
+    const targetScope = bodyScopeKey;
+    const targetMsg = msg;
+    if (typeof fetchFn !== 'function') {
+      setBodyStatus({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
+      return null;
+    }
+    setBodyStatus({ scopeKey: targetScope, msgRef: targetMsg, state: 'loading' });
+    try {
+      const res = await fetchFn(sessionId, msg.id);
+      if (activeBodyRef.current?.scopeKey !== targetScope || activeBodyRef.current?.msgRef !== targetMsg) return null;
+      if (!res) {
+        setBodyStatus({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
+        return null;
+      }
+      const next = {
+        scopeKey: targetScope,
+        msgRef: targetMsg,
+        ...(res.body.text !== undefined ? { text: res.body.text } : {}),
+        ...(res.body.selections ? { selections: res.body.selections } : {}),
+      };
+      setHydratedBody(next);
+      setBodyStatus((prev) =>
+        prev && prev.scopeKey === targetScope && prev.msgRef === targetMsg ? null : prev,
+      );
+      return next;
+    } catch {
+      if (activeBodyRef.current?.scopeKey === targetScope && activeBodyRef.current?.msgRef === targetMsg) {
+        setBodyStatus({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
+      }
+      return null;
+    }
+  };
+  const openInlineSelection = (sel: ChatSelection): void => {
+    if (effectiveSelections?.length || !hasDeferredSelections) {
+      setViewing({ list: [sel], index: 0 });
+      return;
+    }
+    void loadDeferredBody().then((res) => {
+      if (!res?.selections?.length) return;
+      const idx = res.selections.findIndex((item) => item.id === sel.id);
+      setViewing({ list: res.selections, index: idx >= 0 ? idx : 0 });
+    });
+  };
   const [textExpanded, setTextExpanded] = useState(false);
   const [textFit, setTextFit] = useState<'unknown' | 'overflow' | 'fit'>('unknown');
   const textRef = useRef<HTMLDivElement>(null);
@@ -449,7 +581,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
     // 实测仍在 layout 期完成（paint 前）：长文首帧即终态；短文切到 fit 只是解除一个
     // 本来就未生效的 maxHeight，零高度变化。
     if (el) setTextFit(el.scrollHeight > USER_TEXT_CLAMP_PX + 2 ? 'overflow' : 'fit');
-  }, [msg.text]);
+  }, [effectiveText]);
   const overflowing = textFit === 'overflow';
   const clamped = textFit !== 'fit';
   // 限高总高恒定：已实测溢出时正文让出按钮那一行（正文 229 + 按钮 26 = 未实测时的 255），
@@ -506,14 +638,37 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
   const copyQuestion = (): void => {
     const images = (msg.attachments ?? []).filter((p) => ATTACHMENT_IMAGE_RE.test(p));
     const lang = useChatStore.getState().settings?.language === 'en' ? 'en' : 'zh';
-    const plainFallback = buildQuestionCopyPlainText(msg, lang);
-    if (!plainFallback && !images.length) return;
+    const initialMsg = { ...msg, text: effectiveText, selections: effectiveSelections };
+    const initialPlain = buildQuestionCopyPlainText(initialMsg, lang);
+    if (!initialPlain && !images.length && !hasDeferredSelections && !hasDeferredText) return;
+    const needHydrateSelections = hasDeferredSelections && !effectiveSelections?.length;
+    const needHydrateText = hasDeferredText && matchedBody?.text === undefined;
     void (async () => {
+      let copyTextValue = effectiveText;
+      let copySelectionsValue = effectiveSelections;
+      if (needHydrateSelections || needHydrateText) {
+        const fetched = await loadDeferredBody();
+        if (
+          !fetched ||
+          (needHydrateText && typeof fetched.text !== 'string') ||
+          (needHydrateSelections && !fetched.selections?.length)
+        ) {
+          showToast({ message: t('readFailed'), kind: 'warn' });
+          return;
+        }
+        if (fetched.text !== undefined) copyTextValue = fetched.text;
+        if (fetched.selections) copySelectionsValue = fetched.selections;
+      }
+      const plainFallback = buildQuestionCopyPlainText(
+        { ...msg, text: copyTextValue, selections: copySelectionsValue },
+        lang,
+      );
+      if (!plainFallback && !images.length) return;
       // 剪贴板一次写入多表示：text/plain = 序列化正文（外部应用兼容）；
       // text/html = 应用内可还原容器（图片内嵌 + 胶囊 + 选区快照）；
       // 单图时再附原生位图表示，外部应用（微信/Word 等）可直接粘出图片。
       // 富路径失败由 copyRich 内部退回纯文本。
-      const html = await buildQuestionCopyHtml(msg.text, msg.attachments, msg.selections, t, msg.sessionLinks);
+      const html = await buildQuestionCopyHtml(copyTextValue, msg.attachments, copySelectionsValue, t, msg.sessionLinks);
       // 取位图失败（附件在 attach 后被删、IPC 抖动）不该拖垮整条复制：
       // 兜住它，让 text/plain + text/html 照常写进去。
       const imageDataUrl =
@@ -522,30 +677,33 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
           : undefined;
       await copyRich({ text: plainFallback, html, imageDataUrl: imageDataUrl || undefined });
     })().catch(() => {
-      // 最后一道网：前置步骤（如上一步的 buildQuestionCopyHtml）抛了也不能静默 ——
-      // 退回纯文本复制并照常给反馈（旧实现的 .catch 覆盖到这里）。
-      void copyRich({ text: plainFallback });
+      // 最后一道网：仅非延迟缺失态才退回纯文本复制；延迟字段未水合成功绝不悄悄复制残缺提问。
+      if (needHydrateSelections || needHydrateText) {
+        showToast({ message: t('readFailed'), kind: 'warn' });
+        return;
+      }
+      if (initialPlain) void copyRich({ text: initialPlain });
     });
   };
   // readOnly（子代理任务书合成气泡 `st-prompt`）：不走 copyQuestion —— 合成消息无附件，
   // 也不必构建富文本 / 选区 HTML，纯文本写入即可（仍共用同一个 useCopyFeedback 反馈）。
-  const onCopyClick = readOnly ? (): void => void copyRich({ text: msg.text }) : copyQuestion;
+  const onCopyClick = readOnly ? (): void => void copyRich({ text: effectiveText }) : copyQuestion;
   // 提问气泡排版与边距策略：走 @shared/userBubbleLayout 单一真源纯函数，
   // 包含实体块统一采用 p-2.5 四向等宽环带，纯文本采用 px-3 py-2.5，彻底消除原 px-4 导致的 16px 偏心失衡。
-  const annSelections = (msg.selections ?? []).filter(isAnnotationSelection);
-  const standaloneLinks = filterStandaloneSessionLinks(msg.sessionLinks, msg.text);
+  const annSelections = (effectiveSelections ?? []).filter(isAnnotationSelection);
+  const standaloneLinks = filterStandaloneSessionLinks(msg.sessionLinks, effectiveText);
   const hasStandaloneLinks = standaloneLinks.length > 0;
   // 手机上传的非图片附件：判定与胶囊行都在 `./UserDocumentChips`（契约 452）。
   // 工作区文件引用（fileAttachments 魔法贴）仍由正文标记切分，绝不在这里重复展示。
   const layout = resolveUserBubbleLayout({
-    text: msg.text,
+    text: effectiveText,
     attachments: msg.attachments,
     documentNames: uploadedDocumentNames(msg.attachments),
     webDebugCard: msg.webDebugCard,
     hasAnnotationCards: annSelections.length > 0,
     hasSessionLinks: hasStandaloneLinks,
   });
-  const hasFollowingAfterAnn = hasStandaloneLinks || !!msg.webDebugCard || (!msg.webDebugCard && !!msg.text.trim());
+  const hasFollowingAfterAnn = hasStandaloneLinks || !!msg.webDebugCard || (!msg.webDebugCard && !!effectiveText.trim());
   const bubblePaddingClass = layout.bubblePaddingClass;
 
   return (
@@ -576,11 +734,46 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
           {/* 未含行内 `⟦SL:id⟧` 标记的关联会话胶囊（如移动端发起或纯附加元数据） */}
           <UserSessionLinkRow
             sessionLinks={msg.sessionLinks}
-            text={msg.text}
-            bottomMarginClass={!msg.webDebugCard && !!msg.text.trim() ? 'mb-1.5' : ''}
+            text={effectiveText}
+            bottomMarginClass={!msg.webDebugCard && !!effectiveText.trim() ? 'mb-1.5' : ''}
           />
+          {/* 外置大选区轻量占位胶囊（无 selectionSummaries 或纯选区无正文时展示）：点击按需无损拉取完整 selections */}
+          {hasDeferredSelections && !effectiveSelections?.length && (!chipMarkerSelections?.length || !effectiveText.trim()) && (
+            <div className={effectiveText.trim() ? 'mb-1.5' : ''}>
+              <button
+                type="button"
+                disabled={loadingBody}
+                onClick={() => {
+                  void loadDeferredBody().then((res) => {
+                    if (res?.selections?.length) setViewing({ list: res.selections, index: 0 });
+                  });
+                }}
+                className="oc-file-chip oc-sel-chip cursor-pointer text-left transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98]"
+              >
+                <span>{loadingBody ? t('loading') : (msg.pinLabel || t('selClickToView'))}</span>
+                {(msg.selectionCount ?? msg.selectionsRef?.count) ? (
+                  <span className="oc-sel-range">×{msg.selectionCount ?? msg.selectionsRef?.count}</span>
+                ) : null}
+              </button>
+            </div>
+          )}
+          {/* 单条超大用户正文在分页传输中被 bodyRef 延迟占位时的按需加载入口 */}
+          {!msg.webDebugCard && hasDeferredText && matchedBody?.text === undefined && (
+            <button
+              type="button"
+              data-deferred-user-expand=""
+              disabled={loadingBody}
+              onClick={() => void loadDeferredBody()}
+              className="flex items-center gap-1.5 text-[12px] text-ink-soft transition hover:text-ink"
+            >
+              <span>{loadingBody ? t('loading') : (msg.pinLabel ? `${msg.pinLabel} · ${t('expand')}` : t('expand'))}</span>
+            </button>
+          )}
+          {bodyLoadError && (
+            <div className="mb-1 text-[11px] text-err">{t('readFailed')}</div>
+          )}
           {/* 正文：未展开时限高 + 底部渐隐遮罩（风格对齐 PlanDocCard 预览）；纯卡片提问不占空行 */}
-          {!msg.webDebugCard && !!msg.text && (
+          {!msg.webDebugCard && !!effectiveText && (
             <>
           <div className="relative">
             <div
@@ -588,7 +781,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
               className="overflow-hidden"
               style={textExpanded || !clamped ? undefined : { maxHeight: clampPx }}
             >
-              {renderUserTextWithChips(msg.text, msg.attachments, msg.selections, msg.sessionLinks, sessionId, t, (sel) => setViewing({ list: [sel], index: 0 }))}
+              {renderUserTextWithChips(effectiveText, msg.attachments, chipMarkerSelections, msg.sessionLinks, sessionId, t, openInlineSelection)}
             </div>
             {overflowing && !textExpanded && (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-bg-hover to-transparent" />

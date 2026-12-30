@@ -10,7 +10,7 @@
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UnifiedMessage } from "@shared/types";
 
 import PlanWidget from "./PlanWidget";
@@ -156,5 +156,91 @@ describe("PlanWidget 待办行条关闭与复活接线", () => {
       root.render(<PlanWidget sessionId="s-rail" />);
     });
     expect(host.textContent).toContain("待办");
+  });
+
+  it("Round-4 P1 回归：延迟 bodyRef 计划水合返回空数组 planEntries=[] 时清除占位并收起行条（绝不永久卡在加载中）", async () => {
+    const prevCs = window.cyberslots;
+    const deferredPlan: PlanMsg = {
+      kind: "plan",
+      id: "p-empty-def",
+      turnId: 1,
+      createdAt: 200,
+      entries: [],
+      bodyRef: { kind: "sidecar-blob", ref: "__inline__", bytes: 12_000 },
+    };
+    window.cyberslots = {
+      ...(prevCs ?? {}),
+      sessionMessageBodyGet: vi.fn(async () => ({
+        sessionId: "s-rail-empty",
+        messageId: "p-empty-def",
+        kind: "plan" as const,
+        storeRev: 3,
+        body: { planEntries: [] },
+      })),
+    } as typeof window.cyberslots;
+    seed("s-rail-empty", [{ kind: "user", id: "u1", turnId: 1, text: "hi", createdAt: 100 }, deferredPlan], "running");
+    try {
+      await act(async () => {
+        root.render(<PlanWidget sessionId="s-rail-empty" />);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const updated = useChatStore.getState().ui["s-rail-empty"]?.messages.find((m) => m.id === "p-empty-def");
+      expect(updated?.kind === "plan" ? updated.bodyRef : undefined).toBeUndefined();
+      expect(host.textContent ?? "").toBe("");
+    } finally {
+      window.cyberslots = prevCs;
+    }
+  });
+
+  it("Round-5 P1 回归：延迟 bodyRef 计划水合失败时呈现错误态与重试按钮，点击重试后成功水合", async () => {
+    const prevCs = window.cyberslots;
+    const deferredPlan: PlanMsg = {
+      kind: "plan",
+      id: "p-retry-def",
+      turnId: 1,
+      createdAt: 200,
+      entries: [],
+      bodyRef: { kind: "sidecar-blob", ref: "__inline__", bytes: 12_000 },
+    };
+    const fetchSpy = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockResolvedValueOnce({
+        sessionId: "s-rail-retry",
+        messageId: "p-retry-def",
+        kind: "plan" as const,
+        storeRev: 4,
+        body: {
+          planEntries: [
+            { status: "completed" as const, content: "已完成" },
+            { status: "in_progress" as const, content: "进行中" },
+          ],
+        },
+      });
+    window.cyberslots = {
+      ...(prevCs ?? {}),
+      sessionMessageBodyGet: fetchSpy,
+    } as typeof window.cyberslots;
+    seed("s-rail-retry", [{ kind: "user", id: "u1", turnId: 1, text: "hi", createdAt: 100 }, deferredPlan], "running");
+    try {
+      await act(async () => {
+        root.render(<PlanWidget sessionId="s-rail-retry" />);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(host.querySelector("[data-plan-hydrate-error]")).not.toBeNull();
+      const retryBtn = host.querySelector("button[data-plan-hydrate-retry]") as HTMLButtonElement | null;
+      expect(retryBtn).not.toBeNull();
+      await act(async () => {
+        retryBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(host.querySelector("[data-plan-hydrate-error]")).toBeNull();
+      expect(host.textContent).toContain("1/2");
+    } finally {
+      window.cyberslots = prevCs;
+    }
   });
 });

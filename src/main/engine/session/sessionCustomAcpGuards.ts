@@ -12,6 +12,7 @@ import {
   type AdminCustomAcpProfile,
 } from '@shared/customAcp';
 import { resolveEffectivePromptUsageMode } from '@shared/customAcpCatalog';
+import { sanitizeDshPresetForContext } from '@shared/dshPresets';
 import { isCustomAcpEngine } from '@shared/engines';
 import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { inheritPermissionMode } from '@shared/permissionModes';
@@ -245,9 +246,11 @@ export function resolveSessionSwitchTarget(params: {
   const defaults = settings.engineDefaults?.[engine];
   const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
   const defaultsEffort = opts?.effort !== undefined ? opts.effort || undefined : defaults?.effort || undefined;
-  const targetPreset = !supportsAgentPreset
+  const allowChatPreset = srcMeta.chatMode === 'chat';
+  const rawPreset = !supportsAgentPreset
     ? undefined
     : opts?.agentPreset || (engineChanged ? defaults?.agentPreset || undefined : srcMeta.agentPreset) || undefined;
+  const targetPreset = sanitizeDshPresetForContext(rawPreset, allowChatPreset);
   const customAcp = isCustomAcpEngine(engine);
   const targetAcpProfile = customAcp
     ? customAcpProfileStore.getProfile(opts?.customAcpEngineId?.trim() || (isCustomAcpEngine(srcMeta.engine) ? srcMeta.customAcpEngineId : undefined))

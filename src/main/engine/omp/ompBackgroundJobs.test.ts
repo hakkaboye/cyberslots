@@ -2,7 +2,27 @@ import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import { BackgroundLedger } from '../backgroundLedger';
 import { TurnLifecycleKernel } from '../ir';
+import { SubagentStream } from '../subagentStream';
 import { OmpBackgroundJobs } from './ompBackgroundJobs';
+import type { SubagentView } from './ompWire';
+
+function makeDetachedView(id: string, parentToolCallId: string): SubagentView {
+  return {
+    id,
+    viewKey: `${parentToolCallId}:${id}`,
+    cardId: parentToolCallId,
+    parentToolCallId,
+    turnId: 1,
+    title: id,
+    detached: true,
+    splitCard: false,
+    stream: new SubagentStream({ emit: () => {} }),
+    line: '',
+    confirmed: true,
+    resultLen: 0,
+    terminated: false,
+  };
+}
 
 function makeJobs() {
   const events: EngineEvent[] = [];
@@ -63,5 +83,52 @@ describe('OmpBackgroundJobs', () => {
     expect(backfillSubagentResults).toHaveBeenCalledTimes(1);
     jobs.scanToolResultText('c1', 'bash', 'short', 'update');
     expect(backfillSubagentResults).toHaveBeenCalledTimes(1);
+  });
+
+  it('tracks detached subagent in bgLedger across isTerminal and settles ledger + rail together', () => {
+    const { jobs, bgLedger, events } = makeJobs();
+    const view = makeDetachedView('SubA', 'call_sub_1');
+
+    jobs.ensureSubagentBackgroundTask(view);
+    expect(bgLedger.alive).toBe(1);
+    expect(events.some((e) => e.type === 'background.task.upsert' && e.task.id === 'subagent:call_sub_1:SubA')).toBe(
+      true,
+    );
+
+    jobs.registerAsyncWork();
+    expect(bgLedger.alive).toBe(2);
+
+    // isTerminal=true settles synthetic rpc:async key but preserves live detached subagent key.
+    jobs.settleBackgroundJobs({ keepLiveAsyncJobs: true });
+    expect(bgLedger.alive).toBe(1);
+
+    jobs.settleSubagentBackgroundTask(view, 'completed');
+    expect(bgLedger.alive).toBe(0);
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'background.task.settled' &&
+          e.taskId === 'subagent:call_sub_1:SubA' &&
+          e.status === 'completed',
+      ),
+    ).toBe(true);
+  });
+
+  it('drains residual bgTaskSigs keys as lost even when getSubagents no longer yields the view', () => {
+    const { jobs, events } = makeJobs();
+    const view = makeDetachedView('OrphanSub', 'call_orphan');
+
+    jobs.ensureSubagentBackgroundTask(view);
+    // makeJobs().getSubagents returns [] — residual key must still be settled as lost.
+    jobs.settleLostBackgroundTasks('ceiling');
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'background.task.settled' &&
+          e.taskId === 'subagent:call_orphan:OrphanSub' &&
+          e.status === 'lost' &&
+          e.error === 'ceiling',
+      ),
+    ).toBe(true);
   });
 });

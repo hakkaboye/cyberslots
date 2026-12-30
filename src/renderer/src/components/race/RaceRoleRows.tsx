@@ -19,11 +19,12 @@ import type { ReactNode } from 'react';
 
 import type { EngineId, PartialEngineMap } from '@shared/types';
 import type { ModelOption } from '@shared/modelCatalog';
-import { withCurrent } from '@shared/modelCatalog';
+import { resolveModelDisplayParts, withCurrent } from '@shared/modelCatalog';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import type { EngineResolvedTargetFields, EngineTargetSelectionLike } from '@shared/engineTargetDefaults';
 import { effortLabel } from '@shared/format';
 import type { RaceRole, TuneRolePhase } from '@shared/race';
+import { ModelPillLabel } from '@shared-ui/components/ModelPillLabel';
 import { raceRoleKey, useT, type MsgKey } from '../../i18n';
 import { ENGINE_LABELS, EngineIcon } from '../EngineIcon';
 import { Select } from '../Select';
@@ -34,8 +35,11 @@ import { Tip } from '../Tip';
  * 首列 116px 容得下「审计 1」+ 引擎微标 + 行内阶段徽标及第二行角色选择器；末列 96px 与思考档文案等宽。
  */
 export const RACE_ROLE_GRID = 'grid-cols-[116px_1fr_1.4fr_96px]';
+/** 静谧排版行（发令 / 设置共用）：单行等高、零外框、引擎列留足常见全称宽度、思考深度靠右紧凑贴边。 */
+export const RACE_ROLE_SPEC_GRID = 'grid-cols-[122px_130px_minmax(0,1fr)_72px]';
 /** DSH 模式附翼栅格：左列留空，控件左缘与上方「引擎」列同轴（契约 261）。 */
 const PRESET_GRID = 'grid-cols-[116px_1fr]';
+const SPEC_PRESET_GRID = 'grid-cols-[122px_1fr]';
 
 export interface RaceRoleRowValue {
   engine: EngineId;
@@ -92,11 +96,14 @@ export interface RaceRoleRowsProps {
   meta?: Partial<Record<RaceRole, RaceRoleRowMeta>>;
   /** 可选自定义角色展示名（如多路审计时显示「审计 1 / 审计 2 / 审计 3」）。 */
   roleLabels?: Partial<Record<RaceRole, string>>;
-  /** 首列第二行附加插槽（如审计角色预设无边框幽灵选择器）。 */
+  /** 首列第二行附加插槽（如调整角色弹窗的审计角色预设无边框幽灵选择器）。 */
   roleExtra?: Partial<Record<RaceRole, ReactNode>>;
+  /** 首列内联替换插槽（`spec` 模式下审计行直接展示职责预设选择器，保持全部角色等高单行）。 */
+  roleInline?: Partial<Record<RaceRole, ReactNode>>;
   /** 行根 data-* 属性名；调整角色弹窗用 `data-tune-role`（回归锚点）。 */
   rowDataAttr?: 'data-race-role' | 'data-tune-role';
-  variant?: 'plain' | 'card';
+  /** `spec` = 静谧纯排版（发令 / 设置），`card` = 调整角色独立卡，`plain` = 传统表格行。 */
+  variant?: 'plain' | 'card' | 'spec';
   /** 角色字段变更：调用方自行补默认值 / 脏值比较 / 落库。 */
   onChange: (role: RaceRole, patch: Partial<RaceRoleRowValue>) => void;
 }
@@ -113,6 +120,7 @@ export function RaceRoleRows({
   meta,
   roleLabels,
   roleExtra,
+  roleInline,
   rowDataAttr = 'data-race-role',
   variant = 'plain',
   onChange,
@@ -144,19 +152,62 @@ export function RaceRoleRows({
         const showRolePresetHint = presetSupported && role !== 'builder';
         const presetLabel = d.agentPreset === 'minimal' ? t('agentPresetMinimal') : t('agentPresetStandard');
         const phase = meta?.[role]?.phase;
-        const presetSelectCls =
-          'min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent';
+        const isCard = variant === 'card';
+        const isSpec = variant === 'spec';
+        const presetSelectCls = isSpec
+          ? 'min-w-0 rounded-md px-1.5 py-0.5 text-[11.5px] font-normal text-ink-soft outline-none transition-colors hover:bg-bg-hover/80 hover:text-ink focus-visible:ring-1 focus-visible:ring-accent/40'
+          : 'min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent';
+        const gridCls = isSpec ? RACE_ROLE_SPEC_GRID : RACE_ROLE_GRID;
+        const presetGridCls = isSpec ? SPEC_PRESET_GRID : PRESET_GRID;
+        const inlineNode = roleInline?.[role];
+        const currentModelOpt: ModelOption | undefined = modelItems.find((m) => m.value === effectiveModelId);
+        // 静谧表内统一按「模型项携带 provider 分组即展示柔和前缀」收口，避免跨引擎同表时部分行有前缀、部分行缺失。
+        const modelParts = isSpec && effectiveModelId
+          ? resolveModelDisplayParts(
+              currentModelOpt?.label ?? effectiveModelId,
+              currentModelOpt?.group,
+              currentModelOpt?.groupLabel,
+              true,
+            )
+          : null;
+        const engineUnavailable = Boolean(availability && availability[d.engine] === false);
+
+        const engineSelectCls = isSpec
+          ? 'min-w-0 rounded-md px-1.5 py-1 text-[11.5px] font-normal text-ink-soft outline-none transition-colors hover:bg-bg-hover/85 hover:text-ink focus-visible:ring-1 focus-visible:ring-accent/40'
+          : 'min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent';
+        const modelSelectCls = isSpec
+          ? 'min-w-0 rounded-md px-1.5 py-1 font-mono text-[11.5px] font-normal text-ink outline-none transition-colors hover:bg-bg-hover/85 focus-visible:ring-1 focus-visible:ring-accent/40 disabled:opacity-50'
+          : 'min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60';
+        const effortSelectCls = isSpec
+          ? 'min-w-0 rounded-md px-1.5 py-1 text-[11.5px] font-normal tabular-nums text-ink-faint outline-none transition-colors hover:bg-bg-hover/85 hover:text-ink focus-visible:ring-1 focus-visible:ring-accent/40 disabled:opacity-45'
+          : 'min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60';
 
         return (
           <div
             key={role}
             {...{ [rowDataAttr]: role }}
-            className={variant === 'card' ? 'rounded-xl border border-line/60 bg-bg-panel/70 px-3 py-2.5' : undefined}
+            className={
+              isCard
+                ? 'space-y-1.5 rounded-xl border border-line/60 bg-bg-panel/70 px-3 py-2.5'
+                : isSpec
+                  ? 'group/row rounded-lg px-1 py-0.5 transition-colors hover:bg-bg-hover/35'
+                  : undefined
+            }
           >
-            <div className={`mb-1.5 grid ${RACE_ROLE_GRID} items-center gap-2`}>
-              <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-ink">
+            <div className={`${isCard || isSpec ? '' : 'mb-1.5 '}grid ${gridCls} items-center ${isSpec ? 'gap-1.5' : 'gap-2'}`}>
+              <div className={`flex min-w-0 items-center gap-1.5 ${isSpec ? 'text-[12px]' : 'text-[12.5px]'} font-medium text-ink`}>
                 <EngineIcon engine={d.engine} size={13} className="shrink-0" />
-                {showRolePresetHint ? (
+                {inlineNode ? (
+                  showRolePresetHint ? (
+                    <Tip content={t('raceDshPresetLockedWhy')}>
+                      <div data-dsh-preset-hint={role} className="min-w-0 flex-1 cursor-help">
+                        {inlineNode}
+                      </div>
+                    </Tip>
+                  ) : (
+                    <div className="min-w-0 flex-1">{inlineNode}</div>
+                  )
+                ) : showRolePresetHint ? (
                   <Tip content={t('raceDshPresetLockedWhy')}>
                     <span data-dsh-preset-hint={role} className="min-w-0 cursor-help truncate">
                       {roleLabels?.[role] ?? t(raceRoleKey(role))}
@@ -173,8 +224,16 @@ export function RaceRoleRows({
               </div>
               <Select
                 value={d.engine}
+                quiet={isSpec}
                 onChange={(v) => onChange(role, { engine: v as EngineId })}
-                className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+                triggerContent={
+                  isSpec ? (
+                    <span className={engineUnavailable ? 'truncate text-ink-faint' : 'truncate'}>
+                      {ENGINE_LABELS[d.engine]}
+                    </span>
+                  ) : undefined
+                }
+                className={engineSelectCls}
               >
                 {engineOrder.map((eng) => (
                   <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
@@ -185,27 +244,43 @@ export function RaceRoleRows({
               </Select>
               <Select
                 value={effectiveModelId}
+                quiet={isSpec}
                 onChange={(v) => onChange(role, { modelId: v })}
                 items={modelItems.length > 0 ? modelItems : [{ value: '', label: '—', disabled: true }]}
                 disabled={modelItems.length === 0}
                 searchPlaceholder={t('ocSearchModel')}
                 emptyText={t('ocNoMatch')}
-                className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60"
+                triggerContent={
+                  modelParts ? (
+                    <ModelPillLabel
+                      parts={modelParts}
+                      showProvider={Boolean(modelParts.provider)}
+                      providerMaxWidthClass="max-w-[78px]"
+                      modelClassName="font-normal text-ink"
+                      providerClassName="font-normal text-ink-faint/70"
+                    />
+                  ) : undefined
+                }
+                className={modelSelectCls}
               />
               {effOpts.length === 0 && !effectiveEffort ? (
                 <Select
                   disabled
+                  quiet={isSpec}
+                  alignRight={isSpec}
                   value=""
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-faint opacity-60 outline-none"
+                  className={isSpec ? effortSelectCls : 'rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-faint opacity-60 outline-none'}
                 >
                   <option value="">—</option>
                 </Select>
               ) : (
                 <Select
                   value={effectiveEffort}
+                  quiet={isSpec}
+                  alignRight={isSpec}
                   onChange={(v) => onChange(role, { effort: v })}
                   disabled={effOpts.length === 0}
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60"
+                  className={effortSelectCls}
                 >
                   {effectiveEffort && !effOpts.includes(effectiveEffort) && (
                     <option value={effectiveEffort}>{effortLabel(effectiveEffort)}</option>
@@ -218,19 +293,20 @@ export function RaceRoleRows({
                 </Select>
               )}
             </div>
-            {roleExtra?.[role] && (
-              <div data-role-extra={role} className={`mb-2 grid ${PRESET_GRID} items-center gap-2`}>
+            {!inlineNode && roleExtra?.[role] && (
+              <div data-role-extra={role} className={`${isCard || isSpec ? '' : 'mb-2 '}grid ${presetGridCls} items-center gap-2`}>
                 <span />
                 <div className="min-w-0 w-fit">{roleExtra[role]}</div>
               </div>
             )}
             {showPreset && (
-              <div data-preset-wing="editable" className={`mb-1.5 grid ${PRESET_GRID} items-center gap-2`}>
+              <div data-preset-wing="editable" className={`${isCard ? '' : isSpec ? 'pb-1 ' : 'mb-1.5 '}grid ${presetGridCls} items-center ${isSpec ? 'gap-1.5' : 'gap-2'}`}>
                 <span />
-                <label className="flex items-center gap-2">
+                <label className="flex items-center gap-2 pl-1.5">
                   <span className="shrink-0 text-[11px] text-ink-faint">{t('agentPreset')}</span>
                   <Select
                     value={d.agentPreset ?? 'standard'}
+                    quiet={isSpec}
                     onChange={(v) => onChange(role, { agentPreset: v })}
                     className={presetSelectCls}
                   >
@@ -241,12 +317,12 @@ export function RaceRoleRows({
               </div>
             )}
             {showPresetReadonly && (
-              <div data-preset-wing="readonly" className={`mb-1.5 grid ${PRESET_GRID} items-center gap-2`}>
+              <div data-preset-wing="readonly" className={`${isCard ? '' : isSpec ? 'pb-1 ' : 'mb-1.5 '}grid ${presetGridCls} items-center ${isSpec ? 'gap-1.5' : 'gap-2'}`}>
                 <span />
                 <Tip content={t('raceDshPresetLockedWhy')}>
-                  <span className="flex w-fit cursor-help items-center gap-2 text-[11px] text-ink-faint">
+                  <span className="flex w-fit cursor-help items-center gap-2 pl-1.5 text-[11px] text-ink-faint">
                     <span className="shrink-0">{t('agentPreset')}</span>
-                    <span className="flex items-center gap-1 rounded-md border border-line bg-bg-panel px-2 py-0.5">
+                    <span className="flex items-center gap-1 rounded-md bg-bg-panel px-2 py-0.5">
                       {presetLabel}
                       <Lock size={10} />
                     </span>

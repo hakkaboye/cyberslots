@@ -131,13 +131,22 @@ function git(cwd: string, args: string[]): string {
   }).trim();
 }
 
-afterEach(() => {
+const activeTrackers: ChangeTracker[] = [];
+function makeTracker(): ChangeTracker {
+  const t = new ChangeTracker();
+  activeTrackers.push(t);
+  return t;
+}
+
+afterEach(async () => {
+  await Promise.all(activeTrackers.splice(0).map((t) => t.flushLedgers().catch(() => undefined)));
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
 });
 
-afterAll(() => {
+afterAll(async () => {
+  await Promise.all(activeTrackers.splice(0).map((t) => t.flushLedgers().catch(() => undefined)));
   rmSync(userData, { recursive: true, force: true });
 });
 
@@ -155,7 +164,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     git(repo, ['add', '-A']);
     git(repo, ['commit', '-m', 'init']);
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     const sid = 'sess-partial-commit';
     await tracker.onTurnStart(sid, repo);
     tracker.noteEdit(sid, committedFile, repo);
@@ -236,7 +245,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     const draftFile = join(repo, 'draft.ts');
     writeFileSync(draftFile, 'precious-draft\n');
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     const sid = 'sess-failclosed';
     await tracker.onTurnStart(sid, repo);
     tracker.noteEdit(sid, trackedFile, repo);
@@ -300,7 +309,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     git(repo, ['add', '-A']);
     git(repo, ['commit', '-m', 'init']);
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     const sid = 'sess-p0-bypass';
     await tracker.onTurnStart(sid, repo);
     tracker.noteEdit(sid, committedFile, repo);
@@ -370,7 +379,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     git(repo, ['add', '-A']);
     git(repo, ['commit', '-m', 'H0']);
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     const builderSid = 'sess-builder-early';
     const hostSid = 'sess-host-later';
 
@@ -450,7 +459,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     git(repo, ['add', '-f', '.env.example']);
     git(repo, ['commit', '-m', 'init with gitignore and force-tracked file']);
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     const sid = 'sess-gitignore-e2';
     await tracker.onTurnStart(sid, repo);
 
@@ -562,7 +571,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     git(repo, ['add', '.gitignore', 'code.ts']);
     git(repo, ['commit', '-m', 'init']);
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     const sid = 'sess-unignore-p0';
     await tracker.onTurnStart(sid, repo);
     await tracker.markPrompt(sid, repo, 'msg-1');
@@ -621,7 +630,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     expect(revNormalNew.reverted).toContain(normalNew);
 
     // 5. 跨重启新建 ChangeTracker 实例后重新加载台账：protectedUntracked 持久化生效，prompt undo 与 force 回退仍保护 keep.env
-    const reloaded = new ChangeTracker();
+    const reloaded = makeTracker();
     const undoRes = await reloaded.undoRevert(sid, repo, 'msg-1');
     expect(undoRes.reverted).not.toContain(keepEnv);
     expect(readFileSync(keepEnv, 'utf8')).toBe('ORIGINAL_SECRET=keep-me\nAI_ADDED=1\n');
@@ -653,7 +662,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     git(repo, ['add', '-f', '.env.example']);
     git(repo, ['commit', '-m', 'init']);
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     const sid = 'sess-p1-p2';
     await tracker.onTurnStart(sid, repo);
     tracker.noteEdit(sid, envLocal, repo);
@@ -790,7 +799,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
     process.env.GIT_CONFIG_GLOBAL = globalCfgFile;
     try {
-      const tracker = new ChangeTracker();
+      const tracker = makeTracker();
       const sid = 'sess-r2-main';
       await tracker.onTurnStart(sid, repo);
       await tracker.markPrompt(sid, repo, 'm-r2-1');
@@ -973,7 +982,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     process.env.GIT_CONFIG_KEY_0 = 'core.excludesFile';
     process.env.GIT_CONFIG_VALUE_0 = globalIgnore;
     try {
-      const tracker = new ChangeTracker();
+      const tracker = makeTracker();
       const sid = 'sess-r3-main';
       await tracker.onTurnStart(sid, repo);
 
@@ -1182,16 +1191,17 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
       tracker.noteEdit(noTurnSid, noTurnAbs, repo, { toolCallId: 'tc-nt', status: 'in_progress' });
       writeFileSync(noTurnAbs, 'AI_NT=1\n');
       tracker.noteEdit(noTurnSid, noTurnAbs, repo, { toolCallId: 'tc-nt', status: 'completed' });
+      await tracker.flushLedgers(noTurnSid);
       // 取消忽略但故意不跑 scanTurnEnd（模拟进程崩溃，无 turns）
       writeFileSync(rootIgnore, ['pruned-new.env', 'b2-new.env'].join('\n') + '\n');
-      const reloadedTracker = new ChangeTracker();
+      const reloadedTracker = makeTracker();
       const undoNt = await reloadedTracker.undoRevert(noTurnSid, repo, 'm-nt-1');
       expect(undoNt.reverted).toContain(noTurnAbs);
       expect(existsSync(noTurnAbs)).toBe(false);
       // 重新忽略 + 用户同名创建 + 再次跨重启加载 + AI 编辑并取消忽略 → 绝不把用户文件当 AI 新建删除
       writeFileSync(rootIgnore, ['noturn-new.env', 'pruned-new.env', 'b2-new.env'].join('\n') + '\n');
       writeFileSync(noTurnAbs, 'USER_NT_SECRET=1\n');
-      const reloaded2 = new ChangeTracker();
+      const reloaded2 = makeTracker();
       await reloaded2.onTurnStart(noTurnSid, repo);
       reloaded2.noteEdit(noTurnSid, noTurnAbs, repo, { toolCallId: 'tc-nt-2', status: 'completed' });
       writeFileSync(noTurnAbs, 'USER_NT_SECRET=2\n');
@@ -1279,7 +1289,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     writeFileSync(extPlan, '# initial\n');
     writeFileSync(unrelatedOutside, 'do not touch\n');
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     const sid = 'sess-ext-changes';
     await tracker.onTurnStart(sid, repo);
     tracker.noteEdit(sid, extPlan, repo, { toolCallId: 'ext-edit-1', status: 'in_progress' });
@@ -1328,7 +1338,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     mkdirSync(userData, { recursive: true });
     const repo = makeTempDir('cs-coord-linked-recover-');
     writeFileSync(join(repo, 'base.txt'), 'base\n');
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     const hostSid = 'sess-host-recover';
     const childSid = 'sess-builder-recover';
     const childFile = join(repo, 'child-only.ts');
@@ -1412,7 +1422,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
 
   it('同会话并发 changesList 单飞共享计算，结束后重新读取', async () => {
     const repo = makeTempDir('cs-coord-changes-single-flight-');
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     const sid = 'sess-changes-single-flight';
     const meta = {
       id: sid,
@@ -1556,7 +1566,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     expect(await flightBeforeEpochBump).toEqual([staleEntry]);
 
     // 3. 真实 ChangeTracker：noteEdit 与 noteToolTerminal('failed') 必须清 diffStatCache 并推进 diffCacheEpoch
-    const realTracker = new ChangeTracker();
+    const realTracker = makeTracker();
     const realSid = 'sess-real-epoch-mutators';
     const realFile = join(repo, 'mut.ts');
     writeFileSync(realFile, 'v1\n');

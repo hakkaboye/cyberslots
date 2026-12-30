@@ -64,7 +64,7 @@ import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { useThemeStore, type MobileThemeMode } from '../theme';
 import { useT, useLocale, type MobileLocale, type MobileMsgKey } from '../i18n';
-import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
+import { dshPresetDisplay, dshPresetLabel, filterDshPresetsForContext } from '@shared/dshPresets';
 // 黑名单增量的合并真源：与主进程 `sanitizeRemotePublicPatch` 用的是**同一份**实现 ——
 // 本地乐观投影与服务端必须同口径，否则界面当场与权威值分叉。
 import { mergeComposerLayout, type ComposerLayout } from '@shared/composerLayout';
@@ -901,9 +901,9 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const subagentCap = subagentCapability(selectedEngine);
   const subagentLevel = subagentCap?.level;
   const subagentUsesStaticSlots = !!subagentCap?.usesStaticModelSlots;
-  // dsh 模式清单（仅 dsh 有）。isDefault 项 = 本程序未配时实际生效的那个，
+  // dsh 模式清单（仅 dsh 有；全局默认剔除仅限 chat 会话的预设）。isDefault 项 = 本程序未配时实际生效的那个，
   // 故「跟随引擎默认」这一档要如实带上它的名字（用户要求看到实际值）。
-  const enginePresets = catalog?.[selectedEngine]?.presets ?? [];
+  const enginePresets = filterDshPresetsForContext(catalog?.[selectedEngine]?.presets, false);
   const defaultPreset = enginePresets.find((p) => p.isDefault) ?? enginePresets[0];
   /** 黑名单字段缺失（旧桌面未投影）= 只读态：`hiddenModelSlugs` 对缺失字段返回空表，
    *  无法区分「没有该功能」与「一个都没隐藏」，故协议层的三态判定留在本处；
@@ -1378,13 +1378,21 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         subtitle={(() => {
                           // 描述必须外显（手机端无 hover）：dsh 内置四档在 roster 里
                           // 没有 name/description，不显示这行用户只看到「PTC / 创造」。
-                          const sel = enginePresets.find((p) => p.id === (engineDef.agentPreset ?? defaultPreset?.id ?? ''));
+                          const selectedVal =
+                            engineDef.agentPreset && enginePresets.some((p) => p.id === engineDef.agentPreset)
+                              ? engineDef.agentPreset
+                              : (defaultPreset?.id ?? '');
+                          const sel = enginePresets.find((p) => p.id === selectedVal);
                           return sel ? dshPresetDisplay(sel, currentLocale).description : undefined;
                         })()}
                       >
                         <MobileSelect
                           title={t('agentPreset')}
-                          value={engineDef.agentPreset ?? ''}
+                          value={
+                            engineDef.agentPreset && enginePresets.some((p) => p.id === engineDef.agentPreset)
+                              ? engineDef.agentPreset
+                              : ''
+                          }
                           options={[
                             {
                               value: '',

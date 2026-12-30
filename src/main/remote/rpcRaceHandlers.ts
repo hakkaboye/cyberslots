@@ -204,18 +204,22 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
     designateStrategy = rawStrategy as RaceAdoptStrategy;
   }
   const designateComment = typeof params.designateComment === 'string' ? params.designateComment.trim().slice(0, 2000) : undefined;
-  let maxRepairRounds: number = sanitizeRaceMaxRepairRounds(defaults.defaultMaxRepairRounds);
+  const hasRepairLoop = flowSpec.loopEdge !== undefined;
+  let maxRepairRounds: number = hasRepairLoop
+    ? sanitizeRaceMaxRepairRounds(defaults.defaultMaxRepairRounds)
+    : 0;
   if (params.maxRepairRounds !== undefined) {
     const rawRounds = params.maxRepairRounds;
+    const minRounds = hasRepairLoop ? 1 : 0;
     if (
       typeof rawRounds !== 'number' ||
       !Number.isInteger(rawRounds) ||
       !(RACE_MAX_REPAIR_OPTIONS as readonly number[]).includes(rawRounds) &&
-        (rawRounds < 1 || rawRounds > 20)
+        (rawRounds < minRounds || rawRounds > 20)
     ) {
       throw new RemoteError(-32602, 'invalid_params: maxRepairRounds');
     }
-    maxRepairRounds = rawRounds;
+    maxRepairRounds = hasRepairLoop ? rawRounds : 0;
   }
 
   const activeRoles = participatingRoles({ mode: workflowMode, roles: cfg });
@@ -833,7 +837,10 @@ export function raceRevokeAdopt(host: RpcRaceHost, params: Record<string, unknow
  *  一律按 4004 拒（赛马会话不进 session 面，是既有防线）；但 `race.messages` 的投影同样带
  *  `*Deferred` 标记，泳道里不提供取回通道就等于把大正文变成不可达。
  *  信任边界与 `race.messages` 完全一致：`requireRace` + 该角色会话 id。 */
-export function raceMessageBody(host: RpcRaceHost, params: Record<string, unknown>): RemoteMessageBody {
+export function raceMessageBody(
+  host: RpcRaceHost,
+  params: Record<string, unknown>,
+): RemoteMessageBody | Promise<RemoteMessageBody> {
   const sessionId = raceRoleSessionId(host, params);
   const messageId = str(params.messageId, 'messageId', 64);
   assertRaceMessageVisible(host.deps.sessions, sessionId, messageId);

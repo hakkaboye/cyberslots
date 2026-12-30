@@ -66,6 +66,13 @@ describe('CronService DSH 模式支持与生命周期透传', () => {
     // 5. 超长截断到 64 字符
     const longPreset = 'a'.repeat(100);
     expect(sanitizeCronAgentPreset({ engine: 'dsh', agentPreset: longPreset })).toBe('a'.repeat(64));
+
+    // 6. chat-only preset 仅允许无目录无绑定的纯 chat 任务
+    expect(sanitizeCronAgentPreset({ engine: 'dsh', agentPreset: 'chat' })).toBe('chat');
+    expect(sanitizeCronAgentPreset({ engine: 'dsh', cwd: '/repo', agentPreset: 'chat' })).toBeUndefined();
+    expect(sanitizeCronAgentPreset({ engine: 'dsh', workspaceId: 'ws-1', agentPreset: 'chat' })).toBeUndefined();
+    expect(sanitizeCronAgentPreset({ sessionId: 's1', switchEngine: 'dsh', agentPreset: 'chat' })).toBeUndefined();
+    expect(sanitizeCronAgentPreset({ sessionId: 's1', switchEngine: 'dsh', allowChatPreset: true, agentPreset: 'chat' })).toBe('chat');
   });
 
   it('保存时接收 agentPreset，非 DSH 任务自动清洗剔除', () => {

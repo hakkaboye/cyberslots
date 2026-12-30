@@ -243,4 +243,38 @@ describe('xagentResolve & settings', () => {
       }),
     ).toMatchObject({ ok: true, engine: 'kimi', modelId: 'kimi/custom-unlisted', effort: 'high' });
   });
+
+  it('strips chat-only DSH agentPreset from requested and default settings', () => {
+    const dshCatalog = [
+      { id: 'dsh' as const, available: true, defaultModelId: 'deepseek/chat', models: [{ id: 'deepseek/chat' }] },
+    ];
+    const fromReq = resolveXAgentTarget({
+      parentEngine: 'codex',
+      parentPermissionMode: 'default',
+      requestedEngine: 'dsh',
+      requestedAgentPreset: 'chat',
+      catalog: dshCatalog,
+    });
+    expect(fromReq.ok).toBe(true);
+    expect(fromReq.ok && fromReq.agentPreset).toBeUndefined();
+
+    const fromDefault = resolveXAgentTarget({
+      parentEngine: 'codex',
+      parentPermissionMode: 'default',
+      requestedEngine: 'dsh',
+      catalog: dshCatalog,
+      engineDefaults: { dsh: { agentPreset: 'chat' } },
+    });
+    expect(fromDefault.ok).toBe(true);
+    expect(fromDefault.ok && fromDefault.agentPreset).toBeUndefined();
+
+    const nonChat = resolveXAgentTarget({
+      parentEngine: 'codex',
+      parentPermissionMode: 'default',
+      requestedEngine: 'dsh',
+      requestedAgentPreset: 'minimal',
+      catalog: dshCatalog,
+    });
+    expect(nonChat).toMatchObject({ ok: true, engine: 'dsh', agentPreset: 'minimal' });
+  });
 });

@@ -1,10 +1,10 @@
 {
   "description": "antigravity resume: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "1.6.3",
+  "engineVersion": "1.6.5",
   "protocolGen": "antigravity.acp.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-12-23T12:48:03.737Z",
+  "recordedAt": "2026-12-29T14:31:17.872Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "antigravity.acp",
   "driverType": "adapter",
@@ -18,11 +18,11 @@
   "phases": [
     {
       "phase": 1,
-      "frames": 21
+      "frames": 19
     },
     {
       "phase": 2,
-      "frames": 23
+      "frames": 21
     }
   ],
   "modelId": "gemini-4-hydrogen"

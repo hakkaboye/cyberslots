@@ -17,6 +17,7 @@ import { useChatStore } from '../store/chatStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useXAgentStore } from '../store/xagentStore';
 import { useBoardInboxCount } from '../hooks/useBoardInboxCount';
+import { sanitizeDshPresetForContext } from '@shared/dshPresets';
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { useT } from '../i18n';
 import { formatShortcutText } from '../shortcuts';
@@ -176,6 +177,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
       ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}),
     });
   const quickNewProject = async (engine: EngineId, opts?: EnginePickOpts): Promise<void> => {
+    const safePreset = sanitizeDshPresetForContext(opts?.agentPreset, false);
     const mode = settings?.folderPickerMode ?? 'builtin';
     if (mode === 'native') {
       const dir = await window.cyberslots.dialogPickFolder();
@@ -184,14 +186,14 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
           engine,
           cwd: dir,
           ...(opts?.customAcpEngineId ? { customAcpEngineId: opts.customAcpEngineId } : {}),
-          ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}),
+          ...(safePreset ? { agentPreset: safePreset } : {}),
         });
       }
     } else {
       // 目录浏览是第二步：模式随预选一起暂存，选完目录再一并带上（否则此处丢模式）。
       setQuickProjectEngine({
         engine,
-        agentPreset: opts?.agentPreset,
+        agentPreset: safePreset,
         customAcpEngineId: opts?.customAcpEngineId,
       });
     }
@@ -330,7 +332,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
               }
             </CollapsibleGroup>
 
-            <GroupHeader label={t('chats')} addTitle={t('newChat')} onAddEngine={quickNewChat} collapsed={chatCollapsed} onToggle={() => setChatCollapsed(!chatCollapsed)} />
+            <GroupHeader label={t('chats')} addTitle={t('newChat')} onAddEngine={quickNewChat} allowChatPreset collapsed={chatCollapsed} onToggle={() => setChatCollapsed(!chatCollapsed)} />
             <CollapsibleGroup expanded={!chatCollapsed}>
               {displayGroups.chats.length === 0
                 ? <EmptyHint />

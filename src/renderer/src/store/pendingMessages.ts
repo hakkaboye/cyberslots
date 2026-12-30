@@ -1,6 +1,8 @@
 import type { EngineEvent, EngineEventEnvelope, PromptOrigin, UnifiedMessage } from '@shared/types';
 import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import type { ChatState } from './chatStoreTypes';
+import { syncPlanVisibilityMap } from './chatStorePlanVisibility';
+import { isHistoricalPagedSessionWindow, isPagedSessionWindow } from './chatStorePageState';
 import { rlog } from '../log/logger';
 
 type SetFn = (fn: (s: ChatState) => Partial<ChatState>) => void;
@@ -46,6 +48,23 @@ export function scheduleMissingAnchorHydration(get: GetFn, sessionId: string, af
     get().hydrateSession(sessionId, { force: true });
   }, 50);
   missingAnchorHydrationTimers.set(sessionId, timer);
+}
+
+const deferredTailRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+/** `appendText` 命中带 `bodyRef` 延迟占位消息时防抖触发权威尾重拉（50ms 合并高频流式 delta，避免 IPC 风暴）。 */
+export function scheduleDeferredTailRefresh(get: GetFn, sessionId: string): void {
+  if (deferredTailRefreshTimers.has(sessionId)) return;
+  const timer = setTimeout(() => {
+    deferredTailRefreshTimers.delete(sessionId);
+    if (!get().ui[sessionId]?.hydrated || isHistoricalPagedSessionWindow(sessionId)) return;
+    if (isPagedSessionWindow(sessionId)) {
+      void get().hydrateSessionPage(sessionId, { direction: 'tail' }).catch(() => undefined);
+    } else {
+      get().hydrateSession(sessionId, { force: true });
+    }
+  }, 250);
+  deferredTailRefreshTimers.set(sessionId, timer);
 }
 
 export function triggerFoldResyncIfNeeded(get: GetFn, sessionId: string, eventType: EngineEvent['type'], resync?: true): void {
@@ -104,12 +123,18 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
       const seq = nextSeq;
       const seqStart = prevSeq !== undefined && seq !== undefined ? (prev.seqStart ?? prevSeq) : undefined;
       const runtimePatch = envelope.runtimePatch ?? prev.runtimePatch;
+      const storeRev = envelope.storeRev ?? prev.storeRev;
+      const totalCount = envelope.totalCount ?? prev.totalCount;
+      const tailId = envelope.tailId !== undefined ? envelope.tailId : prev.tailId;
       const carry = {
         ...(lane !== undefined ? { lane } : {}),
         ...(producerEpoch !== undefined ? { producerEpoch } : {}),
         ...(seqStart !== undefined && seqStart !== seq ? { seqStart } : {}),
         ...(seq !== undefined ? { seq } : {}),
         ...(runtimePatch !== undefined ? { runtimePatch } : {}),
+        ...(storeRev !== undefined ? { storeRev } : {}),
+        ...(totalCount !== undefined ? { totalCount } : {}),
+        ...(tailId !== undefined ? { tailId } : {}),
         ...(ops.length ? { ops } : {}),
         ...(digest ? { digest } : {}),
         ...(resync ? { resync: true as const } : {}),
@@ -161,12 +186,25 @@ export function applySessionDispatchAborted(
   if (messageId) {
     set((s) => removePendingMessage(s, sessionId, messageId));
     if (ui) {
-      set((s) => ({
-        ui: {
-          ...s.ui,
-          [sessionId]: { ...ui, messages: ui.messages.filter((m) => m.id !== messageId) },
-        },
-      }));
+      set((s) => {
+        const curUi = s.ui[sessionId] ?? ui;
+        const filtered = curUi.messages.filter((m) => m.id !== messageId);
+        const nextPlanVisibility = syncPlanVisibilityMap(
+          s.planVisibilityBySession,
+          sessionId,
+          curUi.messages,
+          filtered,
+        );
+        return {
+          ui: {
+            ...s.ui,
+            [sessionId]: { ...curUi, messages: filtered },
+          },
+          ...(nextPlanVisibility !== s.planVisibilityBySession
+            ? { planVisibilityBySession: nextPlanVisibility }
+            : {}),
+        };
+      });
     }
   }
   if (!target || target.kind !== 'user') return;

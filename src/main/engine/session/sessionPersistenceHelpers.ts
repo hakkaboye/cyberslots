@@ -50,6 +50,7 @@ import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessio
 import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { BoundedLruCache } from '@shared/boundedCache';
+import { perfNow } from '@shared/perfWindow';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -91,8 +92,8 @@ export interface ReconcileLoadedHooks {
   stripsImplausibleContextUsed?: (engine: EngineId) => boolean;
 }
 
-/** 搜索让位间隔：每解析 N 个会话 yield 一次事件循环，防止冷启全库检索冻住主进程。 */
-const SEARCH_YIELD_EVERY = 8;
+/** 搜索让位时间片预算（ms）：每处理一个时间片 yield 一次事件循环，防止冷启全库检索冻住主进程。 */
+const SEARCH_SLICE_BUDGET_MS = 8;
 /** 搜索索引预算（双闸）：按会话数 + 总字节数限制派生缓存。 */
 const SEARCH_INDEX_MAX_SESSIONS = 512;
 const SEARCH_INDEX_MAX_BYTES = 64 * 1024 * 1024;
@@ -704,9 +705,16 @@ export class SessionPersistenceCoordinator {
         hits.push({ sessionId: meta.id, kind: 'title', snippet: meta.title });
       }
     }
-    let parsedSinceYield = 0;
+    let sliceStartedAt = perfNow();
+    const yieldIfBudgetExceeded = async (): Promise<void> => {
+      if (perfNow() - sliceStartedAt >= SEARCH_SLICE_BUDGET_MS) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        sliceStartedAt = perfNow();
+      }
+    };
     for (const meta of sorted) {
       if (hits.length >= limit) break;
+      await yieldIfBudgetExceeded();
       const resident = this.host.messageStore.isResident(meta.id);
       const file = this.host.messagesFile(meta.id);
       let stamp: number | string = 0;
@@ -736,7 +744,9 @@ export class SessionPersistenceCoordinator {
             const messages = meta.raceId ? sliceInheritedHistory(source, meta.forkSeedCount) : source;
             const resEntries: SearchIndexItem[] = [];
             let resBytes = 0;
-            for (const msg of messages) {
+            for (let mi = 0; mi < messages.length; mi += 1) {
+              if ((mi & 255) === 255) await yieldIfBudgetExceeded();
+              const msg = messages[mi]!;
               const text = extractSearchText(msg);
               if (!text) continue;
               const lowerText = text.toLowerCase();
@@ -767,11 +777,7 @@ export class SessionPersistenceCoordinator {
             this.searchIndexCache.delete(meta.id);
             this.searchIndexCache.set(meta.id, { mtimeMs: stamp, stamp: String(stamp), at: Date.now(), bytes: built.bytes, entries });
           }
-          parsedSinceYield += 1;
-          if (parsedSinceYield >= SEARCH_YIELD_EVERY) {
-            parsedSinceYield = 0;
-            await new Promise<void>((resolve) => setImmediate(resolve));
-          }
+          await yieldIfBudgetExceeded();
         } catch {
           continue;
         }

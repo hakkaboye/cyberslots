@@ -10,7 +10,11 @@ import { shouldArmJournalFlushTimer, sweepStaleUndoBackups } from './messageJour
 import { MessageMetaIndexStore } from './messageMetaIndex';
 import { MessageStore } from './messageStore';
 import { isUnsettledToolCall } from './messageUnsettledIndex';
-import { sliceSnapshotWindowAsync } from './messageStoreRecovery';
+import {
+  readSnapshotMessagesStreamingAsync,
+  sliceSnapshotWindowAsync,
+  STREAMING_CHUNK_BYTES,
+} from './messageStoreRecovery';
 import { runGuardedHistoricalRecovery } from './session/historicalRecoveryGate';
 
 function mkTempDir(prefix: string): string {
@@ -321,5 +325,111 @@ describe('Round 1 regression tests — storage, cold read, meta index, digestTex
   it('B2 MessageStore cold digest facade keeps constructor and method arity', () => {
     expect(MessageStore.length).toBe(4);
     expect(MessageStore.prototype.scanColdDigestTailAsync.length).toBe(2);
+  });
+
+  it('streamSnapshotMessagesAsync & sliceSnapshotWindowAsync preserve exact 128KiB chunk-boundary escapes & multi-byte UTF-8', async () => {
+    const dir = mkTempDir('cs-stream-escape-');
+    try {
+      const file = join(dir, 'escape-boundary.json');
+      const bomBytes = 3; // \uFEFF UTF-8 BOM
+      // 精确按序列化后 UTF-8 字节位置构造 5 个跨 128KiB（131072）chunk 边界的夹具：
+      // 1) chunk 0 末字节（131071）为奇数反斜杠 '\'，chunk 1 首字节（131072）为 '"'（跨块 \"）
+      // 2) chunk 1 末两字节（262142..262143）为偶数反斜杠 '\\'，chunk 2 首字节（262144）为字符串结束 '"'
+      // 3) chunk 2 末三字节（393213..393215）为 '\\\'，chunk 3 首字节（393216）为 '"'（跨块 \\\"）
+      // 4) 3 字节中文 '中'（e4 b8 ad）跨越 chunk 3/4 边界（524287..524289）
+      // 5) 4 字节 emoji '🚀'（f0 9f 9a 80）跨越 chunk 4/5 边界（655358..655361）
+      const msgs: UnifiedMessage[] = [];
+      const padToOffset = (
+        id: string,
+        turnId: number,
+        createdAt: number,
+        targetByteOffset: number,
+        beforeSplit: string,
+        afterSplit: string,
+      ): void => {
+        const prefixLen =
+          bomBytes +
+          Buffer.byteLength(
+            msgs.length === 0 ? '[' : `${JSON.stringify(msgs).slice(0, -1)},`,
+            'utf8',
+          );
+        const probe = JSON.stringify({
+          kind: 'text',
+          id,
+          turnId,
+          streaming: false,
+          createdAt,
+          text: '__MARKER__',
+        });
+        const textPrefixBytes = Buffer.byteLength(probe.slice(0, probe.indexOf('__MARKER__')), 'utf8');
+        // 计算 beforeSplit 序列化后的字节长度（去掉首尾引号）
+        const beforeJsonBytes = Buffer.byteLength(JSON.stringify(beforeSplit).slice(1, -1), 'utf8');
+        const padLen = targetByteOffset - (prefixLen + textPrefixBytes + beforeJsonBytes);
+        expect(padLen).toBeGreaterThan(0);
+        msgs.push({
+          kind: 'text',
+          id,
+          turnId,
+          streaming: false,
+          createdAt,
+          text: `${'a'.repeat(padLen)}${beforeSplit}${afterSplit}`,
+        });
+      };
+
+      // 1) 131072: 131071 = '\' (0x5c), 131072 = '"' (0x22) -> JSON 里是 '\"'，对应字符串里单个 '"'
+      //    注意 JSON.stringify('"') = '\"'，故 beforeSplit=''、afterSplit='"' 时反斜杠落在 pad 后、引号在 +1；
+      //    要让 '\' 在 131071、'"' 在 131072，令 targetByteOffset = 131071 放 '"' 的起始位置即可！
+      padToOffset('m-odd-quote', 1, 1, STREAMING_CHUNK_BYTES - 1, '', '"after-odd-esc}not-end{');
+      // 2) 262144: 262142..262143 = '\\' (0x5c 0x5c), 262144 = closing '"' (0x22)
+      padToOffset('m-even-close', 1, 2, STREAMING_CHUNK_BYTES * 2, '\\', '');
+      // 3) 393216: 393213..393215 = '\\\' (0x5c 0x5c 0x5c), 393216 = '"' (0x22) -> 字符串里的 '\"' 序列化为 '\\\"'
+      padToOffset('m-triple-esc', 1, 3, STREAMING_CHUNK_BYTES * 3 - 3, '', '\\"after-triple}brace');
+      // 4) 524288: 3 字节 '中' (e4 b8 ad) 起始于 524287（1 字节在 chunk 3，2 字节在 chunk 4）
+      padToOffset('m-utf8-cjk', 2, 4, STREAMING_CHUNK_BYTES * 4 - 1, '', '中文边界');
+      // 5) 655360: 4 字节 '🚀' (f0 9f 9a 80) 起始于 655358（2 字节在 chunk 4，2 字节在 chunk 5）
+      padToOffset('m-utf8-emoji', 2, 5, STREAMING_CHUNK_BYTES * 5 - 2, '', '🚀emoji边界');
+
+      const rawBuf = Buffer.from(`\uFEFF${JSON.stringify(msgs)}`, 'utf8');
+      writeFileSync(file, rawBuf);
+
+      // 硬断言每个 chunk 边界的真实字节，杜绝夹具偏位导致伪覆盖
+      expect(rawBuf[STREAMING_CHUNK_BYTES - 1]).toBe(0x5c);
+      expect(rawBuf[STREAMING_CHUNK_BYTES]).toBe(0x22);
+      expect(rawBuf[STREAMING_CHUNK_BYTES * 2 - 2]).toBe(0x5c);
+      expect(rawBuf[STREAMING_CHUNK_BYTES * 2 - 1]).toBe(0x5c);
+      expect(rawBuf[STREAMING_CHUNK_BYTES * 2]).toBe(0x22);
+      expect(rawBuf[STREAMING_CHUNK_BYTES * 3 - 3]).toBe(0x5c);
+      expect(rawBuf[STREAMING_CHUNK_BYTES * 3 - 2]).toBe(0x5c);
+      expect(rawBuf[STREAMING_CHUNK_BYTES * 3 - 1]).toBe(0x5c);
+      expect(rawBuf[STREAMING_CHUNK_BYTES * 3]).toBe(0x22);
+      expect(rawBuf.subarray(STREAMING_CHUNK_BYTES * 4 - 1, STREAMING_CHUNK_BYTES * 4 + 2)).toEqual(
+        Buffer.from('中', 'utf8'),
+      );
+      expect(rawBuf.subarray(STREAMING_CHUNK_BYTES * 5 - 2, STREAMING_CHUNK_BYTES * 5 + 2)).toEqual(
+        Buffer.from('🚀', 'utf8'),
+      );
+
+      const streamed = await readSnapshotMessagesStreamingAsync(file);
+      expect(streamed.snapshotCorrupt).toBe(false);
+      expect(streamed.messages).toEqual(msgs);
+
+      const sliced = await sliceSnapshotWindowAsync(file, {
+        offset: 0,
+        limit: 2,
+        refreshIds: ['m-odd-quote', 'm-even-close', 'm-triple-esc'],
+      });
+      expect(sliced).not.toBeNull();
+      expect(sliced!.total).toBe(5);
+      expect(sliced!.items).toEqual([msgs[3], msgs[4]]);
+      expect(sliced!.refreshed).toEqual([msgs[0], msgs[1], msgs[2]]);
+
+      // 截断损坏 JSON 仍严格返回 snapshotCorrupt: true
+      const corruptFile = join(dir, 'corrupt.json');
+      writeFileSync(corruptFile, JSON.stringify(msgs).slice(0, -10), 'utf8');
+      const corruptRes = await readSnapshotMessagesStreamingAsync(corruptFile);
+      expect(corruptRes.snapshotCorrupt).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -132,19 +132,44 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       const sessionLink = event.sessionLink ?? (prev?.kind === 'user' ? prev.sessionLink : undefined);
       const webDebugCard = event.webDebugCard ?? (prev?.kind === 'user' ? prev.webDebugCard : undefined);
       const echo: UnifiedMessage = prev?.kind === 'user'
-        ? {
-            ...prev,
-            turnId: event.turnId,
-            text: event.text,
-            attachments: event.attachments,
-            ...(event.selections?.length ? { selections: event.selections } : {}),
-            ...(webDebugCard ? { webDebugCard } : {}),
-            ...(raceResult ? { raceResult } : {}),
-            ...(xagentDispatch ? { xagentDispatch } : {}),
-            ...(sessionLinks?.length ? { sessionLinks } : {}),
-            ...(sessionLink ? { sessionLink } : {}),
-            sentAsGoal: event.sentAsGoal || prev.sentAsGoal,
-          }
+        ? (() => {
+            const {
+              selectionsRef: _dropSelRef,
+              selectionSummaries: _dropSelSum,
+              selectionCount: _dropSelCnt,
+              bodyRef: _dropBodyRef,
+              pinLabel: _dropPinLabel,
+              ...prevRest
+            } = prev;
+            const keepSelMeta = !event.selections?.length
+              ? {
+                  ...(_dropSelRef ? { selectionsRef: _dropSelRef } : {}),
+                  ...(_dropSelSum ? { selectionSummaries: _dropSelSum } : {}),
+                  ...(_dropSelCnt !== undefined ? { selectionCount: _dropSelCnt } : {}),
+                }
+              : {};
+            const keepBodyRef = !event.text && _dropBodyRef ? { bodyRef: _dropBodyRef } : {};
+            const keepPinLabel =
+              _dropPinLabel !== undefined && event.text === prev.text && !event.selections?.length
+                ? { pinLabel: _dropPinLabel }
+                : {};
+            return {
+              ...prevRest,
+              ...keepSelMeta,
+              ...keepBodyRef,
+              ...keepPinLabel,
+              turnId: event.turnId,
+              text: event.text,
+              attachments: event.attachments,
+              ...(event.selections?.length ? { selections: event.selections } : {}),
+              ...(webDebugCard ? { webDebugCard } : {}),
+              ...(raceResult ? { raceResult } : {}),
+              ...(xagentDispatch ? { xagentDispatch } : {}),
+              ...(sessionLinks?.length ? { sessionLinks } : {}),
+              ...(sessionLink ? { sessionLink } : {}),
+              sentAsGoal: event.sentAsGoal || prev.sentAsGoal,
+            };
+          })()
         : {
             kind: 'user',
             id: echoId,

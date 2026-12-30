@@ -1450,6 +1450,7 @@ export class SessionSwitchCoordinator {
     return {
       userDataDir: this.host.userDataDir,
       getMessages: (sid) => this.host.getMessages(sid),
+      getHydratedMessagesAsync: (sid) => this.host.messageStore.getHydratedAsync(sid),
       lookupSessionMeta: (sid) => this.host.sessions.get(sid)?.meta,
       effectiveModelId: (sid, meta) => meta.modelId || this.host.runtimeSnaps.get(sid)?.models?.current || '',
       settings: () => this.host.settings.get(),

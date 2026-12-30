@@ -17,6 +17,7 @@ import {
 import { useRaceStore } from './raceStore';
 import { forgetInteractionSession } from './interactionStateStore';
 import { forgetLiveTail, onHistoriesEvicted } from './chatStoreLiveTail';
+import { useSessionPageStore } from './chatStorePageState';
 import { persistDismissMap } from './dismissMap';
 import { resetOutboxBridgeForTest } from './outboxBridge';
 import {
@@ -323,9 +324,15 @@ export const WARM_UP_DELAY = 400;
 
 export function touchHistory(sessionId: string): void {
   historyTouchedAt.set(sessionId, Date.now());
-  // O(1) 指针比较：仅在活跃会话确实切离此前阻塞淘汰的 running 会话时补跑延迟淘汰，流式热路径零扫描。
-  if (deferredEvict && deferredEvict.get().activeSessionId !== deferredEvict.blockedBySessionId) {
-    flushDeferredEvictSessionHistories();
+  // O(1) 指针比较：仅在焦点会话与 Quick Zoom 均已切离此前阻塞淘汰的 running 会话时补跑延迟淘汰，流式热路径零扫描。
+  if (deferredEvict) {
+    const s = deferredEvict.get();
+    if (
+      s.activeSessionId !== deferredEvict.blockedBySessionId &&
+      s.missionZoomSessionId !== deferredEvict.blockedBySessionId
+    ) {
+      flushDeferredEvictSessionHistories();
+    }
   }
 }
 
@@ -340,7 +347,14 @@ function isOpenSidechat(s: ReturnType<ChatGetFn>, sessionId: string): boolean {
 
 function canEvictHistory(get: ChatGetFn, sessionId: string): boolean {
   const s = get();
-  if (s.activeSessionId === sessionId || isHistoryPinned(sessionId) || inFlightHydrate.has(sessionId)) return false;
+  if (
+    s.activeSessionId === sessionId ||
+    s.missionZoomSessionId === sessionId ||
+    isHistoryPinned(sessionId) ||
+    inFlightHydrate.has(sessionId)
+  ) {
+    return false;
+  }
   if (
     s.sending[sessionId] ||
     s.dispatching[sessionId] ||
@@ -418,13 +432,41 @@ export function evictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
   candidates.sort((a, b) => a.touchedAt - b.touchedAt);
 
   const evictIds: string[] = [];
+  const evictedSet = new Set<string>();
   let remaining = candidates.length;
+  // 1) 超出会话个数上限时按 LRU 淘汰最久未触碰项；
   for (const item of candidates) {
-    if (remaining <= MAX_RESIDENT_HISTORIES && evictableBytes <= MAX_RESIDENT_HISTORY_BYTES) break;
+    if (remaining <= MAX_RESIDENT_HISTORIES) break;
     evictIds.push(item.id);
+    evictedSet.add(item.id);
     remaining -= 1;
     evictableBytes -= item.bytes;
     historyTouchedAt.delete(item.id);
+  }
+  // 2) 个数已达标但字节仍超限时，先淘汰单项即超过预算的巨型闲置历史（如 26MB+ 会话），
+  //    避免为了腾出巨型会话空间而把 5+ 个小型温热会话一次性全部扫清触发 resident thrash。
+  if (evictableBytes > MAX_RESIDENT_HISTORY_BYTES) {
+    for (const item of candidates) {
+      if (evictableBytes <= MAX_RESIDENT_HISTORY_BYTES) break;
+      if (evictedSet.has(item.id) || item.bytes <= MAX_RESIDENT_HISTORY_BYTES) continue;
+      evictIds.push(item.id);
+      evictedSet.add(item.id);
+      remaining -= 1;
+      evictableBytes -= item.bytes;
+      historyTouchedAt.delete(item.id);
+    }
+  }
+  // 3) 若仍超字节预算，继续按标准 LRU 顺序淘汰剩余闲置会话。
+  if (evictableBytes > MAX_RESIDENT_HISTORY_BYTES) {
+    for (const item of candidates) {
+      if (evictableBytes <= MAX_RESIDENT_HISTORY_BYTES) break;
+      if (evictedSet.has(item.id)) continue;
+      evictIds.push(item.id);
+      evictedSet.add(item.id);
+      remaining -= 1;
+      evictableBytes -= item.bytes;
+      historyTouchedAt.delete(item.id);
+    }
   }
   if (evictIds.length === 0) return;
   residentThrashTracker.noteEvictions(evictIds);
@@ -437,29 +479,52 @@ export function evictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
   }
   set((s) => {
     let ui = s.ui;
+    let planVisibilityBySession = s.planVisibilityBySession;
     for (const id of evictIds) {
       const cur = ui[id];
       if (!cur || cur.messages.length === 0) continue;
       ui = { ...ui, [id]: { ...cur, messages: [], hydrated: false } };
+      if (planVisibilityBySession && id in planVisibilityBySession) {
+        if (planVisibilityBySession === s.planVisibilityBySession) {
+          planVisibilityBySession = { ...planVisibilityBySession };
+        }
+        delete planVisibilityBySession[id];
+      }
     }
-    return ui === s.ui ? s : { ui };
+    if (ui === s.ui) return s;
+    return planVisibilityBySession !== s.planVisibilityBySession
+      ? { ui, planVisibilityBySession }
+      : { ui };
   });
+  for (const id of evictIds) {
+    useSessionPageStore.getState().clearSession(id);
+  }
   onHistoriesEvicted(evictedSnapshots);
 }
 
+function runningForegroundSessionId(s: ReturnType<ChatGetFn>): string | null {
+  const activeId = s.activeSessionId;
+  if (activeId && s.sessions.find((m) => m.id === activeId)?.status === 'running') {
+    return activeId;
+  }
+  const zoomId = s.missionZoomSessionId;
+  if (zoomId && s.sessions.find((m) => m.id === zoomId)?.status === 'running') {
+    return zoomId;
+  }
+  return null;
+}
+
 /** 防抖触发闲置历史淘汰（供 turn.ended / 状态回落调用，避免后台/子代理流长驻内存；
- *  仅当当前焦点会话处于 running 流式输出时避让延后并记录唤醒标记，awaiting 等非流式态照常淘汰）。 */
+ *  当前焦点会话或 Quick Zoom 放大窗处于 running 流式输出时避让延后并记录唤醒标记，awaiting 等非流式态照常淘汰）。 */
 export function scheduleEvictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
   if (evictDebounceTimer !== undefined) return;
   // 绑定未包装的原始 baseSet，避免 2s 异步淘汰写回污染投影器同步批 set 计数或长期钉住 wrapper 闭包。
   const baseSet = unwrapProjectorSet(set);
   evictDebounceTimer = setTimeout(() => {
     evictDebounceTimer = undefined;
-    const s = get();
-    const activeId = s.activeSessionId;
-    const activeMeta = activeId ? s.sessions.find((m) => m.id === activeId) : undefined;
-    if (activeId && activeMeta?.status === 'running') {
-      deferredEvict = { set: baseSet, get, blockedBySessionId: activeId };
+    const blockingId = runningForegroundSessionId(get());
+    if (blockingId) {
+      deferredEvict = { set: baseSet, get, blockedBySessionId: blockingId };
       return;
     }
     deferredEvict = undefined;
@@ -467,17 +532,15 @@ export function scheduleEvictSessionHistories(set: ChatSetFn, get: ChatGetFn): v
   }, EVICT_DEBOUNCE_MS);
 }
 
-/** 若此前因焦点会话 running 而延后了历史淘汰，在焦点会话离开 running / 切换 / 删除后补排一次。 */
+/** 若此前因焦点会话或 Quick Zoom running 而延后了历史淘汰，在离开 running / 切换 / 删除后补排一次。 */
 export function flushDeferredEvictSessionHistories(set?: ChatSetFn, get?: ChatGetFn): void {
   const pending = deferredEvict;
   if (!pending) return;
   const nextSet = unwrapProjectorSet(set ?? pending.set);
   const nextGet = get ?? pending.get;
-  const s = nextGet();
-  const activeId = s.activeSessionId;
-  const activeMeta = activeId ? s.sessions.find((m) => m.id === activeId) : undefined;
-  if (activeId && activeMeta?.status === 'running') {
-    deferredEvict = { set: nextSet, get: nextGet, blockedBySessionId: activeId };
+  const blockingId = runningForegroundSessionId(nextGet());
+  if (blockingId) {
+    deferredEvict = { set: nextSet, get: nextGet, blockedBySessionId: blockingId };
     return;
   }
   deferredEvict = undefined;

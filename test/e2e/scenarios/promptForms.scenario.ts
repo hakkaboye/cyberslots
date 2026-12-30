@@ -45,10 +45,17 @@ async function insertPrompt(
   marker: string,
   content: string,
   targetSelector: string,
+  triggerSelector: string = SELECTORS.promptPickerTrigger,
 ): Promise<void> {
   const saved = await harness.api('promptsSave', { title: marker, content, tags: ['e2e'] });
   scope.trackPrompt(harness, saved.id);
-  await clickWhenPresent(harness, SELECTORS.promptPickerTrigger);
+  // 先等目标表单输入框真实挂载，再点限定在目标容器内的触发器，避免误点主 Composer 的同名触发器。
+  await waitFor(() => harness.eval((sel) => Boolean(document.querySelector(sel)), targetSelector), {
+    timeoutMs: 15_000,
+    intervalMs: 100,
+    label: `target textarea mounted (${targetSelector})`,
+  });
+  await clickWhenPresent(harness, triggerSelector);
   await waitFor(() => harness.eval(({ rowSelector, expectedMarker }) => {
     const rows = [...document.querySelectorAll<HTMLElement>(rowSelector)];
     const row = rows.find((el) => el.innerText.includes(expectedMarker));
@@ -189,7 +196,14 @@ describe('E2E 三类桌面表单提示词插入', () => {
     scope.trackSession(harness, session.id);
     await clickWhenPresent(harness, SELECTORS.sessionRow(session.id));
     await clickWhenPresent(harness, 'button[aria-label*="Sidechat" i],button[aria-label*="分支"]');
-    await insertPrompt(harness, scope, `Sidechat prompt ${crypto.randomUUID()}`, `Sidechat body ${crypto.randomUUID()}`, SIDECHAT_INPUT);
+    await insertPrompt(
+      harness,
+      scope,
+      `Sidechat prompt ${crypto.randomUUID()}`,
+      `Sidechat body ${crypto.randomUUID()}`,
+      SIDECHAT_INPUT,
+      `aside ${SELECTORS.promptPickerTrigger}`,
+    );
     await clickWhenPresent(harness, 'button.flex.h-6.w-6.items-center.justify-center.rounded-md:has(svg.lucide-plus)');
     await clickButtonText(harness, 'New sidechat branch|新 Sidechat 分支');
     const established = await waitFor(async () => {
@@ -216,6 +230,13 @@ describe('E2E 三类桌面表单提示词插入', () => {
     scope.trackSession(harness, session.id);
     await clickWhenPresent(harness, SELECTORS.sessionRow(session.id));
     await clickWhenPresent(harness, SELECTORS.raceSetupTrigger);
-    await insertPrompt(harness, scope, `Race form prompt ${crypto.randomUUID()}`, `Race body ${crypto.randomUUID()}`, RACE_INPUT);
+    await insertPrompt(
+      harness,
+      scope,
+      `Race form prompt ${crypto.randomUUID()}`,
+      `Race body ${crypto.randomUUID()}`,
+      RACE_INPUT,
+      `[data-race-prompt-card] ${SELECTORS.promptPickerTrigger}`,
+    );
   });
 });

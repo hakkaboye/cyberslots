@@ -70,6 +70,9 @@ const MAX_CHUNKS = Math.ceil(MAX_REASSEMBLED_BYTES / CHUNK_BYTES);
  * 与 v1 那种静默 elide 消息正文的本质区别就在于终态语义不变。判型只看帧头，误判宁可放行。
  */
 const MAX_PROGRESS_FRAME_BYTES = 1024 * 1024;
+/** 中大型进度帧节流阈值（128KiB）：防止 180 帧/s 的百 KB 级 bash trace 风暴在触及 1MiB 前就拖满事件循环。 */
+const PROGRESS_THROTTLE_BYTES = 128 * 1024;
+const PROGRESS_THROTTLE_INTERVAL_MS = 250;
 /** 丢弃日志节流：风暴期间 180 帧/s，逐帧记日志本身就会成为新的阻塞源。 */
 const PROGRESS_DROP_LOG_INTERVAL_MS = 5_000;
 
@@ -98,6 +101,8 @@ export interface OmpTransportOptions {
   shell?: boolean;
   cwd: string;
   env: NodeJS.ProcessEnv;
+  /** 可选宿主会话 ID（用于背压丢帧等诊断日志精准归因，零正文）。 */
+  sessionId?: string;
   /** 帧 tap：**在 start() 之前**由适配器注册，故启动期帧（ready 后续的
    *  session_info_update / notice 等）不丢。 */
   onFrame: (frame: OmpFrame) => void;
@@ -121,6 +126,10 @@ interface ChunkAssembly {
   parts: Array<Buffer | undefined>;
   nextIndex: number;
   bytes: number;
+  /** 首片即判定为应背压丢弃的超大/高频 tool_execution_update：后续分片免 base64 解码与 3MB 缓冲拼接。 */
+  dropProgress?: boolean;
+  /** 首片已覆盖帧头 256B（或已命中 tool_execution_update），重组完成后不再重复触发背压/节流判定。 */
+  progressChecked?: boolean;
 }
 
 function readInt(value: unknown): number | undefined {
@@ -431,26 +440,48 @@ export class OmpTransport {
   }
 
   private droppedProgressFrames = 0;
+  private droppedProgressInWindow = 0;
   private lastProgressDropLogAt = 0;
+  private lastLargeProgressAcceptAt = 0;
 
-  /** 超大进度帧背压：true = 已丢弃（不 parse、不 dispatch），false = 照常走主链路。 */
-  private shouldDropOversizedProgressFrame(text: string, bytes: number): boolean {
-    if (bytes <= MAX_PROGRESS_FRAME_BYTES) return false;
-    if (!/"type"\s*:\s*"tool_execution_update"/.test(text.slice(0, 256))) return false;
+  private noteProgressDrop(bytes: number, reason: 'oversized' | 'throttled', via: 'line' | 'chunk'): void {
     this.droppedProgressFrames += 1;
+    this.droppedProgressInWindow += 1;
     const now = Date.now();
     if (now - this.lastProgressDropLogAt >= PROGRESS_DROP_LOG_INTERVAL_MS) {
+      const droppedWindow = this.droppedProgressInWindow;
+      this.droppedProgressInWindow = 0;
       this.lastProgressDropLogAt = now;
       log.warn('engine.omp', 'oversized tool progress frame dropped (backpressure)', {
+        ...(this.options.sessionId ? { sessionId: this.options.sessionId } : {}),
         bytes,
+        reason,
+        via,
+        droppedWindow,
         droppedTotal: this.droppedProgressFrames,
       });
     }
-    return true;
+  }
+
+  /** 超大或高频大型进度帧背压：true = 已丢弃（不 parse、不 dispatch），false = 照常走主链路。 */
+  private shouldDropOversizedProgressFrame(headText: string, bytes: number, via: 'line' | 'chunk'): boolean {
+    if (bytes < PROGRESS_THROTTLE_BYTES) return false;
+    if (!/"type"\s*:\s*"tool_execution_update"/.test(headText.slice(0, 256))) return false;
+    if (bytes > MAX_PROGRESS_FRAME_BYTES) {
+      this.noteProgressDrop(bytes, 'oversized', via);
+      return true;
+    }
+    const now = Date.now();
+    if (now - this.lastLargeProgressAcceptAt < PROGRESS_THROTTLE_INTERVAL_MS) {
+      this.noteProgressDrop(bytes, 'throttled', via);
+      return true;
+    }
+    this.lastLargeProgressAcceptAt = now;
+    return false;
   }
 
   private consumeLine(line: string): void {
-    if (this.shouldDropOversizedProgressFrame(line, Buffer.byteLength(line, 'utf8'))) return;
+    if (this.shouldDropOversizedProgressFrame(line, Buffer.byteLength(line, 'utf8'), 'line')) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -466,7 +497,7 @@ export class OmpTransport {
     this.dispatchInbound(parsed);
   }
 
-  /** v2 分片重组：严格校验 index 连续 / 声明一致 / 累计字节 / UTF-8 fatal / JSON。 */
+  /** v2 分片重组：严格校验 index 连续 / 声明一致 / 累计字节 / UTF-8 fatal / JSON；首片即拦截超大进度帧免 3MB 解码。 */
   private consumeChunk(frame: OmpFrame): void {
     const chunkId = readStr(frame.chunkId);
     const index = readInt(frame.index);
@@ -499,6 +530,28 @@ export class OmpTransport {
       this.assembly = undefined;
       return;
     }
+    // 已在首片命中背压丢弃的超大进度帧：跳过后续分片的 base64 解码、缓冲累积与 UTF-8 重组（零 3MB 临时堆分配）。
+    if (this.assembly?.dropProgress) {
+      const assembly = this.assembly;
+      if (
+        assembly.chunkId !== chunkId ||
+        assembly.count !== count ||
+        assembly.byteLength !== byteLength ||
+        assembly.nextIndex !== index
+      ) {
+        ompAudit('protocol-mismatch', 'out-of-order-chunk', {
+          expectedIndex: assembly.nextIndex,
+          index,
+        });
+        this.assembly = undefined;
+        return;
+      }
+      assembly.nextIndex += 1;
+      if (assembly.nextIndex >= assembly.count) {
+        this.assembly = undefined;
+      }
+      return;
+    }
     const bytes = Buffer.from(data!, 'base64');
     if (bytes.byteLength === 0 || bytes.byteLength > CHUNK_BYTES || bytes.toString('base64') !== data) {
       ompAudit('protocol-mismatch', 'invalid-rpc-chunk-payload', { chunkId, index });
@@ -510,6 +563,24 @@ export class OmpTransport {
         ompAudit('protocol-mismatch', 'out-of-order-chunk-start', { chunkId, index });
         return;
       }
+      const headText = bytes.subarray(0, Math.min(bytes.byteLength, 256)).toString('utf8');
+      const canCheckAtHead = bytes.byteLength >= 256 || /"type"\s*:\s*"tool_execution_update"/.test(headText);
+      if (canCheckAtHead && this.shouldDropOversizedProgressFrame(headText, byteLength!, 'chunk')) {
+        this.assembly = {
+          chunkId: chunkId!,
+          count: count!,
+          byteLength: byteLength!,
+          parts: [],
+          nextIndex: 1,
+          bytes: bytes.byteLength,
+          dropProgress: true,
+          progressChecked: true,
+        };
+        if (this.assembly.nextIndex >= this.assembly.count) {
+          this.assembly = undefined;
+        }
+        return;
+      }
       this.assembly = {
         chunkId: chunkId!,
         count: count!,
@@ -517,6 +588,7 @@ export class OmpTransport {
         parts: new Array<Buffer | undefined>(count!).fill(undefined),
         nextIndex: 0,
         bytes: 0,
+        progressChecked: canCheckAtHead,
       };
     }
     const assembly = this.assembly;
@@ -558,7 +630,7 @@ export class OmpTransport {
       ompAudit('parse-error', 'chunk-utf8-decode-failed', String(err));
       return;
     }
-    if (this.shouldDropOversizedProgressFrame(text, joined.byteLength)) return;
+    if (!assembly.progressChecked && this.shouldDropOversizedProgressFrame(text, joined.byteLength, 'chunk')) return;
     try {
       const parsed: unknown = JSON.parse(text);
       if (isRecord(parsed)) this.dispatchInbound(parsed);

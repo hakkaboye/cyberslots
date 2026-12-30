@@ -10,7 +10,7 @@
  * 严禁在任一端再抄一份判定/标签/标记逻辑（跨端共享纯逻辑单实现契约）。
  */
 
-import type { AnnotationSelection, ChatSelection, CodeSelection, RaceArtifactSelection, TerminalSelection } from './types';
+import type { AnnotationSelection, ChatSelection, CodeSelection, RaceArtifactSelection, SelectionSummary, TerminalSelection } from './types';
 import type { RemoteRaceArtifactKind, RemoteSelectionRef } from './remote';
 import type { WebRecordingEvidence, WebRecordingStep, WebUrlOwnership } from './webBrowser';
 import { cutText } from './text';
@@ -622,13 +622,117 @@ export function selectionChipLabeler(lang: 'zh' | 'en' = 'zh'): SelectionChipLab
 }
 
 /** 选区集合 → 远程精简引用投影（marker 预计算、不含快照正文）。 */
+/** 从完整 `ChatSelection[]` 提取轻量胶囊头摘要（不含 text/html/recording 大正文），供侧车外置后保活双端魔法贴渲染。 */
+export function toSelectionSummaries(
+  selections: readonly ChatSelection[] | undefined,
+): SelectionSummary[] | undefined {
+  if (!selections?.length) return undefined;
+  return selections.map((sel): SelectionSummary => {
+    if (isAnnotationSelection(sel)) {
+      return {
+        kind: 'annotation',
+        id: sel.id,
+        url: sel.url,
+        instruction: sel.instruction,
+        ...(sel.selector ? { selector: sel.selector } : {}),
+      };
+    }
+    if (isTerminalSelection(sel)) {
+      return {
+        kind: 'terminal',
+        id: sel.id,
+        fileName: sel.fileName,
+        cwd: sel.cwd,
+        lineCount: selectionLineCount(sel),
+        ...(isSelectionTruncated(sel) ? { truncated: true } : {}),
+      };
+    }
+    if (isRaceArtifactSelection(sel)) {
+      return {
+        kind: 'race_artifact',
+        id: sel.id,
+        title: sel.title,
+        raceId: sel.raceId,
+        artifactKind: sel.artifactKind,
+        ...(sel.roleLabel ? { roleLabel: sel.roleLabel } : {}),
+      };
+    }
+    return {
+      kind: 'code',
+      id: sel.id,
+      fileName: sel.fileName,
+      path: sel.path,
+      startLine: sel.startLine,
+      endLine: sel.endLine,
+      ...(isSelectionTruncated(sel) ? { truncated: true } : {}),
+    };
+  });
+}
+
+/** 由轻量 `SelectionSummary` 还原与 `selectionChipMarker` 逐字节一致的胶囊标记视图。 */
+export function selectionSummaryChipMarker(sum: SelectionSummary, t: SelectionChipLabelT): SelectionChipRef {
+  if (sum.kind === 'annotation') {
+    const name = t('annChipLabel', { text: sum.instruction });
+    return {
+      id: sum.id,
+      kind: 'annotation',
+      marker: `${name}(${sum.url})`,
+      name,
+      path: sum.url,
+      instruction: sum.instruction,
+      ...(sum.selector ? { selector: sum.selector } : {}),
+    };
+  }
+  if (sum.kind === 'terminal') {
+    const rangeLabel = ` ${t('selLineCount', { n: sum.lineCount })}`;
+    return {
+      id: sum.id,
+      kind: 'terminal',
+      marker: `${sum.fileName}${rangeLabel}(${sum.cwd})`,
+      name: sum.fileName,
+      rangeLabel,
+      path: sum.cwd,
+      ...(sum.truncated ? { truncated: true } : {}),
+    };
+  }
+  if (sum.kind === 'race_artifact') {
+    const rangeLabel = sum.roleLabel ? ` (${sum.roleLabel})` : '';
+    const refPath = `race:${sum.raceId}:${sum.artifactKind}`;
+    return {
+      id: sum.id,
+      kind: 'race_artifact',
+      marker: `${sum.title}${rangeLabel}(${refPath})`,
+      name: sum.title,
+      rangeLabel,
+      path: refPath,
+    };
+  }
+  const rangeLabel = selectionRangeLabel(sum);
+  return {
+    id: sum.id,
+    kind: 'code',
+    marker: `${sum.fileName}${rangeLabel}(${sum.path})`,
+    name: sum.fileName,
+    rangeLabel,
+    path: sum.path,
+    ...(sum.truncated ? { truncated: true } : {}),
+  };
+}
+
 export function toRemoteSelectionRefs(
   selections: readonly ChatSelection[] | undefined,
   lang: 'zh' | 'en' = 'zh',
+  summaries?: readonly SelectionSummary[],
 ): RemoteSelectionRef[] | undefined {
-  if (!selections?.length) return undefined;
-  const labelT = selectionChipLabeler(lang);
-  return selections.map((s) => selectionChipMarker(s, labelT));
+  if (selections?.length) {
+    const labelT = selectionChipLabeler(lang);
+    return selections.map((s) => selectionChipMarker(s, labelT));
+  }
+  if (summaries?.length) {
+    const labelT = selectionChipLabeler(lang);
+    return summaries.map((s) => selectionSummaryChipMarker(s, labelT));
+  }
+  return undefined;
 }
 
 /** 赛马产物引用标记值域 ↔ RPC RemoteRaceArtifactKind 映射（preJudgeDetail ⇄ preJudge）。 */

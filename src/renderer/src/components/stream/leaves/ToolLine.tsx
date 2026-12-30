@@ -67,18 +67,18 @@ export function ToolLine({
   const failed = msg.status === 'failed';
   const { verb, object } = toolLabel(msg, cwd ? { cwd } : undefined);
   const hasObject = !!object && object !== verb;
-  const rawInput = msg.content?.input;
   const blobs = useDeferredToolBlobs(sessionId, msg, open);
+  const rawInput = blobs.input ?? msg.content?.input;
   const rawText = blobs.text;
   // 未回结果（或返回空串）前转录暂将 input 存入 content.text 供旧消费端预览：
   // 此时不得把入参 JSON 误喂给 agentMessageDetail 当作结果明细，也不重复渲染两遍。
   const textIsInputEcho = Boolean(rawInput && rawText && rawText.trim() === rawInput.trim());
   const detail = textIsInputEcho ? undefined : (agentMessageDetail(msg) ?? rawText);
-  const hasInputPreview = hasToolInputPreview(rawInput);
+  const hasInputPreview = hasToolInputPreview(rawInput) || blobs.hasDeferredInput;
   // 首次展开时才做 JSON 解析与缩进格式化，收起离场动画期间保留缓存避免高度跳变。
   const inputPreview = useMemo(() => (everOpened ? formatToolInputPreview(rawInput) : undefined), [everOpened, rawInput]);
   const matches = msg.content?.matches;
-  // 展开入口 = 文本明细 / 延迟大文本 / 序列化入参 / 工具输出图片（带图或带入参行即使无文本也必须能点开）。
+  // 展开入口 = 文本明细 / 延迟大文本 / 序列化入参（含延迟外置入参）/ 工具输出图片（带图或带入参行即使无文本也必须能点开）。
   const imageCount = msg.content?.images?.length ?? 0;
   const expandable = !!detail || blobs.hasDeferredText || hasInputPreview || imageCount > 0 || msg.content?.bgFallbackSettled === true;
   return (
@@ -148,6 +148,18 @@ export function ToolLine({
         {msg.content?.bgFallbackSettled && (
           <p className={`${ACTIVITY_RAIL_AXIS_CLASS} mt-1 border-line text-[11px] leading-5 text-ink-faint`}>
             {t('subagentFallbackSettled')}
+          </p>
+        )}
+        {!inputPreview && blobs.hasDeferredInput && (blobs.loading || blobs.error) && (
+          <p className={`${ACTIVITY_RAIL_AXIS_CLASS} mt-1 border-line text-[11px] leading-5 text-ink-faint`}>
+            {blobs.loading ? (
+              <span className="inline-flex items-center gap-1.5">
+                <BrandSpinner size={12} />
+                <span>{t('loading')}</span>
+              </span>
+            ) : (
+              <span className="text-err">{t('readFailed')}</span>
+            )}
           </p>
         )}
         {inputPreview && (

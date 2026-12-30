@@ -5,27 +5,35 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { maskSensitiveInlineText } from '@shared/sensitiveText';
 import {
+  beginMainInFlight,
   getLatestDiagnosisSummary,
   hasMainActivity,
   LATEST_DIAGNOSIS_TTL_MS,
   noteMainActivity,
   recordLatestDiagnosisSummary,
+  recordMainSyncSpan,
   resetLatestDiagnosisSummaryForTest,
   resetMainActivity,
+  resetMainInFlightForTest,
+  snapshotMainInFlight,
   STALL_ATTRIBUTION_LAG_MS,
+  SYNC_SPAN_WARN_MS,
   takeActivitySummary,
+  takeMainSyncSpans,
 } from './mainActivity';
 
 describe('mainActivity (pure Node leaf)', () => {
   beforeEach(() => {
     delete process.env.CS_PERF_LOG;
     resetMainActivity();
+    resetMainInFlightForTest();
     resetLatestDiagnosisSummaryForTest();
   });
 
   afterEach(() => {
     delete process.env.CS_PERF_LOG;
     resetMainActivity();
+    resetMainInFlightForTest();
     resetLatestDiagnosisSummaryForTest();
   });
 
@@ -112,5 +120,50 @@ describe('mainActivity (pure Node leaf)', () => {
 
     resetLatestDiagnosisSummaryForTest();
     expect(getLatestDiagnosisSummary(12_345)).toBeUndefined();
+  });
+
+  it('tracks bounded in-flight operations and top-5 slow sync spans (>= 50ms)', () => {
+    const endA = beginMainInFlight('ipc:session:changes-list', 1000);
+    const endB1 = beginMainInFlight('git', 1200);
+    const endB2 = beginMainInFlight('git', 1400);
+
+    expect(snapshotMainInFlight(2000)).toEqual([
+      { kind: 'ipc:session:changes-list', count: 1, oldestMs: 1000 },
+      { kind: 'git', count: 2, oldestMs: 800 },
+    ]);
+
+    // Idempotent release
+    endB1();
+    endB1();
+    expect(snapshotMainInFlight(2000)).toEqual([
+      { kind: 'ipc:session:changes-list', count: 1, oldestMs: 1000 },
+      { kind: 'git', count: 1, oldestMs: 600 },
+    ]);
+    endA();
+    endB2();
+    expect(snapshotMainInFlight(2000)).toEqual([]);
+
+    // Slow sync spans: ignores < 50ms, keeps top 5 descending, clears on take
+    recordMainSyncSpan('too-fast', SYNC_SPAN_WARN_MS - 1, 100);
+    for (let i = 1; i <= 7; i += 1) {
+      recordMainSyncSpan(`span-${i}`, i * 100, 1000 + i);
+    }
+    expect(takeMainSyncSpans()).toEqual([
+      { kind: 'span-7', ms: 700, at: 1007 },
+      { kind: 'span-6', ms: 600, at: 1006 },
+      { kind: 'span-5', ms: 500, at: 1005 },
+      { kind: 'span-4', ms: 400, at: 1004 },
+      { kind: 'span-3', ms: 300, at: 1003 },
+    ]);
+    expect(takeMainSyncSpans()).toEqual([]);
+
+    // Stale release handle resolved after reset must not pop a newer entry
+    const staleEnd = beginMainInFlight('git', 1000);
+    resetMainInFlightForTest();
+    const freshEnd = beginMainInFlight('git', 2000);
+    staleEnd();
+    expect(snapshotMainInFlight(2500)).toEqual([{ kind: 'git', count: 1, oldestMs: 500 }]);
+    freshEnd();
+    expect(snapshotMainInFlight(2500)).toEqual([]);
   });
 });

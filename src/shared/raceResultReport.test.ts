@@ -52,6 +52,32 @@ describe('buildRaceResultReport（唯一真源）', () => {
     expect(text).not.toContain('修复 0 轮');
   });
 
+  it('audit_repair 报告使用审计专用首行与【审计结果】/ [Audit Summary]，且兼容语言自识别', () => {
+    const auditInput: RaceResultReportInput = {
+      prompt: '审计当前改动',
+      version: 0,
+      delivered: true,
+      auditPassed: true,
+      repairRound: 1,
+      deliveryKind: 'audit',
+      auditStatus: 'passed',
+      auditSummary: '无残留缺陷',
+    };
+    const zh = buildRaceResultReport(auditInput, 'zh');
+    expect(zh.startsWith('以下是刚完成的审计结果，请阅读了解：')).toBe(true);
+    expect(zh).toContain('【审计结果】\n无残留缺陷');
+    expect(zh).not.toContain('方案赛马');
+    expect(zh).not.toContain('【审修结果】');
+    expect(detectRaceResultReportLang(zh)).toBe('zh');
+
+    const en = buildRaceResultReport(auditInput, 'en');
+    expect(en.startsWith('The following is the result of a just-completed audit.')).toBe(true);
+    expect(en).toContain('[Audit Summary]\n无残留缺陷');
+    expect(en).not.toContain('plan race');
+    expect(en).not.toContain('[Audit & Repair Summary]');
+    expect(detectRaceResultReportLang(en)).toBe('en');
+  });
+
   it('审计通过 + 已交付：不算人工放行（无「注意」行）', () => {
     const text = buildRaceResultReport({ ...base, delivered: true, auditPassed: true }, 'zh');
     expect(text).toContain('【执行结果】审计通过 · 修复 3 轮 · 已交付');

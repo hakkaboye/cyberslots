@@ -20,7 +20,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
-import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState, WorkflowAgentTranscript } from '@shared/types';
+import { isSidecarBlobRef, type SubagentTranscriptEntry, type UnifiedMessage, type WorkflowAgentState, type WorkflowAgentTranscript } from '@shared/types';
 import { agentStateOfToolStatus } from '@shared/agentState';
 import { swarmMemberWorkflowState } from '@shared/swarmRail';
 import { hasToolCallFallbackSettled, isToolCallActive } from '@shared/toolCallActivity';
@@ -229,12 +229,88 @@ export default function ExecTranscriptModalHost({
   const [deferredLive, setDeferredLive] = useState<{
     identity: string;
     ref: string;
+    msgRef: UnifiedMessage | undefined;
+    terminal: boolean;
     status: 'loading' | 'loaded' | 'error';
     entries: readonly SubagentTranscriptEntry[];
   } | null>(null);
   const [deferredRetryNonce, setDeferredRetryNonce] = useState(0);
-  const deferredLoadedRef = useRef<{ identity: string; ref: string; retryNonce: number } | null>(null);
+  const deferredLoadedRef = useRef<{
+    identity: string;
+    ref: string;
+    msgRef: UnifiedMessage | undefined;
+    terminal: boolean;
+    retryNonce: number;
+  } | null>(null);
 
+  const taskPromptRef =
+    kind === 'task' && !legacyBatch && !msg?.content?.taskPrompt && isSidecarBlobRef(msg?.content?.taskPromptRef)
+      ? msg.content.taskPromptRef.ref
+      : undefined;
+  const taskTextRef =
+    kind === 'task' && !legacyBatch && msg?.content?.text === undefined && isSidecarBlobRef(msg?.content?.textRef)
+      ? msg.content.textRef.ref
+      : undefined;
+  const taskBlobHasInline = taskPromptRef === '__inline__' || taskTextRef === '__inline__';
+  const taskBlobIdentity =
+    mine && msgId && (taskPromptRef || taskTextRef)
+      ? `${sessionId}|${msgId}|e${msg?.content?.subagent?.runEpoch ?? 1}|w${msg?.content?.subagent?.wave ?? 1}|tp:${taskPromptRef ?? ''}|tx:${taskTextRef ?? ''}`
+      : '';
+  const [deferredBlobs, setDeferredBlobs] = useState<{
+    identity: string;
+    msgRef: UnifiedMessage | undefined;
+    status: 'loading' | 'loaded' | 'error';
+    taskPrompt?: string;
+    text?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!taskBlobIdentity || !msgId) {
+      setDeferredBlobs(null);
+      return;
+    }
+    const bodyGetFn = window.cyberslots?.sessionMessageBodyGet;
+    const toolBlobsFn = window.cyberslots?.sessionMessageToolBlobs;
+    const targetMsg = msg;
+    if (typeof bodyGetFn !== 'function' && typeof toolBlobsFn !== 'function') {
+      setDeferredBlobs({ identity: taskBlobIdentity, msgRef: targetMsg, status: 'error' });
+      return;
+    }
+    let cancelled = false;
+    setDeferredBlobs({ identity: taskBlobIdentity, msgRef: targetMsg, status: 'loading' });
+    const req =
+      typeof bodyGetFn === 'function'
+        ? bodyGetFn(sessionId, msgId).then((res) =>
+            res ? { taskPrompt: res.body.taskPrompt, text: res.body.text } : null,
+          )
+        : toolBlobsFn!(sessionId, msgId).then((res) =>
+            res ? { taskPrompt: res.taskPrompt, text: res.text } : null,
+          );
+    void req
+      .then((res) => {
+        if (cancelled) return;
+        if (!res) {
+          setDeferredBlobs({ identity: taskBlobIdentity, msgRef: targetMsg, status: 'error' });
+          return;
+        }
+        setDeferredBlobs({
+          identity: taskBlobIdentity,
+          msgRef: targetMsg,
+          status: 'loaded',
+          taskPrompt: res.taskPrompt,
+          text: res.text,
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setDeferredBlobs({ identity: taskBlobIdentity, msgRef: targetMsg, status: 'error' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [taskBlobIdentity, sessionId, msgId, taskBlobHasInline ? msg : undefined]);
+
+  const isTerminalTaskMsg = Boolean(msg && !isToolCallActive(msg));
   // task 卡外置转录按需读取：仅在打开 ⤢ 大窗且需要回退读取侧车时拉取，关窗立即释放。
   useEffect(() => {
     if (!shouldFetchDeferred || !taskDeferredRef || !msgId) {
@@ -243,42 +319,87 @@ export default function ExecTranscriptModalHost({
       return;
     }
     const prevLoaded = deferredLoadedRef.current;
-    if (
-      prevLoaded &&
+    const sameLoaded =
+      prevLoaded !== null &&
       prevLoaded.retryNonce === deferredRetryNonce &&
       prevLoaded.identity === taskDeferredIdentity &&
-      (prevLoaded.ref === taskDeferredRef || prevLoaded.ref === '__inline__')
-    ) {
+      (taskDeferredRef === '__inline__'
+        ? prevLoaded.ref === '__inline__' && prevLoaded.msgRef === msg
+        : prevLoaded.ref === taskDeferredRef ||
+          (prevLoaded.ref === '__inline__' && prevLoaded.terminal && isTerminalTaskMsg));
+    if (sameLoaded) {
       return;
     }
     const fetchFn = window.cyberslots?.sessionMessageTranscript;
+    const targetMsg = msg;
     if (!fetchFn) {
       deferredLoadedRef.current = null;
-      setDeferredLive({ identity: taskDeferredIdentity, ref: taskDeferredRef, status: 'error', entries: [] });
+      setDeferredLive({
+        identity: taskDeferredIdentity,
+        ref: taskDeferredRef,
+        msgRef: targetMsg,
+        terminal: isTerminalTaskMsg,
+        status: 'error',
+        entries: [],
+      });
       return;
     }
     let cancelled = false;
-    setDeferredLive({ identity: taskDeferredIdentity, ref: taskDeferredRef, status: 'loading', entries: [] });
+    setDeferredLive({
+      identity: taskDeferredIdentity,
+      ref: taskDeferredRef,
+      msgRef: targetMsg,
+      terminal: isTerminalTaskMsg,
+      status: 'loading',
+      entries: [],
+    });
     void fetchFn(sessionId, msgId)
       .then((entries) => {
         if (cancelled) return;
         if (entries && entries.length > 0) {
-          deferredLoadedRef.current = { identity: taskDeferredIdentity, ref: taskDeferredRef, retryNonce: deferredRetryNonce };
-          setDeferredLive({ identity: taskDeferredIdentity, ref: taskDeferredRef, status: 'loaded', entries });
+          deferredLoadedRef.current = {
+            identity: taskDeferredIdentity,
+            ref: taskDeferredRef,
+            msgRef: targetMsg,
+            terminal: isTerminalTaskMsg,
+            retryNonce: deferredRetryNonce,
+          };
+          setDeferredLive({
+            identity: taskDeferredIdentity,
+            ref: taskDeferredRef,
+            msgRef: targetMsg,
+            terminal: isTerminalTaskMsg,
+            status: 'loaded',
+            entries,
+          });
         } else {
           deferredLoadedRef.current = null;
-          setDeferredLive({ identity: taskDeferredIdentity, ref: taskDeferredRef, status: 'error', entries: [] });
+          setDeferredLive({
+            identity: taskDeferredIdentity,
+            ref: taskDeferredRef,
+            msgRef: targetMsg,
+            terminal: isTerminalTaskMsg,
+            status: 'error',
+            entries: [],
+          });
         }
       })
       .catch(() => {
         if (cancelled) return;
         deferredLoadedRef.current = null;
-        setDeferredLive({ identity: taskDeferredIdentity, ref: taskDeferredRef, status: 'error', entries: [] });
+        setDeferredLive({
+          identity: taskDeferredIdentity,
+          ref: taskDeferredRef,
+          msgRef: targetMsg,
+          terminal: isTerminalTaskMsg,
+          status: 'error',
+          entries: [],
+        });
       });
     return () => {
       cancelled = true;
     };
-  }, [shouldFetchDeferred, taskDeferredIdentity, taskDeferredRef, sessionId, msgId, deferredRetryNonce]);
+  }, [shouldFetchDeferred, taskDeferredIdentity, taskDeferredRef, sessionId, msgId, msg, isTerminalTaskMsg, deferredRetryNonce]);
 
   // workflow/task/swarm 卡：按需读盘转录（运行中轮询刷新，支持 waiting→working 复醒续拉；终态/缺失停表）。
   useEffect(() => {
@@ -399,25 +520,36 @@ export default function ExecTranscriptModalHost({
         ) as ReactNode,
       };
     }
-    const summary = msg.content?.text;
+    const matchedBlobs =
+      deferredBlobs &&
+      deferredBlobs.identity === taskBlobIdentity &&
+      (!taskBlobHasInline || deferredBlobs.msgRef === msg)
+        ? deferredBlobs
+        : undefined;
+    const taskBlobsWaiting = Boolean(taskBlobIdentity && (!matchedBlobs || matchedBlobs.status === 'loading'));
+    const summary = matchedBlobs?.text ?? msg.content?.text;
     if (kind === 'task') {
       const deferredMatches = Boolean(
         deferredLive &&
           taskDeferredRef &&
           deferredLive.identity === taskDeferredIdentity &&
-          (deferredLive.ref === taskDeferredRef || deferredLive.ref === '__inline__'),
+          (taskDeferredRef === '__inline__'
+            ? deferredLive.ref === '__inline__' && deferredLive.msgRef === msg
+            : deferredLive.ref === taskDeferredRef ||
+              (deferredLive.ref === '__inline__' && deferredLive.terminal && isTerminalTaskMsg)),
       );
       const deferredEntries =
         deferredMatches && deferredLive?.status === 'loaded' ? deferredLive.entries : undefined;
-      const deferredWaiting = Boolean(
+      const transcriptDeferredWaiting = Boolean(
         shouldFetchDeferred && (!deferredMatches || deferredLive?.status === 'loading'),
       );
+      // 同时计入外置 taskPromptRef / taskTextRef 加载窗口：防未回读前 structured_output 误闪（契约 870）
+      // 以及 SubagentTranscript 先以 taskPrompt=undefined 挂成 initialPosition='bottom'（契约 189）。
+      const deferredWaiting = transcriptDeferredWaiting || taskBlobsWaiting;
       const deferredFailed = Boolean(
         shouldFetchDeferred && deferredMatches && deferredLive?.status === 'error',
       );
-      const awaitingPrimary = Boolean(
-        transcriptAgentId !== undefined && dataFor === undefined && taskDeferredRef,
-      );
+      const awaitingPrimary = Boolean(transcriptAgentId !== undefined && dataFor === undefined);
       // legacy 批量卡的 live transcript 是**多成员合并流**，不能当成某个成员的实时窗口；
       // 只认按 agentId 拉到的完整历史（未到前显示空/加载态，绝不串台）。
       const liveEntries = legacyBatch
@@ -456,7 +588,9 @@ export default function ExecTranscriptModalHost({
         notice = t('workflowProcessUnavailable');
       }
       const entries = full ?? liveEntries;
-      const taskPrompt = dataFor?.taskPrompt ?? (legacyBatch ? undefined : msg.content?.taskPrompt);
+      const taskPrompt =
+        dataFor?.taskPrompt ??
+        (legacyBatch ? undefined : (matchedBlobs?.taskPrompt ?? msg.content?.taskPrompt));
       const receipt = legacyBatch ? false : msg.content?.receipt;
       const effectiveSummary = legacyBatch ? undefined : summary;
       const events = legacyBatch ? [] : (msg.content?.progress?.events ?? []);
@@ -472,8 +606,10 @@ export default function ExecTranscriptModalHost({
         bgTracking: msg.content?.bgTracking,
         bgFallbackSettled: msg.content?.bgFallbackSettled,
         taskPrompt,
+        taskPromptDeferred: Boolean(taskPromptRef && !taskPrompt),
         taskPromptMissing: msg.content?.taskPromptMissing,
         summary: effectiveSummary,
+        detailDeferred: Boolean(taskTextRef && !effectiveSummary),
         durationMs: msg.durationMs,
         progressLine: msg.content?.progress?.line,
         activity: msg.content?.progress?.activity,
@@ -526,7 +662,12 @@ export default function ExecTranscriptModalHost({
           </button>
         </div>
       ) : null;
-      const bodyOverride: ReactNode | undefined = hasFallbackContent ? (
+      const awaitingTaskPromptTop = Boolean(taskPromptRef && taskBlobsWaiting && !taskPrompt);
+      const bodyOverride: ReactNode | undefined = awaitingTaskPromptTop ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center text-[12px] text-ink-faint">
+          {t('loading')}
+        </div>
+      ) : hasFallbackContent ? (
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto scroll-quiet">
           {retryBanner ?? (notice && <div className="text-[11px] text-ink-faint">{notice}</div>)}
           <TaskCardNotices
@@ -631,6 +772,10 @@ export default function ExecTranscriptModalHost({
     hasInlineTranscript,
     swarmMember,
     deferredLive,
+    deferredBlobs,
+    taskBlobIdentity,
+    taskPromptRef,
+    taskTextRef,
     taskDeferredRef,
     taskDeferredIdentity,
     shouldFetchDeferred,

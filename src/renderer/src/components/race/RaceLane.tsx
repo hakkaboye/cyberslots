@@ -34,7 +34,7 @@ import {
   type RaceSendSteeringOptions,
   type RaceSteeringDelivery,
 } from '@shared/race';
-import type { SteerCancelResult } from '@shared/types';
+import { isSidecarBlobRef, type SteerCancelResult } from '@shared/types';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
 import RaceInterventionDock from './RaceInterventionDock';
@@ -519,23 +519,39 @@ export default function RaceLane({
           <div className="line-clamp-2 pb-0.5 text-[12px] leading-normal text-ink">
             {pending.kind === 'permission' ? pending.title : pending.question}
           </div>
-          <div className="mt-1.5 flex flex-wrap gap-1.5">
-            {pending.options.slice(0, 4).map((o) => {
-              const allow = o.kind.startsWith('allow');
-              return (
+          {isSidecarBlobRef(pending.bodyRef) ? (
+            <div className="mt-1.5 flex items-center gap-2" data-deferred-pending-guard="">
+              {onZoom ? (
                 <button
-                  key={o.optionId}
-                  onClick={() => void useChatStore.getState().answerPermissionTo(sessionId, pending.requestId, o.optionId)}
-                  className={`rounded-md px-2 py-0.5 text-[11.5px] transition ${allow
-                      ? 'bg-accent text-white hover:opacity-85'
-                      : 'border border-line bg-bg text-ink-soft hover:bg-bg-hover'
-                    }`}
+                  type="button"
+                  onClick={onZoom}
+                  className="rounded-md border border-line bg-bg px-2 py-0.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover"
                 >
-                  {o.name}
+                  {t('expand')}
                 </button>
-              );
-            })}
-          </div>
+              ) : (
+                <span className="text-[11px] text-ink-soft">{t('loading')}</span>
+              )}
+            </div>
+          ) : (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {pending.options.slice(0, 4).map((o) => {
+                const allow = o.kind.startsWith('allow');
+                return (
+                  <button
+                    key={o.optionId}
+                    onClick={() => void useChatStore.getState().answerPermissionTo(sessionId, pending.requestId, o.optionId)}
+                    className={`rounded-md px-2 py-0.5 text-[11.5px] transition ${allow
+                        ? 'bg-accent text-white hover:opacity-85'
+                        : 'border border-line bg-bg text-ink-soft hover:bg-bg-hover'
+                      }`}
+                  >
+                    {o.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
       {(() => {

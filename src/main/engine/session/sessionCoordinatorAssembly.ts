@@ -50,6 +50,7 @@ import { canSessionTriggerXAgent, isXAgentDispatchUnavailableError } from '@shar
 import { SessionPersistenceCoordinator } from './sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator } from './sessionUsageLedgerCoordinator';
 import { SessionUsageRuntimeCoordinator } from './sessionUsageRuntimeCoordinator';
+import { SessionUsageAsyncCoordinator } from './sessionUsageCostAsync';
 import { SessionEventRouter } from './sessionEventRouter';
 import { SessionSwitchCoordinator } from './sessionSwitchCoordinator';
 import { SessionRuntimeLifecycle, type RuntimeLifecycleHost } from './sessionRuntimeLifecycle';
@@ -357,6 +358,7 @@ export interface AssembledSessionCoordinators {
   persistenceCoordinator: SessionPersistenceCoordinator;
   usageLedgerCoordinator: SessionUsageLedgerCoordinator;
   usageRuntimeCoordinator: SessionUsageRuntimeCoordinator;
+  usageAsyncCoordinator: SessionUsageAsyncCoordinator;
   eventRouter: SessionEventRouter;
   switchCoordinator: SessionSwitchCoordinator;
   promptCoordinator: SessionPromptCoordinator;
@@ -591,6 +593,24 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
       const engine = state.sessions.get(sid)?.meta.engine;
       if (engine) deps.notifyEngineIdleListeners(engine);
     },
+  });
+
+  const usageAsyncCoordinator = new SessionUsageAsyncCoordinator({
+    sessions: state.sessions,
+    settings: deps.settings,
+    messageStore: deps.messageStore,
+    usageLedgerCoordinator,
+    usageLedger,
+    usageRollbackLedger,
+    usageCheckpointLedger,
+    directUsage: deps.directUsage,
+    messagesFile: deps.messagesFile,
+    policyOf: deps.policyOf,
+    raceRoleSessionsOf: deps.raceRoleSessionsOf,
+    derivedSessionSources: deps.derivedSessionSources,
+    derivedClosedSnapshots: deps.derivedClosedSnapshots,
+    tagsUsageRepairedOnWrite: deps.registry.tagsUsageRepairedOnWrite,
+    turnUsageCosts: (sessionId, turns) => usageRuntimeCoordinator.turnUsageCosts(sessionId, turns),
   });
 
   const clearDeferredCompletion = (sessionId: string): boolean => {
@@ -1378,6 +1398,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     persistenceCoordinator,
     usageLedgerCoordinator,
     usageRuntimeCoordinator,
+    usageAsyncCoordinator,
     eventRouter,
     switchCoordinator,
     promptCoordinator,

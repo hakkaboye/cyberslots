@@ -896,6 +896,35 @@ Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/u
 
 **行为口诀**：**「活跃 ACP 回合屏蔽的是转录投影消费游标，不是后台通知舌尖：完成通知必须走独立只读 peek 随既有 tailer 轮询即时收口，且限真实 prompt 回合按 `expectContinuation=false` 结算，绝不抢跑自起静默窗口」**。
 
+## 40. 2026-12-29：agy `1.6.3` → `1.6.5` 升级适配与认证转正（Class-A 零适配 · 真机 `model-hot-switch` 补齐非热切审计 · 旧候选方差后同版本稳定复录）
+
+**背景**：用户提出「适配 agy 升级」，在观察期写入后再确认「转正」。`engine:doctor --status --engine antigravity` 初始为 `T1 | 1.6.3 | probe | CERTIFIED`，`engine-wire-recorder --preflight` 探测现场 `version=1.6.5`。本次判级 **Class-A 零适配**：官方 `1.6.4` / `1.6.5` Changelog 与 `agy --help` / `agy acp --help` 核对，涉及 ACP 的变化只有 `ask_question` 权限后挂起修复、`session/load` 回放与实时更新中错误步骤不再发思考/正文 chunk、本地子代理嵌套上限 10→5、工作树清理与流式输出改进等，无新协议方法或配置项解锁，`src/main/engine/antigravity/**` / `dialect` / 解码器与 `versionOverrides` **零改动**。
+
+**判据：版本兼容维护（非功能设计遗漏 / 非纯代码 bug）**
+
+- 补丁版本、能力面 0 解锁；不触发 `engine-onboard`，不写契约与避坑条目。
+
+**取证与 S1b 复查（`required`）**
+
+- **录制** —— 12 个 T1 正式场景（`approval` / `background` / `basic-turn` / `cancel` / `edit` / `plan` / `question` / `question-multi` / `resume` / `shell` / `shell-error` / `subagent`）在 `agy 1.6.5`（探针 `gemini-4-hydrogen`）真机 probe 录制，`candidate-eval` 12/12 `drive=ok`、`unclassifiedFrames=0`、`censusDiff` 零新增/消失帧。首轮结构差异为 12 场景录制收尾 `out:proc:session/close` 移除，以及 `edit` 模型是否追加 `read` 工具导致的可选 `rawOutput` / `content[].content` 输出；同版本 `repeat-2/edit` 证明读取文本形态仍可由现有解码器正常消费，无映射退化。
+- **S1b 触发与结论** —— 首轮因 `settingSwitchEffects.model=next-turn` 未登记原因触发 `required`：真机 `model-hot-switch`（`gemini-4-hydrogen-high` → `gemini-4-neon-high`）在 `run_command` 执行窗调用 `session/set_model` 成功并收到 `config_option_update`，但后续 ACP step 不携带模型标识，wire 判定 `rpc-sent-unconfirmed`，据此在 `scripts/engine-setting-switch-audit.json` 将 `model=next-turn` 登记为 `policy-conservative`，`effort=next-turn` 维持原判。旁路新增 `antigravity.subagent.brain:response_id` 与后续 `thinking` 可选键消失均核实为模型样本/输出差异；`engine-capability-evidence --check --engine antigravity` 保持 `proven=0 / unproven=3`（`totalTokens` / `totalDurationMs` / `totalToolUseCount`）、`contradiction=0 / regressions=0 / sideChannelErrors=0`；19 项 `unsupported`、1 项 `emulated`（`commandCatalog`）、`SUBAGENT_CARD_FIELDS.name`、8 项 waived 与 `compact` unrecordable 维持原判，无能力解锁。
+
+**唯一写口晋级与转正**
+
+- **观察期** —— 复用候选执行 `--promote --write --accept-structural-change … --accept-review … --accept-capability-audit …`：12 场景三件套刷新为 `1.6.5`（`evidenceSha256=948b688810f756d7c1f352fb5362a4a7d142e3bd81286a02e420161c526c2925`），`1.6.3 live(certified) → superseded`，新增 `1.6.5 live(probation)`，`ENGINE_PROBATION_VERSIONS.antigravity = ['1.6.5']`。
+- **转正** —— 首次复用旧观察期候选被 `--graduate` 以「同版本重复录制存在未归因方差」拒绝（旧 `basic-turn` / `edit` 历史重复轮次的模型可选字段抖动）；按门禁对当前版本重新做 12 场景稳定性录制，仅 `edit` 新增可选 `read` 工具输出 4 处加性结构变化并审阅接受，其余 11 场景结构 0，最终 `--from <稳定候选> --promote --write --graduate` 原子转正：台账新增 `1.6.5 live(certified)`（`evidenceSha256=6fc8606a9dd2b609c5e2f6fb8de9169e59d079e4c4594efe07763ad5be26b6c6`，原 probation 条目转 `superseded`）、`ENGINE_CERTIFIED_VERSIONS.antigravity = ['1.6.5']` 且观察期清单移除 antigravity；旧观察期三件套归档 `test/snapshots/_archive/antigravity/1.6.5/`，live 12 场景刷新，覆盖总表 Antigravity 12 格同步 `1.6.5`（辅助探针 `capability-probe` 1.5.12 留 live）。`rollbackCompatible: true`（1.5.12–1.6.5 逐版本回放通过；1.5.8 因历史 `steer` 场景按预期 `false`）/ `wireCompatible: false` 如实记账。
+- **认证断言同步** —— `src/shared/engineCertification.test.ts` 的 Antigravity 断言改为从认证与观察期清单动态派生 `testedRange` 与状态语义，`test/engineCertification.snapshots.test.ts` 改为核对 Antigravity 录制版本集合与认证清单一致，不再硬编码当前版本号。
+
+**验证（按契约 417 未跑全量）**
+
+- 定向：Antigravity 解码器 4/4、回放 + 公开管道 27/27、生产组合冒烟 2/2、Tier 1 不变量 9 文件 280/280；认证与覆盖回归 52/52，反例自检确认动态断言在清单置空时会失败；`engine-capability-evidence --check` 零矛盾、`engine-scenario-coverage` 自检 / `engine-doctor` 自检 / 录制器 32 项自检通过；`engine:compat:guard` / `engine:lifecycle:guard` / `verify:artifacts` 通过；Node / Web / Mobile / tests 的 TypeScript 编译通过。
+- **共享工作树阻断**：完整 `typecheck` 停在 `docs/agents/engine.md` 体积预算（171159 > 169888），`engine-upgrade` 聚合被 7 笔既有提交 G3 夹具债务阻断，并发会话重录的 OMP / Opencode 夹具与旧台账错位导致全局认证回归红；均不涉及本引擎改动。
+- **待用户实测**：① 设置 › 引擎显示 `antigravity 1.6.5` 为已认证（无观察期标记、一键升级闸放行）；② 新建会话复核普通问答、工具审批、`ask_question` 与子代理卡片终态及 `turn_end` 用量正常；③ 侧栏齿轮无新增黄点、设置诊断卡无新增协议漂移告警。
+
+**关键文件**：`scripts/engine-setting-switch-audit.json`、`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`test/snapshots/antigravity/**`、`test/snapshots/_archive/antigravity/1.6.5/**`、`src/shared/engineCertification.test.ts`、`test/engineCertification.snapshots.test.ts`。
+
+**行为口诀**：**「上游补丁零能力解锁也要补齐模型热切与非热切审计；旧候选方差挡住转正先做同版本稳定复录；认证断言从清单动态派生，升级与转正证据同批收口」**。
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；Worker 失败只收自己那张卡，通用 429 只是暂时不是没额度；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；回合挂着也要找绑定，收口前先读最终日志；一条通知只认一轮，复醒换波次键；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**

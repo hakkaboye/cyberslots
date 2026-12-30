@@ -45,6 +45,7 @@ import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './d
 import { appendPendingMessage } from './pendingMessages';
 import { rlog } from '../log/logger';
 import { markSessionSwitchIpcSettled, markSessionSwitchStart } from '../log/perfMonitor';
+import { noteSelectSessionEnd, noteSelectSessionStart } from '../log/searchNavPerf';
 import { useTrustStore } from './trustStore';
 import { readUiPreference, writeUiPreference } from './uiPreferenceStore';
 
@@ -68,6 +69,7 @@ import {
   currentSwarmRefreshSeq,
   isActiveDockFocusTakingSidebar,
   isDefaultTitle,
+  isDeferredPendingDecision,
   mergeHydratedMessages,
   mutateUi,
   nextSwarmRefreshSeq,
@@ -278,6 +280,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   planPreview: {},
   snoozedDecisions: {},
   planDismissed: readDismissMap(PLAN_DISMISS_KEY),
+  planVisibilityBySession: {},
   dismissedChanges: readDismissMap(CHANGES_DISMISS_KEY),
   dismissedShadowRefusal: readDismissMap(SHADOW_DISMISS_KEY),
   dismissedContextOverflow: readDismissMap(CTX_OVERFLOW_DISMISS_KEY),
@@ -471,6 +474,12 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 从赛马页切走时保存，切回该会话时恢复；显式从赛马页返回对话则不恢复。
     const raceStore = useRaceStore.getState();
     const prevSessionId = get().activeSessionId;
+    const wasHydratedAtStart = get().ui[id]?.hydrated === true;
+    const selectStartAt = noteSelectSessionStart({
+      sessionId: id,
+      fromSessionId: prevSessionId,
+      wasHydrated: wasHydratedAtStart,
+    });
     const currentRaceId = raceStore.activeRaceId;
     if (currentRaceId) {
       if (prevSessionId && prevSessionId !== id) raceStore.setRaceView(prevSessionId, currentRaceId);
@@ -508,12 +517,23 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       if (get().activeSessionId === id) void window.cyberslots.sessionWarmUp(id);
     }, WARM_UP_DELAY);
     // 切回该会话时恢复它上次停留的赛马页；仅当赛马快照仍存在。
+    let openedRace = false;
     if (opts?.restoreRace !== false) {
       const after = useRaceStore.getState();
       const savedRaceId = after.raceViews[id];
-      if (savedRaceId && after.races[savedRaceId]) after.openRace(savedRaceId);
+      if (savedRaceId && after.races[savedRaceId]) {
+        after.openRace(savedRaceId);
+        openedRace = true;
+      }
     }
     syncVisibleSidechatRead(set, get);
+    noteSelectSessionEnd({
+      sessionId: id,
+      startedAt: selectStartAt,
+      wasHydrated,
+      sameSession: prevSessionId === id,
+      openedRace,
+    });
   },
 
   async activateSessionFromNotification(sessionId) {
@@ -1488,6 +1508,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   async answerPermission(requestId, optionId) {
     const { activeSessionId } = get();
     if (activeSessionId) {
+      if (isDeferredPendingDecision(get().ui[activeSessionId], requestId)) return;
       await window.cyberslots.sessionAnswerPermission({
         sessionId: activeSessionId,
         requestId,
@@ -1498,6 +1519,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
 
   async answerPermissionTo(sessionId, requestId, optionId, note) {
     if (planWorktreeBusyIds.has(sessionId)) return;
+    if (isDeferredPendingDecision(get().ui[sessionId], requestId)) return;
     await window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId, note });
     // 乐观标记已应答 — permission.resolved 未必即时回推，卡面按钮需立即定格。
     // 原文回显：`cleanNote` 只做空值判定/哨兵，answeredNote 保原文（不裁首尾空白/
@@ -1541,10 +1563,15 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
 
   markPlanImplemented(sessionId, messageId) {
     // 乐观更新视图；主进程落库 + plan-implemented 广播回声（幂等，双端对账）。
-    mutateUi(set, sessionId, (ui) => ({
-      ...ui,
-      messages: ui.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
-    }));
+    mutateUi(
+      set,
+      sessionId,
+      (ui) => ({
+        ...ui,
+        messages: ui.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
+      }),
+      { preserveProjection: true },
+    );
     void window.cyberslots.sessionMarkPlanImplemented(sessionId, messageId).catch(() => undefined);
   },
 

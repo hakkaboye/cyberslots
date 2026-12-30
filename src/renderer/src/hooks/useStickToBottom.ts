@@ -120,13 +120,22 @@ const GESTURE_PX = 8;
  *  scrollTop 触发的滚动事件可能在中间帧误判离底。 */
 const SWITCH_GUARD_MS = 500;
 
+export interface ScrollAnchorSnapshot {
+  readonly anchorId: string;
+  readonly offsetInViewport: number;
+}
+
 export interface StickToBottomOptions {
   /**
-   * resetKey（切会话 / 切显示范围）变化时的恢复策略：
+   * resetKey（切会话 / 切显示范围）变化时的比例恢复策略（旧数据回落）：
    * 返回一个 0~1 的比例 → 恢复到该比例位置并保持离底态；返回 null/undefined → 贴底。
-   * 桌面 ChatView 用它恢复「离开该会话时的滚动位置」；其余面板不用（恒贴底）。
    */
   restoreRatio?: () => number | null;
+  /**
+   * 锚点级滚动恢复（优先于 `restoreRatio`）：按离开时的首个可见 `[data-msg-id]` 与视口内偏移
+   * 恢复阅读位置，允许 `MessageList` 仅打开局部 41 项锚点窗口而非首帧全挂万条历史。
+   */
+  restoreAnchor?: () => ScrollAnchorSnapshot | null;
   /** 每次滚动/贴底后回调，供调用方持久化位置（LRU 缓存等）。 */
   onPersist?: (el: HTMLDivElement, atBottom: boolean) => void;
   /**
@@ -168,9 +177,11 @@ export interface StickToBottomApi {
 }
 
 export interface ScrollPositionCache {
-  /** 保存离开/滚动时的比例位置（LRU 淘汰）。 */
+  /** 保存离开/滚动时的锚点位置与比例位置（LRU 淘汰）。 */
   save: (id: string, el: HTMLElement, atBottom: boolean) => void;
-  /** 恢复快照：离开时在底部（或无快照）→ null（走贴底）；否则返回比例位置。 */
+  /** 恢复锚点快照：离开时在底部或未采集到消息锚点 → null。 */
+  restoreAnchor: (id: string) => ScrollAnchorSnapshot | null;
+  /** 恢复比例快照：离开时在底部（或无快照）→ null（走贴底）；否则返回比例位置。 */
   restoreRatio: (id: string) => number | null;
   /** 删除指定条目（会话删除/对账清理用）。 */
   delete: (id: string) => void;
@@ -180,19 +191,45 @@ export interface ScrollPositionCache {
   keys: () => string[];
 }
 
+function captureTopVisibleAnchor(el: HTMLElement): ScrollAnchorSnapshot | undefined {
+  const content = el.firstElementChild;
+  if (!content) return undefined;
+  const elRect = el.getBoundingClientRect();
+  if (elRect.height <= 0) return undefined;
+  const children = content.children;
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i] as HTMLElement;
+    const msgId = child.dataset?.msgId;
+    if (!msgId) continue;
+    const rect = child.getBoundingClientRect();
+    if (rect.bottom > elRect.top + 1) {
+      return {
+        anchorId: msgId,
+        offsetInViewport: Math.round(rect.top - elRect.top),
+      };
+    }
+  }
+  return undefined;
+}
+
 /** 创建桌面会话/分支滚动位置 LRU 缓存（ChatView 共用；SideChat 已迁入 Tier A 永不淘汰桶）。 */
 export function createScrollPositionCache(maxEntries = 50): ScrollPositionCache {
-  const cache = new Map<string, { ratio: number; wasAtBottom: boolean }>();
+  const cache = new Map<string, { ratio: number; anchor?: ScrollAnchorSnapshot; wasAtBottom: boolean }>();
   return {
     save(id, el, atBottom) {
       const maxScroll = el.scrollHeight - el.clientHeight;
       const ratio = maxScroll > 0 ? Math.max(0, Math.min(1, el.scrollTop / maxScroll)) : 1;
+      const anchor = atBottom ? undefined : captureTopVisibleAnchor(el);
       cache.delete(id);
-      cache.set(id, { ratio, wasAtBottom: atBottom });
+      cache.set(id, { ratio, anchor, wasAtBottom: atBottom });
       if (cache.size > maxEntries) {
         const oldest = cache.keys().next().value!;
         cache.delete(oldest);
       }
+    },
+    restoreAnchor(id) {
+      const cached = cache.get(id);
+      return cached && !cached.wasAtBottom && cached.anchor ? cached.anchor : null;
     },
     restoreRatio(id) {
       const cached = cache.get(id);
@@ -237,6 +274,7 @@ export function useStickToBottom<T>(
   const switchGuard = useRef(false);
   /** 待定的比例恢复目标（契约 220：layout 首写 + observer 在窗口内持续重贴，用户滚动即取消）。 */
   const pendingRestoreRatio = useRef<number | null>(null);
+  const pendingRestoreAnchor = useRef<ScrollAnchorSnapshot | null>(null);
   /** 待定比例恢复是否已在非零可滚高度上完成首次落位。 */
   const restoreResolved = useRef(false);
   /** 触发本次恢复时的 items 引用：已落位后若新消息到达（如流式输出），不再继续按比例下拉。 */
@@ -328,6 +366,7 @@ export function useStickToBottom<T>(
     downwardAccum.current = 0;
     switchGuard.current = false;
     pendingRestoreRatio.current = null;
+    pendingRestoreAnchor.current = null;
     restoreResolved.current = false;
     if (stickToBottom.current) {
       stickToBottom.current = false;
@@ -336,21 +375,56 @@ export function useStickToBottom<T>(
     if (el) opts.current.onPersist?.(el, false);
   };
 
+  const applyAnchorScroll = (el: HTMLDivElement, snap: ScrollAnchorSnapshot): boolean => {
+    const esc =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(snap.anchorId)
+        : snap.anchorId.replace(/["\\]/g, '\\$&');
+    const node = el.querySelector<HTMLElement>(`[data-msg-id="${esc}"]`);
+    if (!node) return false;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (maxScroll <= 0) return false;
+    const target = Math.max(0, Math.min(maxScroll, node.offsetTop - snap.offsetInViewport));
+    if (Math.abs(el.scrollTop - target) > 1) {
+      el.scrollTop = target;
+      notifyAncestorScrollBaselines(el, el.scrollTop);
+    }
+    lastWritten.current = el.scrollTop;
+    prevScrollTop.current = el.scrollTop;
+    prevScrollHeight.current = el.scrollHeight;
+    prevClientHeight.current = el.clientHeight;
+    restoreResolved.current = true;
+    return true;
+  };
+
   /**
-   * 契约 220 待定比例恢复：仅当视口仍在我们上次程序化留下的落点时才允许重贴；
+   * 契约 220 待定锚点/比例恢复：仅当视口仍在我们上次程序化留下的落点时才允许重贴；
    * 一旦用户（滚动条 / 键盘 / 代码）挪走 scrollTop，立即取消待定恢复，绝不回拽。
    */
   const reapplyRestore = (el: HTMLDivElement): void => {
+    const targetAnchor = pendingRestoreAnchor.current;
     const targetRatio = pendingRestoreRatio.current;
-    if (targetRatio == null || interrupted.current || stickToBottom.current) {
+    if ((targetAnchor == null && targetRatio == null) || interrupted.current || stickToBottom.current) {
+      pendingRestoreAnchor.current = null;
       pendingRestoreRatio.current = null;
       restoreResolved.current = false;
       return;
     }
     if (lastWritten.current != null && Math.abs(el.scrollTop - lastWritten.current) > 1) {
+      pendingRestoreAnchor.current = null;
       pendingRestoreRatio.current = null;
       restoreResolved.current = false;
       switchGuard.current = false;
+      return;
+    }
+    if (targetAnchor && applyAnchorScroll(el, targetAnchor)) {
+      return;
+    }
+    if (targetRatio == null) {
+      lastWritten.current = el.scrollTop;
+      prevScrollTop.current = el.scrollTop;
+      prevScrollHeight.current = el.scrollHeight;
+      prevClientHeight.current = el.clientHeight;
       return;
     }
     const maxScroll = el.scrollHeight - el.clientHeight;
@@ -487,7 +561,12 @@ export function useStickToBottom<T>(
       upwardGesture.current = false; // 手势结束；粘性打断保留
       if (el.scrollHeight > touchStartHeight + 1 && canFollow()) {
         writeBottom(el);
-      } else if (pendingRestoreRatio.current == null && el.scrollHeight - el.clientHeight <= 0 && !switchGuard.current) {
+      } else if (
+        pendingRestoreAnchor.current == null &&
+        pendingRestoreRatio.current == null &&
+        el.scrollHeight - el.clientHeight <= 0 &&
+        !switchGuard.current
+      ) {
         resetUnscrollable(el);
       }
     };
@@ -529,22 +608,33 @@ export function useStickToBottom<T>(
      *  scrollToBottom()；不置 interrupted，复挂走既有闸门语义（与移动端 StreamPane
      *  initialPosition='top' 同款）。默认 'bottom'，其余调用方零变化。 */
     const initialTop = opts.current.initialPosition === 'top';
+    const anchor = opts.current.restoreAnchor?.() ?? null;
     const ratio = opts.current.restoreRatio?.() ?? null;
-    if (ratio != null) {
+    if (anchor != null || ratio != null) {
+      pendingRestoreAnchor.current = anchor;
       pendingRestoreRatio.current = ratio;
       restoreResolved.current = false;
       stickToBottom.current = false;
       setAtBottom(false);
       if (el) {
-        const maxScroll = el.scrollHeight - el.clientHeight;
-        if (maxScroll > 0) {
-          el.scrollTop = ratio * maxScroll;
-          notifyAncestorScrollBaselines(el, el.scrollTop);
-          lastWritten.current = el.scrollTop;
-          prevScrollTop.current = el.scrollTop;
-          prevScrollHeight.current = el.scrollHeight;
-          prevClientHeight.current = el.clientHeight;
-          restoreResolved.current = true;
+        if (anchor && applyAnchorScroll(el, anchor)) {
+          // 锚点首帧同拍落位完成
+        } else if (ratio != null) {
+          const maxScroll = el.scrollHeight - el.clientHeight;
+          if (maxScroll > 0) {
+            el.scrollTop = ratio * maxScroll;
+            notifyAncestorScrollBaselines(el, el.scrollTop);
+            lastWritten.current = el.scrollTop;
+            prevScrollTop.current = el.scrollTop;
+            prevScrollHeight.current = el.scrollHeight;
+            prevClientHeight.current = el.clientHeight;
+            restoreResolved.current = true;
+          } else {
+            lastWritten.current = el.scrollTop;
+            prevScrollTop.current = el.scrollTop;
+            prevScrollHeight.current = el.scrollHeight;
+            prevClientHeight.current = el.clientHeight;
+          }
         } else {
           lastWritten.current = el.scrollTop;
           prevScrollTop.current = el.scrollTop;
@@ -553,6 +643,7 @@ export function useStickToBottom<T>(
         }
       }
     } else if (initialTop) {
+      pendingRestoreAnchor.current = null;
       pendingRestoreRatio.current = null;
       restoreResolved.current = false;
       stickToBottom.current = false;
@@ -566,6 +657,7 @@ export function useStickToBottom<T>(
         prevClientHeight.current = el.clientHeight;
       }
     } else {
+      pendingRestoreAnchor.current = null;
       pendingRestoreRatio.current = null;
       restoreResolved.current = false;
       stickToBottom.current = true;
@@ -578,13 +670,15 @@ export function useStickToBottom<T>(
       switchGuard.current = false;
       const el2 = scrollRef.current;
       if (!el2 || interrupted.current) {
+        pendingRestoreAnchor.current = null;
         pendingRestoreRatio.current = null;
         restoreResolved.current = false;
         return;
       }
-      if (pendingRestoreRatio.current != null && !stickToBottom.current) {
+      if ((pendingRestoreAnchor.current != null || pendingRestoreRatio.current != null) && !stickToBottom.current) {
         // 兜底收口：在无 ResizeObserver/MutationObserver（如测试桩）或延迟布局场景下完成最后重贴。
         reapplyRestore(el2);
+        pendingRestoreAnchor.current = null;
         pendingRestoreRatio.current = null;
         restoreResolved.current = false;
         if (el2.clientHeight > 0 && el2.scrollHeight - el2.clientHeight <= 0 && !touchActive.current && hasItemsRef.current) {
@@ -611,8 +705,9 @@ export function useStickToBottom<T>(
   // 且可能误触渐进挂载的 IntersectionObserver，随后再瞬跳到底部形成闪烁。
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (pendingRestoreRatio.current != null) {
+    if (pendingRestoreAnchor.current != null || pendingRestoreRatio.current != null) {
       if (restoreResolved.current && items !== restoreItemsRef.current) {
+        pendingRestoreAnchor.current = null;
         pendingRestoreRatio.current = null;
         restoreResolved.current = false;
       } else if (!restoreResolved.current && el) {
@@ -633,7 +728,7 @@ export function useStickToBottom<T>(
     const content = contentRef.current;
     if (!el || !content) return;
     const handleObserverTick = (): void => {
-      if (pendingRestoreRatio.current != null) {
+      if (pendingRestoreAnchor.current != null || pendingRestoreRatio.current != null) {
         reapplyRestore(el);
         return;
       }
@@ -671,7 +766,7 @@ export function useStickToBottom<T>(
   const onScroll = (): void => {
     const el = scrollRef.current;
     if (!el) return;
-    if (pendingRestoreRatio.current != null) {
+    if (pendingRestoreAnchor.current != null || pendingRestoreRatio.current != null) {
       if (isProgrammaticScrollReconciled(el.scrollTop, lastWritten.current, 1)) {
         // 这一拍是程序化回贴触发的异步 scroll：同步游标、跳过记账且不撤消待定窗口。
         prevScrollTop.current = el.scrollTop;
@@ -680,6 +775,7 @@ export function useStickToBottom<T>(
         return;
       }
       // 值对账不等：用户在恢复窗内自己滚了（滚动条/键盘/代码），立即撤销待定恢复并按新位置记账。
+      pendingRestoreAnchor.current = null;
       pendingRestoreRatio.current = null;
       restoreResolved.current = false;
       switchGuard.current = false;
@@ -814,6 +910,7 @@ export function useStickToBottom<T>(
     // 超过跟随阈值，落点会停在旧底部、跟随掉线（用户再滚一下即恢复）。要彻底消除
     // 需要引入「平滑滚动进行中」状态位，属独立改进，本次不动。
     clearNearSettle();
+    pendingRestoreAnchor.current = null;
     pendingRestoreRatio.current = null;
     restoreResolved.current = false;
     switchGuard.current = false;
@@ -842,6 +939,7 @@ export function useStickToBottom<T>(
   const interruptFn = (): void => {
     const el = scrollRef.current;
     clearNearSettle();
+    pendingRestoreAnchor.current = null;
     pendingRestoreRatio.current = null;
     restoreResolved.current = false;
     switchGuard.current = false;
@@ -924,6 +1022,7 @@ export function useStickToBottom<T>(
     const el = scrollRef.current;
     const clampedTop = Math.max(0, top);
     clearNearSettle();
+    pendingRestoreAnchor.current = null;
     pendingRestoreRatio.current = null;
     restoreResolved.current = false;
     switchGuard.current = false;

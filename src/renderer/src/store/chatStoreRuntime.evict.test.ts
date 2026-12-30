@@ -64,6 +64,7 @@ describe('chatStoreRuntime memory eviction (byte budget + escape hatches)', () =
     useRaceStore.setState({ races: {}, activeRaceId: null });
     useChatStore.setState({
       activeSessionId: 'active-s',
+      missionZoomSessionId: null,
       sessions: [],
       ui: {},
       sending: {},
@@ -313,5 +314,65 @@ describe('chatStoreRuntime memory eviction (byte budget + escape hatches)', () =
     const bounded = sampleUnknownMessageFieldBytes(weird);
     expect(bounded.nodes).toBeLessThanOrEqual(MESSAGE_UNKNOWN_FIELD_MAX_NODES);
     expect(bounded.truncated).toBe(true);
+  });
+
+  it('evicts individually jumbo (>24MiB) idle sessions before sacrificing small warm sessions (prevents resident thrash)', () => {
+    const smallIds = ['small-1', 'small-2', 'small-3', 'small-4', 'small-5'];
+    const metas = [makeMeta('active-s'), ...smallIds.map((id) => makeMeta(id)), makeMeta('jumbo-idle')];
+    for (const [idx, id] of smallIds.entries()) historyTouchedAt.set(id, 100 + idx * 10);
+    // Jumbo session was touched MORE recently than all 5 small sessions, yet exceeds the 24MiB budget alone.
+    historyTouchedAt.set('jumbo-idle', 999);
+    const ui: Record<string, ReturnType<typeof makeUi>> = {
+      'active-s': makeUi(10_000),
+      'jumbo-idle': makeUi(13_000_000), // ~26MB > 24MiB budget
+    };
+    for (const id of smallIds) ui[id] = makeUi(20_000); // ~40KB each
+    useChatStore.setState({ activeSessionId: 'active-s', sessions: metas, ui } as never);
+
+    evictSessionHistories((fn) => useChatStore.setState(fn), useChatStore.getState);
+
+    const after = useChatStore.getState().ui;
+    expect(after['jumbo-idle']?.messages).toHaveLength(0);
+    for (const id of smallIds) {
+      expect(after[id]?.messages).toHaveLength(1);
+    }
+  });
+
+  it('defers eviction while missionZoomSessionId is running and wakes up when it settles', () => {
+    historyTouchedAt.set('idle-1', 10);
+    historyTouchedAt.set('idle-2', 20);
+    historyTouchedAt.set('idle-3', 30);
+    useChatStore.setState({
+      activeSessionId: 'active-idle',
+      missionZoomSessionId: 'zoom-run',
+      sessions: [
+        makeMeta('active-idle', { status: 'idle' }),
+        makeMeta('zoom-run', { status: 'running' }),
+        makeMeta('idle-1'),
+        makeMeta('idle-2'),
+        makeMeta('idle-3'),
+      ],
+      ui: {
+        'active-idle': makeUi(1_000),
+        'zoom-run': makeUi(1_000),
+        'idle-1': makeUi(5_000_000),
+        'idle-2': makeUi(5_000_000),
+        'idle-3': makeUi(5_000_000),
+      },
+    } as never);
+
+    scheduleEvictSessionHistories((fn) => useChatStore.setState(fn), useChatStore.getState);
+    vi.runAllTimers();
+    expect(useChatStore.getState().ui['idle-1']?.messages).toHaveLength(1);
+
+    // Quick Zoom session finishes streaming -> deferred eviction wakes up cleanly.
+    applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+      sessionId: 'zoom-run',
+      ts: Date.now(),
+      event: { type: 'session.status', status: 'idle' },
+    });
+    vi.advanceTimersByTime(2500);
+    expect(useChatStore.getState().ui['idle-1']?.messages).toHaveLength(0);
+    expect(useChatStore.getState().ui['zoom-run']?.messages).toHaveLength(1);
   });
 });

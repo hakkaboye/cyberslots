@@ -42,6 +42,7 @@ const HARNESS_ALLOWED_RPC = new Set([
   'usage.providerQuota',
   'race.list',
   'race.defaults',
+  'race.seedCandidates',
   'prompts.list',
   'prompts.recordUse',
   'cron.list',
@@ -173,6 +174,14 @@ export function assertHarnessRpcAllowed(
     if (params.cwd !== undefined && params.cwd !== '') requireSandboxPath(method, params.cwd);
     checkRpcAttachmentPaths(method, params.images, 'images');
     checkRpcAttachmentPaths(method, params.attachments, 'attachments');
+    return;
+  }
+  if (method === 'race.distillStart') {
+    requireOwnedSessionRoots(method, typeof params.hostSessionId === 'string' ? params.hostSessionId : undefined);
+    return;
+  }
+  if (method === 'race.distillCancel' || method === 'race.distillGet') {
+    requireOwnedSessionId(method, typeof params.hostSessionId === 'string' ? params.hostSessionId : undefined);
     return;
   }
   if (method === 'race.unsubscribeLane') {

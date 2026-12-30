@@ -23,7 +23,7 @@ import {
   Zap,
 } from 'lucide-react';
 
-import type { CronRun, CronTask, SessionMeta } from '@shared/types';
+import { isSidecarBlobRef, type CronRun, type CronTask, type SessionMeta } from '@shared/types';
 import { resolveRaceWorkflowMode } from '@shared/race';
 import { RACE_FLOW_SPECS } from '@shared/raceFlow';
 import type { RaceViewModel } from '@shared/raceViewModel';
@@ -847,7 +847,13 @@ export default function MissionControl(): JSX.Element {
         }
         const itemUi = useChatStore.getState().ui[item.id];
         const req = itemUi?.pendingRequest ?? findPendingRequest(itemUi?.messages);
-        if (req) void useChatStore.getState().answerPermissionTo(item.id, req.requestId, defaultAllowOption(req));
+        if (req) {
+          if (isSidecarBlobRef(req.bodyRef)) {
+            navigateToSession(item.id);
+            return;
+          }
+          void useChatStore.getState().answerPermissionTo(item.id, req.requestId, defaultAllowOption(req));
+        }
       } else if (e.key === 'r' && idx >= 0) {
         const item = flat[idx]!;
         if (item.kind !== 'session') return;

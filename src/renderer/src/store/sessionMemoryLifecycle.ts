@@ -25,6 +25,7 @@ import { rlog } from '../log/logger';
 import { getActiveFile, getOpenFiles } from '../components/workspace/workspaceTabs';
 import { cleanupDeletedSidechatHostArtifacts, resolveDockFocusSidebarPatch } from './chatStoreHelpers';
 import { cleanupSessionRuntime } from './chatStoreRuntime';
+import { useSessionPageStore } from './chatStorePageState';
 import { clearFileToolTicks } from './fileToolTick';
 import {
   captureInteractionRequestTime,
@@ -143,6 +144,7 @@ export function buildStorePatchForRemovedSessions(
   const nextDockFocusBySession = omitKeys(state.dockFocusBySession, removedSet);
   const patch: Partial<ChatState> = {
     ui: omitKeys(state.ui, removedSet),
+    planVisibilityBySession: omitKeysOptional(state.planVisibilityBySession, removedSet),
     pendingMessages: omitKeys(state.pendingMessages, removedSet),
     goals: omitKeysOptional(state.goals, removedSet),
     efforts: omitKeys(state.efforts, removedSet),
@@ -278,6 +280,7 @@ export function disposeRemovedSessionsEffects(
     invalidateSessionGitStatus(id);
     chatViewScrollCache.delete(id);
     cleanupSessionRuntime(id);
+    useSessionPageStore.getState().clearSession(id);
   }
   clearFileToolTicks(actualRemoved);
 }
@@ -327,6 +330,7 @@ export function reconcileLiveSessionMemories(liveMetas: readonly SessionMeta[], 
     invalidateSessionGitStatus(id);
     chatViewScrollCache.delete(id);
     cleanupSessionRuntime(id);
+    useSessionPageStore.getState().clearSession(id);
   }
   reconcileInteractionSessions(validIds, requestTime);
 }

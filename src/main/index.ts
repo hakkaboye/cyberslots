@@ -151,7 +151,7 @@ import {
   createSessionLinkSettingsPort,
 } from './sessionLink/sessionPortImpl';
 import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
-import { initLogger, log, logDir, setLogRetentionDays, sweepOldShards } from './log/logger';
+import { flushLogsAsync, flushLogsSync, initLogger, log, logDir, logMainWithCounts, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
 import {
   decideLockFailureAction,
@@ -329,6 +329,7 @@ let quitFlow: QuitFlow | undefined;
 let mainPerfMonitor: MainPerfMonitor | undefined;
 let devHarness: DevHarnessServer | undefined;
 let disposeMetadataInvalidators: Array<() => void> = [];
+let quitFlushers: Array<() => Promise<void>> = [];
 let posixSignals: PosixTerminationSignalsHandle | undefined;
 let quitCopy: ReturnType<typeof buildQuitDialogCopy> | undefined;
 
@@ -1088,7 +1089,10 @@ function startApp(): void {
     void processPendingOldDataDir().catch((err) => log.warn('app.startup', 'pending old data dir removal failed', undefined, err));
     // 主进程最后一道网：未捕获异常/未处理 rejection 全量落日志（不退出，
     // Electron 默认行为继续；崩溃类异常交给系统 crash reporter）。
-    process.on('uncaughtException', (err) => log.error('app.error', 'uncaught exception', undefined, err));
+    process.on('uncaughtException', (err) => {
+      logMainWithCounts('error', 'app.error', 'uncaught exception', undefined, err);
+      flushLogsSync({ emergencyExit: true });
+    });
     process.on('unhandledRejection', (reason) => log.error('app.error', 'unhandled rejection', undefined, reason));
     // Windows toast 通知按 AUMID 归属应用；须与 electron-builder appId 一致，
     // 打包安装后通知才会显示「CyberSlots」名称与图标（否则是 electron.app.Electron）。
@@ -2116,6 +2120,10 @@ function startApp(): void {
       application,
       relaunchApp,
       xagent,
+      domainBus,
+      (fn) => {
+        quitFlushers.push(fn);
+      },
     );
     // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
     installPreviewProtocol();
@@ -2284,6 +2292,7 @@ function startApp(): void {
       mainPerfMonitor = undefined;
       for (const dispose of disposeMetadataInvalidators) dispose();
       disposeMetadataInvalidators = [];
+      const flushTasks = quitFlushers.splice(0).map((fn) => fn());
       setCliVersionProbeScheduler(null);
       getDeviceMonitor().dispose();
       disposeManagedRuntime();
@@ -2295,8 +2304,10 @@ function startApp(): void {
       };
       return {
         detached: () =>
-          Promise.allSettled([markInterrupted, sessions!.disposeAll()]).then(() =>
-            Promise.allSettled([flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()]),
+          Promise.allSettled([markInterrupted, sessions!.disposeAll(), ...flushTasks]).then(() =>
+            Promise.allSettled([flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync(), flushLogsAsync()]).finally(() => {
+              flushLogsSync({ emergencyExit: true });
+            }),
           ),
         awaited: async () => {
           terminalRead?.dispose();
@@ -2315,6 +2326,7 @@ function startApp(): void {
               sessions!.disposeAll(),
               browser?.stop(),
               computer?.stop(),
+              ...flushTasks,
             ],
             [flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()],
           ]) {
@@ -2324,6 +2336,8 @@ function startApp(): void {
               failures.push(error);
             }
           }
+          await flushLogsAsync();
+          flushLogsSync({ emergencyExit: true });
           if (failures.length > 0) throw new AggregateError(failures, 'Harness cleanup failed');
         },
       };
@@ -2348,7 +2362,10 @@ function startApp(): void {
   });
   quitFlow = flow;
   app.on('before-quit', (event) => flow.beforeQuit(event));
-  app.on('will-quit', () => stopDarwinRegistryWatchdog());
+  app.on('will-quit', () => {
+    stopDarwinRegistryWatchdog();
+    flushLogsSync({ emergencyExit: true });
+  });
   // POSIX 外部 SIGTERM/SIGINT（systemd scope stop / 桌面注销 / Ctrl+C / 系统管理终止）：
   // 跳过交互退出确认弹窗，直接进入优雅清理并落盘 interrupted 标记，避免弹窗卡死直至 systemd 90s SIGKILL。
   // 启动前先挂一次覆盖早期信号，并在 app.whenReady() 后由 rebindAfterReady() 夺回被 Chromium 覆盖的 sigaction。

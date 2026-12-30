@@ -1,6 +1,8 @@
 import { useLayoutEffect, useState, type ReactNode } from 'react';
 import { Pin, X } from 'lucide-react';
 
+import { isDshChatOnlyPreset } from '@shared/dshPresets';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { useT } from '../i18n';
 import type {
   EngineInfo,
@@ -351,6 +353,7 @@ export function HomeCreateSheet({
   onConfirmTrustCreate: () => void;
 }): JSX.Element {
   const t = useT();
+  const chatOnlySelected = engineSupportsAgentPreset(engineId) && isDshChatOnlyPreset(effectiveAgentPreset);
   return (
     <Sheet open={open} onClose={onClose} dock>
       <div className="flex items-center justify-between px-4 pb-2 pt-3 text-[13px] font-medium">
@@ -384,11 +387,20 @@ export function HomeCreateSheet({
         )}
       </div>
       <div className="px-4 pb-2">
-        <WorktreeToggle
-          checked={worktreeOn}
-          onChange={onWorktreeToggle}
-          available={true}
-        />
+        {chatOnlySelected ? (
+          <div
+            data-testid="dsh-chat-only-hint"
+            className="flex items-center justify-center rounded-xl bg-bg-panel/60 px-3 py-2 text-center text-[11.5px] leading-4 text-ink-faint"
+          >
+            {t('dshChatOnlyHint')}
+          </div>
+        ) : (
+          <WorktreeToggle
+            checked={worktreeOn}
+            onChange={onWorktreeToggle}
+            available={true}
+          />
+        )}
       </div>
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-5">
         <div className="grid grid-cols-3 gap-2">
@@ -417,10 +429,11 @@ export function HomeCreateSheet({
             </span>
           </button>
           <button
-            disabled={!engineId || creating}
+            disabled={!engineId || creating || chatOnlySelected}
+            title={chatOnlySelected ? t('dshChatOnlyHint') : undefined}
             onClick={onOpenBrowser}
             className="flex h-full flex-col items-center gap-1.5 rounded-2xl px-2 py-4 shadow-sm"
-            style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
+            style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId || creating || chatOnlySelected ? 0.5 : 1 }}
           >
             <Ic name="folder" size={20} />
             <span className="text-[13px] font-medium">Project</span>
@@ -429,10 +442,11 @@ export function HomeCreateSheet({
             </span>
           </button>
           <button
-            disabled={!engineId || creating}
+            disabled={!engineId || creating || chatOnlySelected}
+            title={chatOnlySelected ? t('dshChatOnlyHint') : undefined}
             onClick={onOpenWsCreate}
             className="flex h-full flex-col items-center gap-1.5 rounded-2xl px-2 py-4 shadow-sm"
-            style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
+            style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId || creating || chatOnlySelected ? 0.5 : 1 }}
           >
             <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
               <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" />
@@ -461,15 +475,15 @@ export function HomeCreateSheet({
                 return (
                   <button
                     key={p.cwd}
-                    disabled={!engineId || creating}
+                    disabled={!engineId || creating || chatOnlySelected}
                     onClick={() => onCreateSession({ cwd: p.cwd, worktree: worktreeOn }, p.name)}
-                    title={p.cwd}
+                    title={chatOnlySelected ? t('dshChatOnlyHint') : p.cwd}
                     className="inline-flex items-center justify-center gap-1.5 truncate rounded-xl border px-3 py-1.5 text-[12px] font-medium transition active:scale-[0.98]"
                     style={{
                       borderColor: isThisCreating ? 'var(--accent)' : 'var(--line)',
                       background: isThisCreating ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-input))' : 'var(--bg-input)',
                       color: isThisCreating ? 'var(--accent)' : 'var(--ink)',
-                      opacity: !engineId ? 0.5 : (creating && !isThisCreating ? 0.5 : 1),
+                      opacity: !engineId || chatOnlySelected ? 0.5 : (creating && !isThisCreating ? 0.5 : 1),
                     }}
                   >
                     {isThisCreating && <BrandSpinner size={12} color="var(--accent)" />}
@@ -496,13 +510,14 @@ export function HomeCreateSheet({
                 return (
                   <button
                     key={w.id}
-                    disabled={!engineId || creating}
+                    disabled={!engineId || creating || chatOnlySelected}
+                    title={chatOnlySelected ? t('dshChatOnlyHint') : undefined}
                     onClick={() => onCreateSession({ cwd: '', workspaceId: w.id, worktree: worktreeOn }, w.name)}
                     className="flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition active:scale-[0.98]"
                     style={{
                       borderColor: isThisCreating ? 'var(--accent)' : 'var(--line)',
                       background: isThisCreating ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-input))' : 'var(--bg-input)',
-                      opacity: !engineId ? 0.5 : (creating && !isThisCreating ? 0.5 : 1),
+                      opacity: !engineId || chatOnlySelected ? 0.5 : (creating && !isThisCreating ? 0.5 : 1),
                     }}
                   >
                     <span className="shrink-0 self-center" style={{ color: 'var(--accent)' }}>

@@ -76,10 +76,11 @@ export interface SessionQueryPort {
   liveRaceWriteLockKey?(sessionId: string): string | undefined;
   getMessages(sessionId: string): UnifiedMessage[];
   getMessagesAsync?(sessionId: string): Promise<UnifiedMessage[]>;
+  getHydratedMessagesSync?(sessionId: string): UnifiedMessage[];
   transcript(sessionId: string): string;
   changesDigest(sessionId: string): Promise<string>;
   changesDigestMany?(sessionIds: readonly string[]): Promise<string>;
-  changesList(sessionId: string, opts?: { fresh?: boolean }): Promise<import('@shared/ipc').SessionChangeEntry[]>;
+  changesList(sessionId: string, opts?: import('@shared/changesVisibility').ChangesListOptions): Promise<import('@shared/ipc').SessionChangeEntry[]>;
   awaitChangeRecovery(sessionId: string): Promise<void>;
   scratchRoot(): string;
   scratchDirOf(sessionId: string): string;
@@ -105,6 +106,7 @@ export interface SessionQueryPort {
   turnElapsedFor(sessionId: string): { id: string; ms: number } | undefined;
   messageStampForRemote(sessionId: string): string | undefined;
   sessionUsageCost(sessionId: string): SessionUsageCost;
+  sessionUsageCostAsync?(sessionId: string): Promise<SessionUsageCost>;
   sessionTouchedSummary?(sessionIds: readonly string[], cwd: string): RaceBuilderChangeSummary | undefined;
   clampAntigravityEffortForSession?(
     sessionId: string,

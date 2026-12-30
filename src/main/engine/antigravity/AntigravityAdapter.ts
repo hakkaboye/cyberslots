@@ -185,7 +185,7 @@ import {
   ANTIGRAVITY_ACP_VERIFIED_VERSION,
   antigravityCliMissingMessage,
   antigravitySpawnEnv,
-  resolveAntigravityCli,
+  resolveAntigravityCliAsync,
   type AntigravitySpawnSpec,
 } from './resolveAntigravity';
 import {
@@ -963,7 +963,7 @@ export class AntigravityAdapter
     let credFingerprint: string | undefined;
     const tSpawn = Date.now();
     try {
-      spec = (this.opts.resolveSpawn ?? resolveAntigravityCli)(args, this.opts.cliPath);
+      spec = await this.resolveSpawnSpec(args);
       if (spec.missing) throw new Error(antigravityCliMissingMessage(this.opts.cliPath));
       const acquired = await acquireAntigravityProcess({
         spec,
@@ -2449,7 +2449,8 @@ export class AntigravityAdapter
       const args = this.buildAcpArgs();
       this.activeAcpArgs = args;
       this.spawnedSkipPermissions = args.includes('--dangerously-skip-permissions');
-      const spec = (this.opts.resolveSpawn ?? resolveAntigravityCli)(args, this.opts.cliPath);
+      const spec = await this.resolveSpawnSpec(args);
+      if (this.disposed) return;
       if (spec.missing) throw new Error(antigravityCliMissingMessage(this.opts.cliPath));
       this.process = this.spawnAcpProcess(spec);
       const channel = this.process.channel ?? sdkChannelFromConnection(this.connection());
@@ -2470,6 +2471,11 @@ export class AntigravityAdapter
       if (this.opts.effort) await this.applyEffort(this.opts.effort);
       await this.applyMode();
     } finally {
+      if (this.disposed) {
+        const orphan = this.process;
+        this.process = undefined;
+        void orphan?.dispose();
+      }
       this.mcpSession.revokeIfProcessExited(isAntigravityProcessExited(this.process));
       this.respawning = false;
     }
@@ -2594,5 +2600,10 @@ export class AntigravityAdapter
     this.process = undefined;
     void process?.dispose();
     this.finishTurn('error');
+  }
+
+  private resolveSpawnSpec(args: string[]): Promise<AntigravitySpawnSpec> {
+    if (this.opts.resolveSpawn) return Promise.resolve(this.opts.resolveSpawn(args, this.opts.cliPath));
+    return resolveAntigravityCliAsync(args, this.opts.cliPath);
   }
 }

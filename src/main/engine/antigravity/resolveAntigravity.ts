@@ -16,7 +16,7 @@ import {
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { classifyEntry, type CliInstallType } from '../cliInstallType';
 import type { SpawnSpec } from '../cliSpawnSpec';
-import { resolveSystemNode } from '../systemNode';
+import { resolveSystemNode, resolveSystemNodeAsync } from '../systemNode';
 
 export const ANTIGRAVITY_ACP_VERIFIED_VERSION = '1.5.3';
 
@@ -225,9 +225,23 @@ export function resolveAntigravityCli(
   };
 }
 
+/** 异步解析 Antigravity CLI spawn 规格（先异步预热系统 Node 缓存，避免冷启动路径触发 `spawnSync`）。 */
+export async function resolveAntigravityCliAsync(
+  extraArgs: string[],
+  explicitPath?: string,
+  options?: CliResolveOptions,
+): Promise<AntigravitySpawnSpec> {
+  if (!options) await resolveSystemNodeAsync('AGY_NODE');
+  return resolveAntigravityCli(extraArgs, explicitPath, options);
+}
+
 const cliProbe = createCliVersionProbe<string | undefined>({
   resolve: (explicitPath) => {
     const spec = resolveAntigravityCli(['--version'], explicitPath);
+    return { ...spec, env: antigravitySpawnEnv(spec) };
+  },
+  resolveAsync: async (explicitPath) => {
+    const spec = await resolveAntigravityCliAsync(['--version'], explicitPath);
     return { ...spec, env: antigravitySpawnEnv(spec) };
   },
   timeoutMs: 10_000,
@@ -257,6 +271,7 @@ export function probeAntigravityVersion(explicitPath?: string): string | undefin
 }
 
 export async function probeAntigravityVersionAsync(explicitPath?: string): Promise<string | undefined> {
+  await resolveSystemNodeAsync('AGY_NODE');
   return rememberVersion(explicitPath, await cliProbe.versionAsync(explicitPath));
 }
 

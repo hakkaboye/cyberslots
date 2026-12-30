@@ -7,9 +7,10 @@
 import type { DerivedSessionKind } from './sessionPolicy';
 import type { EffortSwitchEffect } from './effortSwitchEffect';
 import type { ModelSwitchEffect } from './modelSwitchEffect';
-import type { ChangeGitState } from './changesVisibility';
+import type { ChangeGitState, ChangesListOptions } from './changesVisibility';
 import type { TurnChangesResult, TurnChangesSummaryResult, TurnFileDiffResult } from './turnChanges';
 import type { AppUpdateState } from './appUpdate';
+import type { StarPromptState } from './starPrompt';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import type {
   PromptChangedNotice,
@@ -107,6 +108,30 @@ import type { RemoteFsListing } from './remote';
 import type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck } from './worktreeIsolate';
 export type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck };
 import type {
+  HistoryTurnOutlineItem,
+  MessageBodyPayload,
+  MessageBodyResult,
+  MessageHistoryIndex,
+  MessagePageDirection,
+  MessagePageErrorCode,
+  MessagePageRequest,
+  MessagePageResult,
+  PendingPlanAnchor,
+  RaceAnchorItem,
+} from './messagePage';
+export type {
+  HistoryTurnOutlineItem,
+  MessageBodyPayload,
+  MessageBodyResult,
+  MessageHistoryIndex,
+  MessagePageDirection,
+  MessagePageErrorCode,
+  MessagePageRequest,
+  MessagePageResult,
+  PendingPlanAnchor,
+  RaceAnchorItem,
+};
+import type {
   GitCommitRequest,
   GitCommitResult,
   GitPushRequest,
@@ -181,12 +206,18 @@ export const IPC = {
   sessionRename: 'session:rename',
   sessionDelete: 'session:delete',
   sessionMessagesGet: 'session:messages-get',
+  /** 热冷统一消息分页读取（严格 ≤512 KiB，不豁免 bulk-transfer）。 */
+  sessionMessagesPage: 'session:messages-page',
+  /** 会话全史轻量索引（回合目录 / 待办计划 / 切换前错误 / 赛马锚点，冷态零常驻污染）。 */
+  sessionHistoryIndex: 'session:history-index',
   /** 实况卡片专用轻量尾段读取：只拉最近 N 轮消息（绝不拉全量或污染主进程常驻缓存）。 */
   sessionMessagesTail: 'session:messages-tail',
   /** 按需读取单张子代理卡的完整转录（侧车外置或桌面 IPC 延迟下发时回取全文）。 */
   sessionMessageTranscript: 'session:message-transcript',
-  /** 按需读取单张工具卡的外置 diff / text 侧车正文（零截断）。 */
+  /** 按需读取单张工具卡的外置 diff / text / patch / input / taskPrompt 侧车正文（零截断）。 */
   sessionMessageToolBlobs: 'session:message-tool-blobs',
+  /** 按需读取单条消息的完整外置正文（工具卡/用户选区/超大文本统一无损回读通道）。 */
+  sessionMessageBodyGet: 'session:message-body-get',
   /** 同步桌面当前浏览焦点会话（仅用于主进程消息常驻预算保护，与已读状态解耦）。 */
   sessionSetActive: 'session:set-active',
   sessionSearch: 'session:search',
@@ -296,6 +327,15 @@ export const IPC = {
   appUpdateOpenDownload: 'app-update:open-download',
   appUpdateOpenRelease: 'app-update:open-release',
   appUpdateState: 'app-update:state',
+  /** 克制 GitHub Star 引导（纯本地判定，零网络）：状态拉取 / 打开仓库 / 冷却 / 永久静默 / 收起；`starPromptState` 为状态推送。 */
+  starPromptGet: 'star-prompt:get',
+  starPromptClaimReveal: 'star-prompt:claim-reveal',
+  starPromptConfirmReveal: 'star-prompt:confirm-reveal',
+  starPromptOpen: 'star-prompt:open',
+  starPromptSnooze: 'star-prompt:snooze',
+  starPromptDismiss: 'star-prompt:dismiss',
+  starPromptHideCard: 'star-prompt:hide-card',
+  starPromptState: 'star-prompt:state',
   /** 托盘/外部入口「新建会话」主动推送（主 → 渲染）。 */
   appNewChat: 'app:new-chat',
   /** 开机自启状态（打包版 Windows/macOS/Linux 才支持）。 */
@@ -2245,6 +2285,10 @@ export interface CyberSlotsApi {
   /** 管理界面删除遗留任务分支（CONFIRM_REQUIRED = 有未合入提交，force 重试）。 */
   worktreeManageDeleteBranch(req: { repoRoot: string; branch: string; force?: boolean }): Promise<void>;
   sessionMessagesGet(sessionId: string): Promise<UnifiedMessage[]>;
+  /** 热冷统一消息分页读取（单页严格 ≤512 KiB，按回合边界对齐）。 */
+  sessionMessagesPage(sessionId: string, req?: MessagePageRequest): Promise<MessagePageResult>;
+  /** 会话全史轻量索引（回合目录、待办计划、跨引擎切换前错误、赛马锚点）。 */
+  sessionHistoryIndex(sessionId: string): Promise<MessageHistoryIndex>;
   /** 实况卡片专用轻量尾段读取：只拉最近 `maxTurns`（默认 2）轮，避免全量读盘与 IPC 阻塞。 */
   sessionMessagesTail(sessionId: string, maxTurns?: number): Promise<SessionMessagesTailResult>;
   /** 按需读取单张子代理工具卡的完整转录（零截断；无转录/未命中返回 null）。 */
@@ -2252,11 +2296,19 @@ export interface CyberSlotsApi {
     sessionId: string,
     messageId: string,
   ): Promise<SubagentTranscriptEntry[] | null>;
-  /** 按需读取单张工具卡的外置 `content.diff` / `content.text` 完整正文（零截断；未命中返回 null）。 */
+  /** 按需读取单张工具卡的外置 `content.diff` / `content.text` / `patch` / `input` / `taskPrompt` 完整正文（零截断；未命中返回 null）。 */
   sessionMessageToolBlobs(
     sessionId: string,
     messageId: string,
-  ): Promise<{ diff?: { path: string; oldText?: string; newText?: string }; text?: string } | null>;
+  ): Promise<{
+    diff?: { path: string; oldText?: string; newText?: string };
+    text?: string;
+    patch?: string;
+    input?: string;
+    taskPrompt?: string;
+  } | null>;
+  /** 按需读取单条消息的完整外置正文（工具卡/用户选区/超大文本统一无损回读；未命中返回 null）。 */
+  sessionMessageBodyGet(sessionId: string, messageId: string): Promise<MessageBodyResult | null>;
   /** 同步桌面当前浏览焦点会话（null 表示切回总览/新建页或无选中，仅作常驻淘汰保护）。 */
   sessionSetActive(sessionId: string | null): Promise<void>;
   /** 「按此计划实施」落标：主进程直写磁盘 + plan-implemented 广播（幂等）。 */
@@ -2296,7 +2348,7 @@ export interface CyberSlotsApi {
    *  切会话/重连后补拉（事件只在状态变化时下发）。 */
   sessionShadowRefusal(sessionId: string): Promise<ShadowRefusal | null>;
   /** 本会话 AI 编辑过的文件清单（含 +/- 行数与变更类型）。 */
-  sessionChangesList(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionChangeEntry[]>;
+  sessionChangesList(sessionId: string, opts?: ChangesListOptions): Promise<SessionChangeEntry[]>;
   /** 单文件编辑前/后内容（diff 视图）。 */
   sessionChangesDiff(sessionId: string, path: string): Promise<SessionChangeDiff>;
   /** 回退（默认只撤销本会话的改动，保留其他会话/手改）；path 省略 = 全部回退；
@@ -2431,6 +2483,22 @@ export interface CyberSlotsApi {
   appUpdateOpenRelease(): Promise<boolean>;
   /** 订阅应用更新状态变更（主进程 → 渲染层单向推送）。 */
   onAppUpdateState(listener: (state: AppUpdateState) => void): () => void;
+  /** 克制 Star 引导状态快照（首帧拉取，纯本地零网络）。 */
+  starPromptGet(): Promise<StarPromptState>;
+  /** 渲染层取得顶部槽位且可见无模态后向主进程申请临时展示令牌（仍不扣次）。 */
+  starPromptClaimReveal(): Promise<StarPromptState>;
+  /** 渲染层真实绘制卡片后回传展示令牌，主进程复核后正式递增展示次数并落盘。 */
+  starPromptConfirmReveal(token: string): Promise<StarPromptState>;
+  /** 用系统浏览器打开纯裸 GitHub 仓库页并标记 starred 终态（浮卡与关于页共用）。 */
+  starPromptOpen(): Promise<{ ok: boolean; state: StarPromptState }>;
+  /** 稍后再说：进入 30 天 + 20 轮冷却（达到 2 次硬上限时转永久静默）。 */
+  starPromptSnooze(): Promise<StarPromptState>;
+  /** 不再提示：进入永久静默终态。 */
+  starPromptDismiss(): Promise<StarPromptState>;
+  /** 收起卡片（20 秒自动收起 / 点击关闭）：按冷却或硬上限收敛。 */
+  starPromptHideCard(): Promise<StarPromptState>;
+  /** 订阅 Star 引导状态变更（主进程 → 渲染层单向推送）。 */
+  onStarPromptState(listener: (state: StarPromptState) => void): () => void;
   /** 订阅托盘「新建会话」动作。 */
   onAppNewChat(listener: () => void): () => void;
   /** 开机自启状态查询（打包版 Windows/macOS/Linux 才支持）。 */

@@ -27,6 +27,13 @@ export interface PinnableQuestionShape {
   attachments?: readonly unknown[];
   /** 双端：随提问发送的结构化选区/批注（如纯浏览器批注，`text === ''`）。 */
   selections?: readonly unknown[];
+  /** 桌面端：外置 `selections` 侧车时的轻量摘要列表 / 数量 / 引用，确保纯选区提问不被漏钉。 */
+  selectionSummaries?: readonly unknown[];
+  selectionCount?: number;
+  selectionsRef?: unknown;
+  /** 单条超大纯文本提问在分页传输中临时延迟外置时的按需引用。 */
+  bodyRef?: unknown;
+  pinLabel?: string;
   /** 赛马结果汇报是系统投递的 user 形态消息，不是用户提问。 */
   raceResult?: unknown;
 }
@@ -38,13 +45,18 @@ export function isPinnableQuestion(m: PinnableQuestionShape): boolean {
   const text = typeof m.text === 'string' ? m.text : '';
   if (isStrictSessionLinkReturnText(text)) return false;
   if (text.trim().length > 0) return true;
-  // 纯图片 / 纯文档 / 纯批注（无文字）提问也算一问：否则气泡会越过它钉住上一条文字提问。
+  // 纯图片 / 纯文档 / 纯批注（无文字，含侧车外置选区）提问也算一问：否则气泡会越过它钉住上一条文字提问。
   return (
     (m.imageCount ?? 0) > 0 ||
     (m.documentCount ?? 0) > 0 ||
     (m.documentNames?.length ?? 0) > 0 ||
     (m.attachments?.length ?? 0) > 0 ||
-    (m.selections?.length ?? 0) > 0
+    (m.selections?.length ?? 0) > 0 ||
+    (m.selectionSummaries?.length ?? 0) > 0 ||
+    (m.selectionCount ?? 0) > 0 ||
+    Boolean(m.selectionsRef) ||
+    Boolean(m.bodyRef) ||
+    (typeof m.pinLabel === 'string' && m.pinLabel.trim().length > 0)
   );
 }
 

@@ -5,7 +5,7 @@
  * and a per-answer stats footer (上行/缓存/下行/tts/用时/费用).
  */
 
-import { memo, type ComponentProps } from 'react';
+import { memo, useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 
 import { isCompactionNotice } from '@shared/compaction';
 import {
@@ -13,8 +13,10 @@ import {
   parseSessionLinkReturnEnvelope,
 } from '@shared/sessionLinkReturn';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
-import type { TurnUsageCost, UnifiedMessage } from '@shared/types';
+import { isSidecarBlobRef, type SidecarBlobRef, type TurnUsageCost, type UnifiedMessage } from '@shared/types';
+import type { MessageBodyPayload } from '@shared/messagePage';
 import type { TurnMetrics } from '@shared/usageSummary';
+import { useT } from '../i18n';
 import { CompactionCard } from './CompactionCard';
 import { FileTypeIcon } from './FileTypeIcon';
 import MdLink from './MdLink';
@@ -114,7 +116,31 @@ function MessageItem({
   switch (msg.kind) {
     case 'user': {
       // 赛马结果汇报：渲染为轻量里程碑分割线，而非普通用户气泡或厚重大卡片。
-      if (msg.raceResult) return <RaceResultDivider msg={msg} />;
+      if (msg.raceResult) {
+        if (isSidecarBlobRef(msg.bodyRef)) {
+          return (
+            <DeferredMessageBodySlot
+              sessionId={sessionId}
+              messageId={msg.id}
+              msgRef={msg}
+              bodyRef={msg.bodyRef}
+              preview={<RaceResultDivider msg={msg} />}
+            >
+              {(body) => (
+                <RaceResultDivider
+                  msg={{
+                    ...msg,
+                    text: body.text ?? msg.text,
+                    ...(body.raceResult ? { raceResult: body.raceResult } : {}),
+                    bodyRef: undefined,
+                  }}
+                />
+              )}
+            </DeferredMessageBodySlot>
+          );
+        }
+        return <RaceResultDivider msg={msg} />;
+      }
       const strictReturn = parseSessionLinkReturnEnvelope(msg.text);
       const parsedReturn = strictReturn ?? extractFallbackSessionLinkReturn(msg.text);
       if (parsedReturn) {
@@ -150,6 +176,47 @@ function MessageItem({
     }
 
     case 'text': {
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        const livePreview = msg.text ? (
+          <MdRender
+            text={msg.text}
+            streaming={msg.streaming === true}
+            className="md-body max-w-none"
+            sessionId={sessionId}
+            messageId={msg.id}
+            code={getSessionMdOverrides(sessionId).code}
+            a={getSessionMdOverrides(sessionId).a}
+          />
+        ) : undefined;
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            msgRef={msg}
+            bodyRef={msg.bodyRef}
+            preview={livePreview}
+          >
+            {(body) => {
+              const fullText = body.text ?? msg.text;
+              const hydratedMsg = { ...msg, text: fullText, bodyRef: undefined };
+              if (hydratedMsg.planDoc) return <PlanDocCard msg={hydratedMsg} sessionId={sessionId} />;
+              if (isCompactionNotice(fullText)) return <CompactionCard text={fullText} />;
+              const mdOverrides = getSessionMdOverrides(sessionId);
+              return (
+                <MdRender
+                  text={fullText}
+                  streaming={false}
+                  className="md-body max-w-none"
+                  sessionId={sessionId}
+                  messageId={msg.id}
+                  code={mdOverrides.code}
+                  a={mdOverrides.a}
+                />
+              );
+            }}
+          </DeferredMessageBodySlot>
+        );
+      }
       if (msg.planDoc) return <PlanDocCard msg={msg} sessionId={sessionId} />;
       // 严格判定（isCompactionNotice）：只有**整条消息本身就是**压缩提示才收成卡片；
       // 正文里提到「压缩上下文」四个字（说明文档、示意图）必须走正文 markdown 渲染。
@@ -172,6 +239,38 @@ function MessageItem({
     }
 
     case 'thinking':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        const liveThinkingPreview = msg.text ? (
+          <ThinkingBlock
+            scopeKey={sessionId}
+            msgId={msg.id}
+            text={msg.text}
+            streaming={msg.streaming}
+            createdAt={msg.createdAt}
+            durationMs={msg.durationMs}
+          />
+        ) : undefined;
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            msgRef={msg}
+            bodyRef={msg.bodyRef}
+            preview={liveThinkingPreview}
+          >
+            {(body) => (
+              <ThinkingBlock
+                scopeKey={sessionId}
+                msgId={msg.id}
+                text={body.text ?? msg.text}
+                streaming={msg.streaming}
+                createdAt={msg.createdAt}
+                durationMs={msg.durationMs}
+              />
+            )}
+          </DeferredMessageBodySlot>
+        );
+      }
       return (
         <ThinkingBlock
           scopeKey={sessionId}
@@ -184,20 +283,175 @@ function MessageItem({
       );
 
     case 'tool_call':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            msgRef={msg}
+            bodyRef={msg.bodyRef}
+            preview={<ToolCallItem msg={msg} sessionId={sessionId} />}
+          >
+            {(body) => {
+              const hasContentPatch = Boolean(
+                body.diff ||
+                  body.text !== undefined ||
+                  body.command !== undefined ||
+                  body.patch !== undefined ||
+                  body.input !== undefined ||
+                  body.taskPrompt !== undefined ||
+                  body.skillProposals ||
+                  body.findings ||
+                  body.workflow ||
+                  body.monitor ||
+                  body.images?.length ||
+                  body.transcript ||
+                  body.events ||
+                  body.tail,
+              );
+              const mergedContent =
+                msg.content || hasContentPatch
+                  ? {
+                      ...msg.content,
+                      ...(body.diff ? { diff: body.diff } : {}),
+                      ...(body.text !== undefined ? { text: body.text } : {}),
+                      ...(body.command !== undefined ? { command: body.command } : {}),
+                      ...(body.patch !== undefined ? { patch: body.patch } : {}),
+                      ...(body.input !== undefined ? { input: body.input } : {}),
+                      ...(body.taskPrompt !== undefined ? { taskPrompt: body.taskPrompt } : {}),
+                      ...(body.skillProposals ? { skillProposals: body.skillProposals } : {}),
+                      ...(body.findings ? { findings: body.findings } : {}),
+                      ...(body.workflow ? { workflow: body.workflow } : {}),
+                      ...(body.monitor ? { monitor: body.monitor } : {}),
+                      ...(body.images?.length ? { images: body.images } : {}),
+                      ...(body.transcript || body.events || body.tail
+                        ? {
+                            progress: {
+                              ...msg.content?.progress,
+                              ...(body.transcript ? { transcript: body.transcript } : {}),
+                              ...(body.events ? { events: body.events } : {}),
+                              ...(body.tail ? { tail: body.tail } : {}),
+                            },
+                          }
+                        : {}),
+                    }
+                  : msg.content;
+              return (
+                <ToolCallItem
+                  msg={{
+                    ...msg,
+                    content: mergedContent,
+                    ...(body.locations ? { locations: body.locations } : {}),
+                    bodyRef: undefined,
+                  }}
+                  sessionId={sessionId}
+                />
+              );
+            }}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <ToolCallItem msg={msg} sessionId={sessionId} />;
 
     case 'plan':
       // 内联 To-dos 卡片（同一条消息随 plan.update 就地刷新状态）；
       // Composer 上方的 PlanWidget 仍作为常驻进度条。
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            msgRef={msg}
+            bodyRef={msg.bodyRef}
+            preview={msg.entries.length > 0 ? <TodoCard entries={msg.entries} /> : undefined}
+          >
+            {(body) => <TodoCard entries={body.planEntries ?? msg.entries} />}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <TodoCard entries={msg.entries} />;
 
     case 'permission':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            msgRef={msg}
+            bodyRef={msg.bodyRef}
+            preview={<DecisionRecord msg={msg} />}
+          >
+            {(body) => (
+              <DecisionRecord
+                msg={{
+                  ...msg,
+                  ...(body.text !== undefined ? { body: body.text } : {}),
+                  ...(body.previewImage && msg.browserAction
+                    ? { browserAction: { ...msg.browserAction, previewImage: body.previewImage } }
+                    : {}),
+                  ...(body.previewImage && msg.computerAction
+                    ? { computerAction: { ...msg.computerAction, previewImage: body.previewImage } }
+                    : {}),
+                  bodyRef: undefined,
+                }}
+              />
+            )}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <DecisionRecord msg={msg} />;
 
     case 'ask_user':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            msgRef={msg}
+            bodyRef={msg.bodyRef}
+            preview={<QuestionRecord msg={msg} />}
+          >
+            {(body) => (
+              <QuestionRecord
+                msg={{
+                  ...msg,
+                  ...(body.text !== undefined ? { body: body.text } : {}),
+                  ...(body.question !== undefined ? { question: body.question } : {}),
+                  ...(body.options ? { options: body.options } : {}),
+                  bodyRef: undefined,
+                }}
+              />
+            )}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <QuestionRecord msg={msg} />;
 
     case 'error':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            msgRef={msg}
+            bodyRef={msg.bodyRef}
+            preview={<ErrorCard msg={msg} sessionId={sessionId} historicalPreSwitch={historicalPreSwitch} />}
+          >
+            {(body) => (
+              <ErrorCard
+                msg={{
+                  ...msg,
+                  message: body.text ?? msg.message,
+                  ...(body.errorDetail ? { detail: body.errorDetail } : {}),
+                  bodyRef: undefined,
+                }}
+                sessionId={sessionId}
+                historicalPreSwitch={historicalPreSwitch}
+              />
+            )}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <ErrorCard msg={msg} sessionId={sessionId} historicalPreSwitch={historicalPreSwitch} />;
 
     case 'turn_end':
@@ -213,9 +467,54 @@ function MessageItem({
       );
 
     case 'race_result':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            msgRef={msg}
+            bodyRef={msg.bodyRef}
+            preview={msg.text ? <RaceResultDivider msg={msg} /> : undefined}
+          >
+            {(body) => (
+              <RaceResultDivider
+                msg={{
+                  ...msg,
+                  text: body.text ?? msg.text,
+                  ...(body.raceResult ? { raceResult: body.raceResult } : {}),
+                  bodyRef: undefined,
+                }}
+              />
+            )}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <RaceResultDivider msg={msg} />;
 
     case 'system':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            msgRef={msg}
+            bodyRef={msg.bodyRef}
+            preview={<SystemMessageItem msg={msg} sessionId={sessionId} />}
+          >
+            {(body) => (
+              <SystemMessageItem
+                msg={{
+                  ...msg,
+                  text: body.text ?? msg.text,
+                  ...(body.systemDetail !== undefined ? { detail: body.systemDetail } : {}),
+                  bodyRef: undefined,
+                }}
+                sessionId={sessionId}
+              />
+            )}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <SystemMessageItem msg={msg} sessionId={sessionId} />;
 
     default:
@@ -251,6 +550,94 @@ export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   }
   // 穷尽性守卫：新增 presentation 而这里漏接线 → typecheck 报错（不静默降级）。
   return assertNever(presentation);
+}
+
+/** 单条超大消息在分页传输中由 `bodyRef` 延迟占位时的按需无损水合壳（点击经 `session:message-body-get` 回读全文）。 */
+function DeferredMessageBodySlot({
+  sessionId,
+  messageId,
+  msgRef,
+  bodyRef,
+  preview,
+  children,
+}: {
+  sessionId: string;
+  messageId: string;
+  msgRef: UnifiedMessage;
+  bodyRef: SidecarBlobRef;
+  preview?: ReactNode;
+  children: (body: MessageBodyPayload) => ReactNode;
+}): JSX.Element {
+  const t = useT();
+  const scopeKey = `${sessionId}\0${messageId}\0${bodyRef.ref}`;
+  // 绑定具体消息对象引用（msgRef）：同 id 的新修订页即使复用哨兵 `__inline__` 也会产生新引用，自动失效旧水合缓存与在途状态。
+  const [loaded, setLoaded] = useState<{ scopeKey: string; msgRef: UnifiedMessage; body: MessageBodyPayload } | null>(null);
+  const [statusState, setStatusState] = useState<{
+    scopeKey: string;
+    msgRef: UnifiedMessage;
+    state: 'loading' | 'error';
+  } | null>(null);
+  const status: 'idle' | 'loading' | 'error' =
+    statusState && statusState.scopeKey === scopeKey && statusState.msgRef === msgRef
+      ? statusState.state
+      : 'idle';
+  const activeRef = useRef<{ scopeKey: string; msgRef: UnifiedMessage } | null>({ scopeKey, msgRef });
+  activeRef.current = { scopeKey, msgRef };
+  useEffect(() => {
+    return () => {
+      activeRef.current = null;
+    };
+  }, []);
+
+  if (loaded && loaded.scopeKey === scopeKey && loaded.msgRef === msgRef) {
+    return <>{children(loaded.body)}</>;
+  }
+
+  const kb = Math.max(1, Math.ceil(bodyRef.bytes / 1024));
+  const load = (): void => {
+    const fetchFn = window.cyberslots?.sessionMessageBodyGet;
+    const targetScope = scopeKey;
+    const targetMsg = msgRef;
+    if (typeof fetchFn !== 'function') {
+      setStatusState({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
+      return;
+    }
+    setStatusState({ scopeKey: targetScope, msgRef: targetMsg, state: 'loading' });
+    void fetchFn(sessionId, messageId)
+      .then((res) => {
+        if (activeRef.current?.scopeKey !== targetScope || activeRef.current?.msgRef !== targetMsg) return;
+        if (!res?.body || typeof res.body !== 'object') {
+          setStatusState({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
+          return;
+        }
+        setLoaded({ scopeKey: targetScope, msgRef: targetMsg, body: res.body });
+        setStatusState((prev) =>
+          prev && prev.scopeKey === targetScope && prev.msgRef === targetMsg ? null : prev,
+        );
+      })
+      .catch(() => {
+        if (activeRef.current?.scopeKey !== targetScope || activeRef.current?.msgRef !== targetMsg) return;
+        setStatusState({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
+      });
+  };
+
+  return (
+    <div data-deferred-message-body="" className="space-y-1.5">
+      {preview}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          data-deferred-body-expand=""
+          disabled={status === 'loading'}
+          onClick={load}
+          className="rounded-md bg-bg-panel px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-60"
+        >
+          {status === 'loading' ? t('loading') : `${t('expand')} (${kb} KB)`}
+        </button>
+        {status === 'error' && <span className="text-[11px] text-err">{t('readFailed')}</span>}
+      </div>
+    </div>
+  );
 }
 
 /** React.memo + 引用比较：流式更新时只有尾部消息对象引用变化，其余

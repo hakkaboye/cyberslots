@@ -1,7 +1,7 @@
 import { resolveTrustTargetCwd } from '@shared/customAcp';
 import { isCustomAcpEngine } from '@shared/engines';
 import type { EngineSwitchPlan, PermissionMode, SessionMeta, UnifiedMessage } from '@shared/types';
-import type { SessionSubagentModelResult } from '@shared/ipc';
+import type { MessageHistoryIndex, MessagePageRequest, MessagePageResult, SessionSubagentModelResult } from '@shared/ipc';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import { isConfirmRebuildError } from '@shared/codexProvider';
 import { sidechatPromoteFingerprint } from '@shared/sidechatMessages';
@@ -42,6 +42,8 @@ import { useRaceStore } from './raceStore';
 import { makeShellView } from './shellRoute';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { confirmPendingMessages } from './pendingMessages';
+import { syncPlanVisibilityMap } from './chatStorePlanVisibility';
+import { useSessionPageStore } from './chatStorePageState';
 import { captureInteractionRequestTime } from './interactionStateStore';
 import { inheritDerivedSessionMemory } from './sessionMemoryLifecycle';
 import { markSessionMemoryLive } from './rightPanelMemoryStore';
@@ -81,6 +83,8 @@ export function resetCodexProviderCatalogLoaderForTest(): void {
 export type ChatSessionActions = Pick<
   ChatState,
   | 'hydrateSession'
+  | 'hydrateSessionPage'
+  | 'loadHistoryIndex'
   | 'forkToEngine'
   | 'forkSession'
   | 'adoptBranchedSession'
@@ -337,6 +341,12 @@ export async function applySessionSubagentSwitch(
 }
 
 export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSessionActions {
+  const historyIndexSeqBySession = new Map<string, number>();
+/** 尾页回包落后于本地实时消息时记录待收敛的实时消息 ID 与当前重试轮次（跨代次保留，防拒绝或被 before 打断后永久丢失实时消息）。 */
+const pendingTailCorrectionBySession = new Map<
+  string,
+  { ids: Set<string>; attempts: number; lastPageRev: number }
+>();
   return {
     hydrateSession(id, opts) {
       const force = !!opts?.force;
@@ -410,27 +420,39 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
                 overflowSeed = seed;
               }
             }
-            set((s) => ({
-              ...confirmPendingMessages(s, id, persistedIds),
-              ui: {
-                ...s.ui,
-                [id]: {
-                  ...seedMetaMode(s.ui[id], meta),
-                  messages: merged,
-                  hydrated: true,
-                  hydrateError: undefined,
-                  planProgress: cardSummary.plan,
-                  pendingRequest,
-                  cardSummary,
-                  ...(nextUsage ? { usage: nextUsage } : {}),
+            set((s) => {
+              const nextPlanVisibility = syncPlanVisibilityMap(
+                s.planVisibilityBySession,
+                id,
+                s.ui[id]?.messages,
+                merged,
+              );
+              return {
+                ...confirmPendingMessages(s, id, persistedIds),
+                ui: {
+                  ...s.ui,
+                  [id]: {
+                    ...seedMetaMode(s.ui[id], meta),
+                    messages: merged,
+                    hydrated: true,
+                    hydrateError: undefined,
+                    planProgress: cardSummary.plan,
+                    pendingRequest,
+                    cardSummary,
+                    ...(nextUsage ? { usage: nextUsage } : {}),
+                  },
                 },
-              },
-              efforts: seedEffortsFromMetas(s.efforts, s.sessions),
-            }));
+                ...(nextPlanVisibility !== s.planVisibilityBySession
+                  ? { planVisibilityBySession: nextPlanVisibility }
+                  : {}),
+                efforts: seedEffortsFromMetas(s.efforts, s.sessions),
+              };
+            });
             bumpFileToolTick(id);
             return { dropped, overflowSeed };
           };
           const { dropped, overflowSeed } = commit(messages);
+          useSessionPageStore.getState().clearSession(id);
           if (overflowSeed) clearOverflowDismissIfResolved(set, get, id, overflowSeed);
           touchHistory(id);
           scheduleEvictSessionHistories(set, get);
@@ -459,6 +481,237 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
             mutateUi(set, id, (ui) => ({ ...ui, hydrateError: detail || fallback }));
           }
         });
+    },
+
+    async hydrateSessionPage(id: string, req?: MessagePageRequest): Promise<MessagePageResult | null> {
+      const pageFn = window.cyberslots?.sessionMessagesPage;
+      if (typeof pageFn !== 'function') {
+        get().hydrateSession(id, { force: true });
+        return null;
+      }
+      const seq = beginHydrateRequest(id, pageFn, true);
+      if (seq === null) return null;
+      const meta = get().sessions.find((m) => m.id === id);
+      const direction = req?.direction ?? 'tail';
+      try {
+        const page = await pageFn(id, req);
+        finishHydrateRequest(id, seq);
+        if (!isLatestHydrateRequest(id, seq)) return null;
+        if (!get().sessions.some((m) => m.id === id)) return null;
+
+        const prevUi = get().ui[id];
+        const prevMsgs = prevUi?.messages ?? [];
+        const prevPage = useSessionPageStore.getState().pages[id];
+
+        let nextMessages: UnifiedMessage[];
+        let nextPageWindow: {
+          startIndex: number;
+          endIndex: number;
+          totalCount: number;
+          storeRev: number;
+          hasBefore: boolean;
+          hasAfter: boolean;
+          tailId: string | null;
+          omittedMessageIds?: readonly string[];
+        };
+        let preserveTailMetadata = false;
+        let needsTailCorrection = false;
+
+        if (direction === 'before' && prevPage && prevMsgs.length > 0) {
+          const existingIds = new Set(prevMsgs.map((m) => m.id));
+          const prefix = page.messages.filter((m) => !existingIds.has(m.id));
+          nextMessages = [...prefix, ...prevMsgs];
+          preserveTailMetadata = !prevPage.hasAfter;
+          const tailMsg = nextMessages[nextMessages.length - 1];
+          const mergedOmitted = [
+            ...new Set([...(page.omittedMessageIds ?? []), ...(prevPage.omittedMessageIds ?? [])]),
+          ];
+          nextPageWindow = {
+            startIndex: Math.min(page.startIndex, prevPage.startIndex),
+            endIndex: Math.max(page.endIndex, prevPage.endIndex),
+            totalCount: Math.max(page.totalCount, prevPage.totalCount),
+            storeRev: Math.max(page.storeRev, prevPage.storeRev),
+            hasBefore: page.hasBefore,
+            hasAfter: prevPage.hasAfter,
+            tailId: prevPage.hasAfter ? prevPage.tailId : (tailMsg?.id ?? null),
+            ...(mergedOmitted.length > 0 ? { omittedMessageIds: mergedOmitted } : {}),
+          };
+          // 若此前有未完成的尾部实时消息对账被本次 before 翻页打断，继续排程尾部补拉（不丢实时消息）。
+          if (pendingTailCorrectionBySession.has(id)) {
+            needsTailCorrection = true;
+          }
+        } else if (direction === 'after' && prevPage && prevMsgs.length > 0) {
+          const existingIds = new Set(prevMsgs.map((m) => m.id));
+          const suffix = page.messages.filter((m) => !existingIds.has(m.id));
+          nextMessages = [...prevMsgs, ...suffix];
+          preserveTailMetadata = page.hasAfter;
+          const tailMsg = nextMessages[nextMessages.length - 1];
+          const mergedOmitted = [
+            ...new Set([...(prevPage.omittedMessageIds ?? []), ...(page.omittedMessageIds ?? [])]),
+          ];
+          nextPageWindow = {
+            startIndex: Math.min(prevPage.startIndex, page.startIndex),
+            endIndex: Math.max(prevPage.endIndex, page.endIndex),
+            totalCount: Math.max(prevPage.totalCount, page.totalCount),
+            storeRev: Math.max(prevPage.storeRev, page.storeRev),
+            hasBefore: prevPage.hasBefore,
+            hasAfter: page.hasAfter,
+            tailId: page.hasAfter ? null : (tailMsg?.id ?? null),
+            ...(mergedOmitted.length > 0 ? { omittedMessageIds: mergedOmitted } : {}),
+          };
+        } else if (direction === 'tail' && prevMsgs.length > 0 && !page.hasAfter) {
+          const { messages: merged } = mergeHydratedMessages(page.messages, prevMsgs);
+          // 仅把落在页尾之后的非 -1 实时消息视作快照后新到达的候选（早于 page.startIndex 的旧翻页历史不计入）。
+          const pageIds = new Set(page.messages.map((m) => m.id));
+          let lastOverlapIdx = -1;
+          for (let i = prevMsgs.length - 1; i >= 0; i -= 1) {
+            if (pageIds.has(prevMsgs[i]!.id)) {
+              lastOverlapIdx = i;
+              break;
+            }
+          }
+          const pageTail = page.messages[page.messages.length - 1];
+          const postCandidates =
+            lastOverlapIdx >= 0
+              ? prevMsgs.slice(lastOverlapIdx + 1)
+              : page.startIndex === 0
+                ? prevMsgs
+                : prevMsgs.filter(
+                    (m) =>
+                      !pageTail ||
+                      m.createdAt >= pageTail.createdAt ||
+                      m.turnId > pageTail.turnId,
+                  );
+          const droppedLive = postCandidates.filter((m) => m.turnId !== -1 && !pageIds.has(m.id));
+          const pendingCorr = pendingTailCorrectionBySession.get(id);
+          if (droppedLive.length > 0) {
+            const sameAlreadyRetried =
+              pendingCorr &&
+              pendingCorr.attempts >= 1 &&
+              page.storeRev >= pendingCorr.lastPageRev &&
+              droppedLive.every((m) => pendingCorr.ids.has(m.id));
+            if (sameAlreadyRetried) {
+              // 纠偏重拉后服务端仍明确不含这些消息（例如跨端回退截断）：收敛到服务端权威尾页并清待纠偏态。
+              pendingTailCorrectionBySession.delete(id);
+              nextMessages = merged;
+            } else {
+              // 首次落后：先保留实时消息（绝不因后续重拉失败或被 before 抢占而永久丢消息），同时发起受控纠偏尾拉。
+              const nextIds = new Set(droppedLive.map((m) => m.id));
+              pendingTailCorrectionBySession.set(id, {
+                ids: nextIds,
+                attempts: (pendingCorr?.attempts ?? 0) + 1,
+                lastPageRev: page.storeRev,
+              });
+              const mergedIds = new Set(merged.map((m) => m.id));
+              nextMessages = [...merged, ...droppedLive.filter((m) => !mergedIds.has(m.id))];
+              needsTailCorrection = true;
+            }
+          } else {
+            pendingTailCorrectionBySession.delete(id);
+            nextMessages = merged;
+          }
+          const tailMsg = nextMessages[nextMessages.length - 1];
+          nextPageWindow = {
+            startIndex: page.startIndex,
+            endIndex: page.startIndex + nextMessages.length,
+            totalCount: Math.max(page.totalCount, page.startIndex + nextMessages.length),
+            storeRev: page.storeRev,
+            hasBefore: page.hasBefore,
+            hasAfter: false,
+            tailId: tailMsg?.id ?? null,
+            ...(page.omittedMessageIds?.length ? { omittedMessageIds: page.omittedMessageIds } : {}),
+          };
+        } else {
+          if (direction === 'tail' && !page.hasAfter) {
+            pendingTailCorrectionBySession.delete(id);
+          }
+          nextMessages = page.messages;
+          preserveTailMetadata = page.hasAfter && Boolean(prevUi?.hydrated);
+          const tailMsg = nextMessages[nextMessages.length - 1];
+          nextPageWindow = {
+            startIndex: page.startIndex,
+            endIndex: page.endIndex,
+            totalCount: page.totalCount,
+            storeRev: page.storeRev,
+            hasBefore: page.hasBefore,
+            hasAfter: page.hasAfter,
+            tailId: page.hasAfter ? null : (tailMsg?.id ?? null),
+            ...(page.omittedMessageIds?.length ? { omittedMessageIds: page.omittedMessageIds } : {}),
+          };
+        }
+
+        const cardSummary = preserveTailMetadata ? prevUi?.cardSummary : extractSessionCardSummary(nextMessages);
+        const pendingRequest = preserveTailMetadata ? prevUi?.pendingRequest : findPendingRequest(nextMessages);
+        const persistedIds = new Set(page.messages.map((m) => m.id));
+        useSessionPageStore.getState().setPageWindow(id, nextPageWindow);
+        set((s) => {
+          const nextPlanVisibility = preserveTailMetadata
+            ? s.planVisibilityBySession
+            : syncPlanVisibilityMap(
+                s.planVisibilityBySession,
+                id,
+                s.ui[id]?.messages,
+                nextMessages,
+              );
+          return {
+            ...confirmPendingMessages(s, id, persistedIds),
+            ui: {
+              ...s.ui,
+              [id]: {
+                ...seedMetaMode(s.ui[id], meta),
+                messages: nextMessages,
+                hydrated: true,
+                hydrateError: undefined,
+                planProgress: preserveTailMetadata ? prevUi?.planProgress : cardSummary?.plan,
+                pendingRequest,
+                cardSummary,
+              },
+            },
+            ...(nextPlanVisibility !== s.planVisibilityBySession
+              ? { planVisibilityBySession: nextPlanVisibility }
+              : {}),
+          };
+        });
+        bumpFileToolTick(id);
+        touchHistory(id);
+        scheduleEvictSessionHistories(set, get);
+        if (needsTailCorrection && isLatestHydrateRequest(id, seq)) {
+          queueMicrotask(() => {
+            if (isLatestHydrateRequest(id, seq) && get().sessions.some((m) => m.id === id)) {
+              void get()
+                .hydrateSessionPage(id, { direction: 'tail', limit: req?.limit, maxBytes: req?.maxBytes })
+                .catch(() => undefined);
+            }
+          });
+        }
+        return page;
+      } catch (err) {
+        finishHydrateRequest(id, seq);
+        if (!isLatestHydrateRequest(id, seq)) return null;
+        rlog.warn('chat', 'sessionMessagesPage ipc failed', { sessionId: id, err: stripIpcError(err) });
+        throw err;
+      }
+    },
+
+    async loadHistoryIndex(id: string): Promise<MessageHistoryIndex | null> {
+      const idxFn = window.cyberslots?.sessionHistoryIndex;
+      if (typeof idxFn !== 'function') return null;
+      const reqSeq = (historyIndexSeqBySession.get(id) ?? 0) + 1;
+      historyIndexSeqBySession.set(id, reqSeq);
+      try {
+        const index = await idxFn(id);
+        if (historyIndexSeqBySession.get(id) !== reqSeq) return null;
+        if (!get().sessions.some((m) => m.id === id)) return null;
+        const existing = useSessionPageStore.getState().historyIndexes[id];
+        if (existing && existing.storeRev > 0 && index.storeRev > 0 && index.storeRev < existing.storeRev) {
+          return existing;
+        }
+        useSessionPageStore.getState().setHistoryIndex(id, index);
+        return index;
+      } catch (err) {
+        rlog.warn('chat', 'sessionHistoryIndex ipc failed', { sessionId: id, err: stripIpcError(err) });
+        return null;
+      }
     },
 
     async forkToEngine(id, engine, opts) {

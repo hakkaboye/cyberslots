@@ -9,6 +9,7 @@ import type { SessionEventRouter } from './sessionEventRouter';
 import type { BgNoticeEntry, SessionStateBags } from './sessionManagerState';
 import type { SessionPersistenceCoordinator } from './sessionPersistenceHelpers';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
+import type { SessionUsageAsyncCoordinator } from './sessionUsageCostAsync';
 import type { SessionUsageLedgerCoordinator } from './sessionUsageLedgerCoordinator';
 import type { SteerEchoTracker } from './steerEchoTracker';
 import type { TurnClock } from './turnClock';
@@ -71,6 +72,7 @@ export interface SessionDeleteResetHost
   readonly flightRecorder: Pick<FlightRecorder, 'forgetSession'>;
   readonly turnInvariants: TurnTransientResetHost['turnInvariants'] & Pick<TurnInvariantMonitor, 'forget' | 'evaluateSilentFinalize'>;
   readonly changes: Pick<ChangeTracker, 'clear'>;
+  readonly usageAsyncCoordinator?: Pick<SessionUsageAsyncCoordinator, 'forgetSession' | 'clearAll'>;
   removeSessionArtifacts: (meta: SessionMeta) => void;
   dropTowerSnapshot: (sessionId: string) => void;
   dropSwarmSnapshot?: (sessionId: string) => void;
@@ -208,6 +210,7 @@ export function resetSessionDeleteState(
   host.goalDispatchInFlight.delete(sessionId);
   host.handoverReceipts.delete(sessionId);
   host.changes.clear(sessionId);
+  host.usageAsyncCoordinator?.forgetSession(sessionId);
   host.removeSessionArtifacts(deletedMeta);
   host.eventRouter.forgetSession(sessionId);
   host.turnFallback.delete(sessionId);
@@ -256,6 +259,7 @@ export function resetSessionDeleteState(
 export function disposeAllManagerState(host: ManagerDisposeStateHost): void {
   host.persistenceCoordinator.clearAll();
   host.usageLedgerCoordinator.clearAll();
+  host.usageAsyncCoordinator?.clearAll();
   host.eventRouter.clearAll();
   host.steerEcho.clearAll();
   host.queueCoordinator.clearAll();

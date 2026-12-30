@@ -14,6 +14,7 @@ import type { RaceDistillEvent } from '@shared/raceDistill';
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import type { AdminCustomAcpStoreSnapshot } from '@shared/customAcp';
 import type { AppUpdateState } from '@shared/appUpdate';
+import type { StarPromptState } from '@shared/starPrompt';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import type { XAgentTaskPublicView } from '@shared/xagent';
@@ -202,11 +203,15 @@ const api: CyberSlotsApi = {
   worktreeManageRemoveCheckout: (req) => ipcRenderer.invoke(IPC.worktreeManageRemoveCheckout, req),
   worktreeManageDeleteBranch: (req) => ipcRenderer.invoke(IPC.worktreeManageDeleteBranch, req),
   sessionMessagesGet: (sessionId) => ipcRenderer.invoke(IPC.sessionMessagesGet, sessionId),
+  sessionMessagesPage: (sessionId, req) => ipcRenderer.invoke(IPC.sessionMessagesPage, sessionId, req),
+  sessionHistoryIndex: (sessionId) => ipcRenderer.invoke(IPC.sessionHistoryIndex, sessionId),
   sessionMessagesTail: (sessionId, maxTurns) => ipcRenderer.invoke(IPC.sessionMessagesTail, sessionId, maxTurns),
   sessionMessageTranscript: (sessionId, messageId) =>
     ipcRenderer.invoke(IPC.sessionMessageTranscript, sessionId, messageId),
   sessionMessageToolBlobs: (sessionId, messageId) =>
     ipcRenderer.invoke(IPC.sessionMessageToolBlobs, sessionId, messageId),
+  sessionMessageBodyGet: (sessionId, messageId) =>
+    ipcRenderer.invoke(IPC.sessionMessageBodyGet, sessionId, messageId),
   sessionSetActive: (sessionId) => ipcRenderer.invoke(IPC.sessionSetActive, sessionId),
   sessionSearch: (req) => ipcRenderer.invoke(IPC.sessionSearch, req),
   sessionExport: (sessionId) => ipcRenderer.invoke(IPC.sessionExport, sessionId),
@@ -282,6 +287,18 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, state: AppUpdateState): void => listener(state);
     ipcRenderer.on(IPC.appUpdateState, wrapped);
     return () => ipcRenderer.removeListener(IPC.appUpdateState, wrapped);
+  },
+  starPromptGet: () => ipcRenderer.invoke(IPC.starPromptGet) as Promise<StarPromptState>,
+  starPromptClaimReveal: () => ipcRenderer.invoke(IPC.starPromptClaimReveal) as Promise<StarPromptState>,
+  starPromptConfirmReveal: (token) => ipcRenderer.invoke(IPC.starPromptConfirmReveal, token) as Promise<StarPromptState>,
+  starPromptOpen: () => ipcRenderer.invoke(IPC.starPromptOpen) as Promise<{ ok: boolean; state: StarPromptState }>,
+  starPromptSnooze: () => ipcRenderer.invoke(IPC.starPromptSnooze) as Promise<StarPromptState>,
+  starPromptDismiss: () => ipcRenderer.invoke(IPC.starPromptDismiss) as Promise<StarPromptState>,
+  starPromptHideCard: () => ipcRenderer.invoke(IPC.starPromptHideCard) as Promise<StarPromptState>,
+  onStarPromptState: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, state: StarPromptState): void => listener(state);
+    ipcRenderer.on(IPC.starPromptState, wrapped);
+    return () => ipcRenderer.removeListener(IPC.starPromptState, wrapped);
   },
   onAppNewChat: (listener) => {
     const wrapped = (): void => listener();

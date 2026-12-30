@@ -103,6 +103,7 @@ export interface DeriveTaskCardViewModelInput {
   readonly bgTracking?: TaskTracking;
   readonly bgFallbackSettled?: boolean;
   readonly taskPrompt?: string;
+  readonly taskPromptDeferred?: boolean;
   readonly taskPromptMissing?: boolean;
   readonly summary?: string;
   readonly durationMs?: number;
@@ -181,6 +182,7 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
     bgTracking,
     bgFallbackSettled,
     taskPrompt,
+    taskPromptDeferred,
     taskPromptMissing,
     summary,
     durationMs,
@@ -266,6 +268,7 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
         normalizedStats ||
         transcript.length ||
         taskPrompt ||
+        taskPromptDeferred ||
         taskPromptMissing ||
         bgTracking === 'detached' ||
         bgFallbackSettled ||
@@ -282,6 +285,7 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
     !(subagent?.runEpoch !== undefined && legacyMembers.length === 0) &&
     (transcript.length > 0 ||
       Boolean(taskPrompt) ||
+      Boolean(taskPromptDeferred) ||
       Boolean(transcriptDeferred || eventsDeferred || tailDeferred));
 
   return {

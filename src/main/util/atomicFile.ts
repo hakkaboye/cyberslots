@@ -212,7 +212,12 @@ const EXTERNAL_STREAM_BUF_BYTES = 256 * 1024;
 export async function writeJsonArrayAtomic(
   file: string,
   items: readonly unknown[],
-  opts?: { prefix?: string; suffix?: string; fsync?: boolean },
+  opts?: {
+    prefix?: string;
+    suffix?: string;
+    fsync?: boolean;
+    onItemOffset?: (index: number, byteStart: number, byteEnd: number) => void;
+  },
 ): Promise<{ bytes: number; stringifyMs: number; tmpWriteMs: number; renameMs: number }> {
   const tmp = uniqueTmp(file);
   const slot = Buffer.allocUnsafe(EXTERNAL_STREAM_BUF_BYTES);
@@ -257,7 +262,10 @@ export async function writeJsonArrayAtomic(
       const ts = performance.now();
       const json = JSON.stringify(items[i]) ?? 'null';
       stringifyMs += performance.now() - ts;
+      const byteStart = totalBytes + pos;
       await writeString(json);
+      const byteEnd = totalBytes + pos;
+      opts?.onItemOffset?.(i, byteStart, byteEnd);
     }
     await writeAsciiByte(0x5d); // ']'
     if (opts?.suffix) await writeString(opts.suffix);

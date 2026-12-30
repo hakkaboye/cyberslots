@@ -33,8 +33,9 @@ import {
   antigravityCliIdentity,
   antigravityCliMissingMessage,
   antigravitySpawnEnv,
-  probeAntigravityVersion,
+  probeAntigravityVersionAsync,
   resolveAntigravityCli,
+  resolveAntigravityCliAsync,
   type AntigravitySpawnSpec,
 } from './resolveAntigravity';
 
@@ -270,9 +271,31 @@ export function extractAntigravityCatalogFromSession(session: {
 }
 
 export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions = {}): Promise<AntigravityCatalogProbeResult> {
+  if (options.resolveSpawn) {
+    return warmAntigravityCatalogResolved(options, options.resolveSpawn);
+  }
+  return (async (): Promise<AntigravityCatalogProbeResult> => {
+    let spec: ReturnType<typeof resolveAntigravityCli>;
+    try {
+      spec = await resolveAntigravityCliAsync(options.account?.acpArgs ?? ['acp'], options.cliPath);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.warn('engine.antigravity', 'catalog resolve cli failed', { slot: options.account?.slot, error: message });
+      return { ok: false, models: 0, error: message };
+    }
+    const knownVersion = spec.missing ? undefined : await probeAntigravityVersionAsync(options.cliPath);
+    return warmAntigravityCatalogResolved(options, () => spec, knownVersion);
+  })();
+}
+
+function warmAntigravityCatalogResolved(
+  options: AntigravityCatalogProbeOptions,
+  resolveSpawn: (args: string[], explicitPath?: string) => AntigravitySpawnSpec,
+  knownVersion?: string,
+): Promise<AntigravityCatalogProbeResult> {
   let spec: ReturnType<typeof resolveAntigravityCli>;
   try {
-    spec = (options.resolveSpawn ?? resolveAntigravityCli)(options.account?.acpArgs ?? ['acp'], options.cliPath);
+    spec = resolveSpawn(options.account?.acpArgs ?? ['acp'], options.cliPath);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.warn('engine.antigravity', 'catalog resolve cli failed', { slot: options.account?.slot, error: message });
@@ -286,7 +309,6 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
     return Promise.resolve({ ok: false, models: 0, error: message });
   }
   const cliIdentity = options.account?.catalogKey ?? spec.entry ?? antigravityCliIdentity(options.cliPath) ?? spec.command;
-  const knownVersion = options.resolveSpawn ? undefined : probeAntigravityVersion(options.cliPath);
   const env = options.account?.env ?? options.env;
   // 备用槽探针不得改写全局 authority（默认槽才是「当前账号」的权威目录）。
   if (!options.account || options.account.slot === 1) {

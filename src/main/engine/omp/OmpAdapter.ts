@@ -221,6 +221,9 @@ export class OmpAdapter
           log.warn('engine.omp', 'async work ceiling reached — settled synthetic background key');
           ompAudit('protocol-mismatch', 'async-work-ceiling', {});
           this.background.settleBackgroundJobs();
+          this.background.settleLostBackgroundTasks(
+            L('后台任务超时未回报，已收尾', 'Background task exceeded ceiling without reporting'),
+          );
         },
       },
       this.pipeline.profile.background ?? {
@@ -573,6 +576,7 @@ export class OmpAdapter
         shell: spec.shell,
         cwd: this.opts.cwd,
         env,
+        ...(this.opts.sessionId ? { sessionId: this.opts.sessionId } : {}),
         onFrame: (frame) => this.handleFrame(frame),
         onExit: (exit) => this.handleExit(exit),
       },

@@ -93,6 +93,8 @@ export const MAX_STALE_INTERNAL_RESULTS = 4;
 export const SUBAGENT_CLOSE_DELAY_MS = 500;
 /** 子代理卡稳定行累积上限（展开看尾部输出）。 */
 export const SUBAGENT_TAIL_MAX = 40;
+/** 子代理卡单条 tail 预览行上限（字符；与 safeEvent.detail 同口径，避免无换行长流式串每帧塞入 8KB 滑动窗把快照撑到 1.5MB/卡）。 */
+export const SUBAGENT_TAIL_LINE_MAX = 300;
 /** 进度行计算窗口（只从正文缓冲尾部这一段取最后一行）。 */
 export const SUBAGENT_PROGRESS_LINE_TAIL = 8 * 1024;
 /** 每次 progress emit 携带的最近行数。 */

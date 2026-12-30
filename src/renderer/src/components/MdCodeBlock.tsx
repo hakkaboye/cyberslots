@@ -38,6 +38,11 @@ import { MdDiskFileContext, MdFenceUnclosedContext, MdStreamingContext } from '.
  *  不会出现在 pre 内。MessageItem 的 MdCode 消费。 */
 export const MdInPreContext = createContext(false);
 
+/** 折叠态巨型 diff / 普通代码块延迟重度着色的阈值（守住契约 64 零结构切片与 18KB/900 行常规流式收尾着色契约）。 */
+const GIANT_DIFF_COLLAPSED_LINE_LIMIT = 200;
+const GIANT_CODE_COLLAPSED_LINE_LIMIT = 1_000;
+const GIANT_CODE_COLLAPSED_CHAR_LIMIT = 32_768;
+
 function diffLineClass(line: string): string {
   if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) return 'md-diff-hunk';
   if (line.startsWith('+')) return 'md-diff-add';
@@ -97,6 +102,17 @@ export default function MdPre({
   // 消息级流式标志（MdStreamingContext）优先，其次看源文本围栏是否闭合；
   // HTML 预览据此区分「流式半截（脚本必禁）」与「收尾（可交互）」。
   const streaming = streamingCtx || sourceUnclosed;
+  // 折叠态巨型代码块（diff >200 行 或 普通代码 >1000 行 / >32 KiB，非流式）：
+  // 严守契约 64「严禁结构切片，折叠态 DOM 保留全部行以支持 Ctrl+A/框选」，
+  // 通过跳过折叠态 hljs 词法高亮与逐行 diff <span> 拆节点（退化为单 Text 节点 + maxHeight 视觉裁剪）消除大 DOM 与高亮 CPU 开销；
+  // 展开后按需恢复完整语法高亮与 diff 着色，且一键复制始终复制全文（契约 277）。
+  const deferHeavyColoring =
+    !streaming &&
+    canCollapse &&
+    !expanded &&
+    (isDiff
+      ? lines.length > GIANT_DIFF_COLLAPSED_LINE_LIMIT
+      : lines.length > GIANT_CODE_COLLAPSED_LINE_LIMIT || rawText.length > GIANT_CODE_COLLAPSED_CHAR_LIMIT);
   const info = useMemo(() => classifyHtmlFence(rawText, lang, streaming), [rawText, lang, streaming]);
   const previewable = previewEnabled && info.kind !== 'none' && !isDiff;
   const defaultView = info.kind === 'document' ? 'preview' : 'code';
@@ -112,7 +128,13 @@ export default function MdPre({
   );
   const isMermaid = lang.toLowerCase() === 'mermaid' && Boolean(rawText);
   const shouldHighlight =
-    isFenceCodeBlock && Boolean(rawText.trim()) && !proseFallback && !isMermaid && !showingPreview && !isDiff;
+    isFenceCodeBlock &&
+    Boolean(rawText.trim()) &&
+    !proseFallback &&
+    !isMermaid &&
+    !showingPreview &&
+    !isDiff &&
+    !deferHeavyColoring;
 
   const highlightedHtml = useMemo(() => {
     if (!shouldHighlight) return null;
@@ -169,19 +191,22 @@ export default function MdPre({
   }
 
   const copy = (): void => {
-    const text = preRef.current?.textContent ?? '';
+    // 契约 277：一键复制必须完整复制源文本（即使巨型代码块处于折叠切片态，也不受预览 DOM 截断影响）。
+    const text = (isDiff ? rawText : sourceText) || preRef.current?.textContent || '';
     if (!text) return;
     void copyText(text);
   };
 
   const codeBody: ReactNode =
     isDiff && rawText
-      ? lines.map((line, index) => (
-          <Fragment key={index}>
-            <span className={diffLineClass(line)}>{line}</span>
-            {index < lines.length - 1 ? '\n' : ''}
-          </Fragment>
-        ))
+      ? deferHeavyColoring
+        ? rawText
+        : lines.map((line, index) => (
+            <Fragment key={index}>
+              <span className={diffLineClass(line)}>{line}</span>
+              {index < lines.length - 1 ? '\n' : ''}
+            </Fragment>
+          ))
       : highlightedHtml !== null && codeChild
         ? cloneElement(
             codeChild,

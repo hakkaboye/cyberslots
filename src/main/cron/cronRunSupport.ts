@@ -6,6 +6,7 @@ import { basename, extname, join, resolve } from 'node:path';
 import type { CronRun, CronRunItem, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover } from '@shared/types';
 import { isCustomAcpEngine } from '@shared/engines';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
+import { sanitizeDshPresetForContext } from '@shared/dshPresets';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { isSafeCronTaskId, safeCronTaskIdOrNull, sanitizeCronTaskId } from '@shared/cronTaskId';
 import { estimateSeedTokens } from '@shared/seedTokens';
@@ -80,13 +81,16 @@ export function normalizeCronEngine(
 /**
  * 校验并清理定时任务的 agentPreset 字段（唯一真源）：
  * 仅当有效执行引擎为 dsh 时（独立任务 engine==='dsh' 或换引擎 switchEngine==='dsh'），
- * 且值为合法非空字符串时保留（trim 并限制最大 64 字符）；其余场景一律规整为 undefined。
+ * 且值为合法非空字符串时保留（trim 并限制最大 64 字符）；非 chat 场景下同时剥离 chat-only preset。
  */
 export function sanitizeCronAgentPreset(task: {
   engine?: unknown;
   switchEngine?: unknown;
   sessionId?: unknown;
   sessionIds?: unknown;
+  workspaceId?: unknown;
+  cwd?: unknown;
+  allowChatPreset?: boolean;
   agentPreset?: unknown;
 }): string | undefined {
   const isBound = Boolean(task.sessionId || (Array.isArray(task.sessionIds) && task.sessionIds.length > 0));
@@ -94,7 +98,13 @@ export function sanitizeCronAgentPreset(task: {
   if (!engineSupportsAgentPreset(typeof effectiveEngine === 'string' ? effectiveEngine : undefined)) return undefined;
   if (typeof task.agentPreset !== 'string') return undefined;
   const trimmed = task.agentPreset.trim();
-  return trimmed ? trimmed.slice(0, 64) : undefined;
+  if (!trimmed) return undefined;
+  const hasWorkLocation = Boolean(
+    (typeof task.workspaceId === 'string' && task.workspaceId.trim()) ||
+    (typeof task.cwd === 'string' && task.cwd.trim()),
+  );
+  const allowChat = task.allowChatPreset ?? (!isBound && !hasWorkLocation);
+  return sanitizeDshPresetForContext(trimmed.slice(0, 64), allowChat);
 }
 
 /** switchEngine 时把目标切到指定引擎。引擎不可用/fork 失败记 error 返回

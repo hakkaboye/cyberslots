@@ -117,6 +117,23 @@ describe('ScriptedHarnessAdapter', () => {
     await expect(adapter.assertReadOnlyEnforced?.()).resolves.toMatchObject({ active: false, detail: 'not-live' });
   });
 
+  it('specDistill 只读会话具备只读证明且 WRITE 不产生磁盘写入', async () => {
+    ctx.meta.derivedKind = 'specDistill';
+    const adapter = createScriptedHarnessAdapter(ctx);
+    await expect(adapter.assertReadOnlyEnforced?.()).resolves.toMatchObject({ active: false, detail: 'not-live' });
+    await adapter.start();
+    await expect(adapter.assertReadOnlyEnforced?.()).resolves.toMatchObject({
+      enforcement: 'approval-veto',
+      active: true,
+      toolMode: 'tools-disabled',
+    });
+    await adapter.prompt('WRITE:forbidden-distill.txt:no');
+    expect(existsSync(join(cwd, 'forbidden-distill.txt'))).toBe(false);
+    expect(events.some((event) => event.type === 'error' && event.message.includes('read-only session'))).toBe(true);
+    expect(events.findLast((event) => event.type === 'turn.ended')).toMatchObject({ stopReason: 'error' });
+    await adapter.dispose();
+  });
+
   it('HANG 不伪造 turn.ended，cancel 才按中断结算', async () => {
     const adapter = createScriptedHarnessAdapter(ctx);
     await adapter.prompt('HANG forever');

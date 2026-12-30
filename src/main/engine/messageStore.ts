@@ -26,13 +26,18 @@ import { rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import type { SessionMessagesTailResult } from '@shared/ipc';
+import type {
+  MessageBodyResult,
+  MessageHistoryIndex,
+  MessagePageRequest,
+  MessagePageResult,
+} from '@shared/messagePage';
 import { foldMessages, tryFoldTailAppend, type FoldCtx } from '@shared/messageFold';
 import { diffMessages, MessageDigestAccumulator, type MessageOp } from '@shared/messageOps';
 import { sliceRecentTurns } from '@shared/turnSlice';
-import type { EngineEvent, SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
+import type { ChatSelection, EngineEvent, SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
 import { PerfBudgetViolationError } from '@shared/channelPerfPolicy';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
-import { perfLoggingEnabled } from '@shared/perfBudgets';
 import { perfNow } from '@shared/perfWindow';
 
 import { log } from '../log/logger';
@@ -63,7 +68,8 @@ import {
 import {
   buildSnapshotLogPayload,
   maybeFlushResidentStatsLog,
-  recordColdLoadAndWarn,
+  noteStoreColdLoad,
+  readLatestMtimeMsAsync,
   selectDirtyReclaimCandidates,
   type ResidentStatsWindow,
 } from './messageStoreStats';
@@ -103,6 +109,7 @@ import {
   copyTranscriptSidecars,
   hasOffloadableToolBlobs,
   hasOffloadableTranscript,
+  hasSlimmableTerminalProgressTail,
   hydrateMessagesTranscriptsAsync,
   guardUnoffloadedLargeFields,
   hydrateMessagesTranscriptsSync,
@@ -114,6 +121,7 @@ import {
   projectMessagesForDesktop,
   readTranscriptSidecarAsync,
   readTranscriptSidecarSync,
+  readToolBlobSidecarSync,
   rehydrateToolCardForFoldSync,
   resolveToolBlobsAsync,
   resolveToolBlobsSync,
@@ -121,6 +129,26 @@ import {
   type ToolBlobPayload,
   type ToolCallMsg,
 } from './transcriptSidecar';
+import {
+  hydrateUserSelectionsAsync,
+  hydrateUserSelectionsWithReaderSync,
+} from './messageBodySidecar';
+import {
+  writeColdIndexAfterSnapshotAsync,
+  type MessageByteOffset,
+} from './messageColdIndex';
+import { MessageHistoryIndexService, type MessageHistoryIndexHost } from './messageHistoryIndex';
+import {
+  ColdReadTokenRegistry,
+  hasMessagesColdAwareAsync,
+  lastMessageColdAwareAsync,
+  messageExistsColdAwareAsync,
+  readMessageBodyColdAwareAsync,
+  readMessagePageAsync,
+  readSingleMessageColdAwareAsync,
+  residentSummaryFrom,
+  type MessagePageHost,
+} from './messagePageReader';
 
 export type { MessageLoadReconcile, MessageStartupFacts };
 
@@ -238,6 +266,26 @@ export class MessageStore {
   ) {}
 
   private readonly states = new Map<string, SessionState>();
+  private readonly historyIndexService = new MessageHistoryIndexService();
+  private readonly pageHost: MessagePageHost & MessageHistoryIndexHost = {
+    messagesDir: () => this.dir(),
+    snapshotFile: (sessionId) => this.snapshotFile(sessionId),
+    journalFile: (sessionId) => this.journalFile(sessionId),
+    isDeleting: (sessionId) => this.deleting.has(sessionId),
+    deleteGenOf: (sessionId) => this.deleteGen.get(sessionId) ?? 0,
+    stateGenOf: (sessionId) => this.stateGen.get(sessionId) ?? 0,
+    hasPendingEvict: (sessionId) => this.pendingEvict.has(sessionId),
+    revFloorOf: (sessionId) => this.revFloor.get(sessionId) ?? 0,
+    beginColdRead: (sessionId) =>
+      this.coldReadTokens.begin(sessionId, this.deleting.has(sessionId), () => this.pruneDeletedGenIfIdle(sessionId)),
+    awaitPendingEvict: async (sessionId) => {
+      const p = this.pendingEvict.get(sessionId);
+      if (p) await p.chain.catch(() => undefined);
+    },
+    peekResident: (sessionId) => this.states.get(sessionId),
+    readMessagesStampAsync: (sessionId) => this.readMessagesStampAsync(sessionId),
+    readMessagesColdAsync: (sessionId) => this.readMessagesColdAsync(sessionId),
+  };
 
   /** 常驻上限（双闸：会话数 + 字节预算）。字节闸是主闸 —— 单会话可达数十 MB，
    *  只按条数封顶挡不住「24 个大会话 = 1GB」这种形态（本机实测 514 快照 1283MB）。
@@ -252,6 +300,11 @@ export class MessageStore {
   private static readonly MAX_RESIDENT_BYTES = 160 * 1024 * 1024;
   /** 磁盘 → 堆的放大系数（预算入账用）。 */
   private static readonly HEAP_BYTES_PER_DISK_BYTE = 1.6;
+
+  /** 在途冷分页/冷索引/存在性读令牌：delete() 入口/出口显式标 abortedByDelete 并保留代数，防 unlinked fd / 缓存复活。 */
+  private readonly coldReadTokens = new ColdReadTokenRegistry();
+  /** 仅标记已执行过 `delete()` 的待回收代数集合（活跃 rev===0 会话绝不因冷读结束而被抹回 stateGen=0）。 */
+  private readonly pendingGenPrune = new Set<string>();
 
   /** 已淘汰但写链仍在飞的会话：`state()` 命中即**复活**原对象（同一写链，
    *  天然串行）—— 杜绝「淘汰后立刻重载出第二个 state，两条链并发写同一
@@ -324,20 +377,76 @@ export class MessageStore {
 
   /** 会话消息（异步冷加载，避免主进程主线程在首次读大快照时同步阻塞磁盘 IO）。 */
   async getAsync(sessionId: string): Promise<UnifiedMessage[]> {
-    const cold = this.isColdLoad(sessionId);
-    const startedAt = perfNow();
     const state = await this.stateAsync(sessionId);
-    if (cold) this.noteColdLoad(sessionId, startedAt, state);
     return state.messages.slice();
   }
 
   /** 桌面渲染层水合专用读取：异步冷加载 + 终态大转录按需剥离（首次打开未瘦身旧会话同样秒传）。 */
   async getForDesktopAsync(sessionId: string): Promise<UnifiedMessage[]> {
-    const cold = this.isColdLoad(sessionId);
-    const startedAt = perfNow();
     const st = await this.stateAsync(sessionId);
-    if (cold) this.noteColdLoad(sessionId, startedAt, st);
     return projectMessagesForDesktop(st.messages);
+  }
+
+  /** 热冷统一消息分页读取（严格 ≤512 KiB，冷态不污染常驻缓存）。 */
+  getMessagePageAsync(sessionId: string, req?: MessagePageRequest): Promise<MessagePageResult> {
+    return readMessagePageAsync(this.pageHost, sessionId, req);
+  }
+
+  /** 全史轻索引读取（有界 LRU 缓存，冷态不触发同步读盘与常驻污染）。 */
+  getHistoryIndexAsync(sessionId: string): Promise<MessageHistoryIndex> {
+    return this.historyIndexService.readAsync(this.pageHost, sessionId);
+  }
+
+  /** 按需异步读取单条消息的完整外置正文（工具卡/用户选区/超大文本统一通道）。 */
+  readMessageBodyAsync(sessionId: string, messageId: string): Promise<MessageBodyResult | undefined> {
+    return readMessageBodyColdAwareAsync(this.pageHost, sessionId, messageId);
+  }
+
+  /** 冷态感知单条原始消息读取（供远端 `session.messageBody` 在冷会话上保留结构化元数据，零常驻污染）。 */
+  async readMessageColdAwareAsync(sessionId: string, messageId: string): Promise<UnifiedMessage | undefined> {
+    const single = await readSingleMessageColdAwareAsync(this.pageHost, sessionId, messageId);
+    return single?.message;
+  }
+
+  /** 冷态感知的消息存在性查询（零同步读盘、零常驻污染）。 */
+  messageExistsAsync(sessionId: string, messageId: string): Promise<boolean> {
+    return messageExistsColdAwareAsync(this.pageHost, sessionId, messageId);
+  }
+
+  /** 非驻留异步检查会话是否存在消息。 */
+  hasMessagesAsync(sessionId: string): Promise<boolean> {
+    return hasMessagesColdAwareAsync(this.pageHost, sessionId);
+  }
+
+  /** 非驻留异步读取会话最后一条消息。 */
+  lastMessageAsync(sessionId: string): Promise<UnifiedMessage | undefined> {
+    return lastMessageColdAwareAsync(this.pageHost, sessionId);
+  }
+
+  /** 按需同步读取单条用户消息的外置选区（供手机端 `session.messageBody` 复用）。 */
+  readUserSelectionsSync(
+    sessionId: string,
+    msg: Extract<UnifiedMessage, { kind: 'user' }>,
+  ): ChatSelection[] | undefined {
+    return hydrateUserSelectionsWithReaderSync(
+      (ref) => readToolBlobSidecarSync(this.dir(), sessionId, ref),
+      msg,
+    );
+  }
+
+  /** 按需异步读取单条用户消息的外置选区（供 `undoToMessage` 复用）。 */
+  hydrateUserSelectionsAsync(
+    sessionId: string,
+    msg: Extract<UnifiedMessage, { kind: 'user' }>,
+  ): Promise<ChatSelection[] | undefined> {
+    return hydrateUserSelectionsAsync(this.dir(), sessionId, msg);
+  }
+
+  /** 非阻塞读取驻留会话轻摘要（供 `EngineEventEnvelope` 附带 `storeRev`/`totalCount`/`tailId`）。 */
+  residentSummaryOfIfResident(
+    sessionId: string,
+  ): { storeRev: number; totalCount: number; tailId: string | null } | undefined {
+    return residentSummaryFrom(this.states.get(sessionId));
   }
 
   /** 实况卡片专用轻量尾段读取：只返最近 `maxTurns`（默认 2）轮消息，冷态局部读文件尾且不污染常驻缓存。 */
@@ -465,8 +574,18 @@ export class MessageStore {
       tokenSet.delete(tailToken);
       if (tokenSet.size === 0 && this.activeTailReads.get(sessionId) === tokenSet) {
         this.activeTailReads.delete(sessionId);
+        this.pruneDeletedGenIfIdle(sessionId);
       }
     }
+  }
+
+  private toResidentColdRead(st: SessionState): ColdReadMessagesResult {
+    return {
+      messages: st.messages.slice(),
+      stamp: `r${st.rev}`,
+      resident: true,
+      ...(st.degraded ? { degraded: true } : {}),
+    };
   }
 
   /**
@@ -482,9 +601,7 @@ export class MessageStore {
       const stateGenAtStart = this.stateGen.get(sessionId) ?? 0;
 
       const resident = this.states.get(sessionId);
-      if (resident) {
-        return { messages: resident.messages.slice(), stamp: `r${resident.rev}`, resident: true };
-      }
+      if (resident) return this.toResidentColdRead(resident);
       const pending = this.pendingEvict.get(sessionId);
       if (pending) {
         await pending.chain.catch(() => undefined);
@@ -497,7 +614,7 @@ export class MessageStore {
           return { messages: [], stamp: '0', resident: false };
         }
         if (this.states.get(sessionId) !== st) continue;
-        return { messages: st.messages.slice(), stamp: `r${st.rev}`, resident: true };
+        return this.toResidentColdRead(st);
       }
 
       const cold = await recoverSnapshotAndJournalAsync({
@@ -511,9 +628,7 @@ export class MessageStore {
         return { messages: [], stamp: '0', resident: false };
       }
       const lateResident = this.states.get(sessionId);
-      if (lateResident) {
-        return { messages: lateResident.messages.slice(), stamp: `r${lateResident.rev}`, resident: true };
-      }
+      if (lateResident) return this.toResidentColdRead(lateResident);
       if (
         this.pendingEvict.has(sessionId) ||
         this.loadingStates.has(sessionId) ||
@@ -546,9 +661,7 @@ export class MessageStore {
     }
 
     const fallbackResident = this.states.get(sessionId);
-    if (fallbackResident) {
-      return { messages: fallbackResident.messages.slice(), stamp: `r${fallbackResident.rev}`, resident: true };
-    }
+    if (fallbackResident) return this.toResidentColdRead(fallbackResident);
     return { messages: [], stamp: '0', resident: false, degraded: true };
   }
 
@@ -721,9 +834,9 @@ export class MessageStore {
     return this.state(sessionId).lastMutatedAt;
   }
 
-  /** **不触发加载**的墙钟读取（未驻留返回 undefined；调用方改用磁盘 mtime）。 */
+  /** **不触发加载**的墙钟读取（含在途 pendingEvict 防淘汰窗口误跳过；未驻留返回 undefined，调用方改用磁盘 mtime）。 */
   mutatedAtOfIfResident(sessionId: string): number | undefined {
-    return this.states.get(sessionId)?.lastMutatedAt;
+    return (this.states.get(sessionId) ?? this.pendingEvict.get(sessionId))?.lastMutatedAt;
   }
 
   /** 内容戳 —— **跨驻留态统一**的缓存/对账键：
@@ -770,6 +883,11 @@ export class MessageStore {
       this.statSnapshotSync(this.snapshotFile(sessionId)),
       this.statSnapshotSync(this.journalFile(sessionId)),
     );
+  }
+
+  /** 异步返回快照与非空 journal 的最新磁盘 mtime（与 `diskLatestMtimeMs` 同口径，零同步 fs、零驻留加载）。 */
+  diskLatestMtimeMsAsync(sessionId: string): Promise<number | undefined> {
+    return readLatestMtimeMsAsync(this.snapshotFile(sessionId), this.journalFile(sessionId));
   }
 
   /** 轻量对账摘要（count:lastId:totalChars[:mN]）：驻留期走 O(1) 累加器，与 @shared/messageOps 唯一同源。 */
@@ -1192,6 +1310,7 @@ export class MessageStore {
     if (activeReadsOnEntry) {
       for (const token of activeReadsOnEntry) token.abortedByDelete = true;
     }
+    this.coldReadTokens.abort(sessionId);
     this.deleteGen.set(sessionId, (this.deleteGen.get(sessionId) ?? 0) + 1);
     this.bumpStateGen(sessionId);
     try {
@@ -1216,8 +1335,9 @@ export class MessageStore {
         if (this.states.get(sessionId) === st) this.states.delete(sessionId);
       }
       this.metaIndex?.delete(sessionId);
+      this.historyIndexService.invalidate(sessionId);
       const base = this.snapshotFile(sessionId).replace(/\.json$/, '');
-      for (const f of [`${base}.json`, `${base}.journal.jsonl`, `${base}.undo-bak.json`]) {
+      for (const f of [`${base}.json`, `${base}.journal.jsonl`, `${base}.undo-bak.json`, `${base}.idx.json`]) {
         try {
           await rm(f, { force: true });
         } catch (err) {
@@ -1237,15 +1357,34 @@ export class MessageStore {
       if (activeReadsOnExit) {
         for (const token of activeReadsOnExit) token.abortedByDelete = true;
       }
+      this.coldReadTokens.abort(sessionId);
       this.deleteGen.set(sessionId, (this.deleteGen.get(sessionId) ?? 0) + 1);
       this.bumpStateGen(sessionId);
       this.deleting.delete(sessionId);
       if (!this.states.has(sessionId) && !this.pendingEvict.has(sessionId) && !this.loadingStates.has(sessionId)) {
         this.revFloor.delete(sessionId);
-        this.stateGen.delete(sessionId);
-        this.deleteGen.delete(sessionId);
+        this.pendingGenPrune.add(sessionId);
+        this.pruneDeletedGenIfIdle(sessionId);
       }
     }
+  }
+
+  private pruneDeletedGenIfIdle(sessionId: string): void {
+    if (
+      !this.pendingGenPrune.has(sessionId) ||
+      this.coldReadTokens.has(sessionId) ||
+      this.activeTailReads.has(sessionId) ||
+      this.deleting.has(sessionId) ||
+      this.states.has(sessionId) ||
+      this.pendingEvict.has(sessionId) ||
+      this.loadingStates.has(sessionId) ||
+      this.revFloor.has(sessionId)
+    ) {
+      return;
+    }
+    this.pendingGenPrune.delete(sessionId);
+    this.stateGen.delete(sessionId);
+    this.deleteGen.delete(sessionId);
   }
 
   // ------------------------------------------------------------ 内部实现
@@ -1401,21 +1540,21 @@ export class MessageStore {
     }
   }
 
-  private isColdLoad(sessionId: string): boolean {
-    return !this.states.has(sessionId) && !this.pendingEvict.has(sessionId) && !this.loadingStates.has(sessionId);
-  }
-
-  private noteColdLoad(sessionId: string, startedAt: number, state: SessionState): void {
-    if (!perfLoggingEnabled()) return;
-    const now = perfNow();
-    recordColdLoadAndWarn(this.statsWin, {
+  private noteColdLoad(
+    sessionId: string,
+    startedAt: number,
+    state: SessionState,
+    opts?: { sync?: boolean },
+  ): void {
+    noteStoreColdLoad(this.statsWin, {
       sessionId,
-      ms: Math.max(0, now - startedAt),
-      bytes: Math.max(0, state.bytes),
-      now,
-      sidecarOffloaded: state.messages.some(
-        (message) => message.kind === 'tool_call' && isSafeSidecarRef(message.content?.progress?.transcriptRef),
-      ),
+      startedAt,
+      bytes: state.bytes,
+      degraded: state.degraded,
+      messages: state.messages,
+      isSidecarOffloaded: (message) =>
+        message.kind === 'tool_call' && isSafeSidecarRef(message.content?.progress?.transcriptRef),
+      sync: opts?.sync,
     });
   }
 
@@ -1430,6 +1569,7 @@ export class MessageStore {
     const reviving = this.pendingEvict.get(sessionId);
     if (reviving) {
       this.pendingEvict.delete(sessionId);
+      this.pendingGenPrune.delete(sessionId);
       reviving.lastUsedAt = Date.now();
       this.states.set(sessionId, reviving);
       this.statsWin.evictionRevivalsSinceStats += 1;
@@ -1437,8 +1577,11 @@ export class MessageStore {
       this.bumpStateGen(sessionId);
       return reviving;
     }
+    const startedAt = perfNow();
     const st = this.load(sessionId);
+    this.noteColdLoad(sessionId, startedAt, st, { sync: true });
     st.lastUsedAt = Date.now();
+    this.pendingGenPrune.delete(sessionId);
     this.states.set(sessionId, st);
     this.bumpStateGen(sessionId);
     this.evictCleanForBudget(sessionId);
@@ -1470,6 +1613,7 @@ export class MessageStore {
     const reviving = this.pendingEvict.get(sessionId);
     if (reviving) {
       this.pendingEvict.delete(sessionId);
+      this.pendingGenPrune.delete(sessionId);
       reviving.lastUsedAt = Date.now();
       this.states.set(sessionId, reviving);
       this.statsWin.evictionRevivalsSinceStats += 1;
@@ -1479,6 +1623,7 @@ export class MessageStore {
     }
     const existingLoad = this.loadingStates.get(sessionId);
     if (existingLoad) return existingLoad;
+    const startedAt = perfNow();
     const delGenAtStart = this.deleteGen.get(sessionId) ?? 0;
     const stateGenAtStart = this.stateGen.get(sessionId) ?? 0;
     const p = this.readRawFilesAsync(sessionId)
@@ -1494,6 +1639,7 @@ export class MessageStore {
         const racedPending = this.pendingEvict.get(sessionId);
         if (racedPending) {
           this.pendingEvict.delete(sessionId);
+          this.pendingGenPrune.delete(sessionId);
           racedPending.lastUsedAt = Date.now();
           this.states.set(sessionId, racedPending);
           this.statsWin.evictionRevivalsSinceStats += 1;
@@ -1506,7 +1652,9 @@ export class MessageStore {
           return attempt < 4 ? this.stateAsync(sessionId, attempt + 1) : this.state(sessionId);
         }
         const loaded = this.stateFromRecovery(sessionId, rec, rec.snapMtimeMs);
+        this.noteColdLoad(sessionId, startedAt, loaded);
         loaded.lastUsedAt = Date.now();
+        this.pendingGenPrune.delete(sessionId);
         this.states.set(sessionId, loaded);
         this.bumpStateGen(sessionId);
         this.evictCleanForBudget(sessionId);
@@ -1896,7 +2044,11 @@ export class MessageStore {
   }
 
   private hasPendingSidecarOffload(messages: readonly UnifiedMessage[]): boolean {
-    return hasOffloadableTranscript(messages) || hasOffloadableToolBlobs(messages);
+    return (
+      hasOffloadableTranscript(messages) ||
+      hasOffloadableToolBlobs(messages) ||
+      hasSlimmableTerminalProgressTail(messages)
+    );
   }
 
   /** 存量旧快照含终态大转录或大 diff/text 时，延迟 100ms 经串行队列触发一次性后台外置压缩，避免下次再整包读数十 MB。 */
@@ -2143,7 +2295,19 @@ export class MessageStore {
     mkdirSync(this.dir(), { recursive: true });
     const t0 = performance.now();
     const snapFile = this.snapshotFile(sessionId);
-    const writeRes = await writeJsonArrayAtomic(snapFile, messages);
+    const offsets: MessageByteOffset[] = new Array(messages.length);
+    const writeRes = await writeJsonArrayAtomic(snapFile, messages, {
+      onItemOffset: (index, byteStart, byteEnd) => {
+        offsets[index] = { byteStart, byteEnd };
+      },
+    });
+    await writeColdIndexAfterSnapshotAsync({
+      sessionId,
+      snapFile,
+      messages,
+      offsets,
+      reconcile: this.reconcile,
+    });
     this.bumpStateGen(sessionId);
     const stringifyMs = writeRes.stringifyMs;
     const writeMs = performance.now() - t0;

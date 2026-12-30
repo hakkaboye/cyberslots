@@ -529,6 +529,7 @@ function applyProgressPatch(
   prev: ToolProgress | undefined,
   patch: ToolProgressPatch,
   strict: boolean,
+  hasBodyRef = false,
 ): ToolProgress {
   const out: ToolProgress = { ...(prev ?? {}) };
 
@@ -543,9 +544,12 @@ function applyProgressPatch(
   } else if (patch.tail !== undefined) {
     out.tail = patch.tail;
   } else if (patch.tailDrop || patch.tailAppend?.length) {
-    const base = (prev?.tail ?? []).slice(patch.tailDrop ?? 0);
-    if (patch.tailAppend?.length) base.push(...patch.tailAppend);
-    out.tail = base;
+    // 非严格（渲染层投影态）遇到 bodyRef 延迟占位且本地 tail 为空时，严禁把局部增量伪装成完整 tail，留给权威重拉恢复。
+    if (strict || !hasBodyRef || (prev?.tail?.length ?? 0) > 0) {
+      const base = (prev?.tail ?? []).slice(patch.tailDrop ?? 0);
+      if (patch.tailAppend?.length) base.push(...patch.tailAppend);
+      out.tail = base;
+    }
   }
 
   if (patch.unsetEvents) {
@@ -553,58 +557,72 @@ function applyProgressPatch(
   } else if (patch.events !== undefined) {
     out.events = patch.events;
   } else if (patch.eventsDrop || patch.eventsAppend?.length) {
-    const base = (prev?.events ?? []).slice(patch.eventsDrop ?? 0);
-    if (patch.eventsAppend?.length) base.push(...patch.eventsAppend);
-    out.events = base;
+    if (strict || !hasBodyRef || (prev?.events?.length ?? 0) > 0) {
+      const base = (prev?.events ?? []).slice(patch.eventsDrop ?? 0);
+      if (patch.eventsAppend?.length) base.push(...patch.eventsAppend);
+      out.events = base;
+    }
   }
 
   if (patch.unsetTranscript) {
     delete out.transcript;
+    if (!strict) {
+      if (patch.transcriptRef === undefined) delete out.transcriptRef;
+      if (patch.transcriptCount === undefined) delete out.transcriptCount;
+    }
   } else if (patch.transcript !== undefined) {
     out.transcript = patch.transcript;
+    if (!strict) {
+      if (patch.transcriptRef === undefined) delete out.transcriptRef;
+      if (patch.transcriptCount === undefined) delete out.transcriptCount;
+    }
   } else if (
     patch.transcriptDrop ||
     patch.transcriptUpsert?.length ||
     patch.transcriptAppend?.length
   ) {
-    const arr = (prev?.transcript ?? []).slice(patch.transcriptDrop ?? 0);
-    const totalMut = (patch.transcriptUpsert?.length ?? 0) + (patch.transcriptAppend?.length ?? 0);
-    let seqMap: Map<number, number> | undefined;
-    if (totalMut > 8) {
-      seqMap = new Map<number, number>();
-      for (let i = 0; i < arr.length; i++) seqMap.set(arr[i]!.seq, i);
-    }
-    const indexOfSeq = (seq: number): number =>
-      seqMap ? (seqMap.get(seq) ?? -1) : findTranscriptIndexBySeq(arr, seq);
+    const deferredTranscriptPlaceholder =
+      !strict && Boolean(prev?.transcriptRef) && !(prev?.transcript?.length);
+    if (!deferredTranscriptPlaceholder) {
+      const arr = (prev?.transcript ?? []).slice(patch.transcriptDrop ?? 0);
+      const totalMut = (patch.transcriptUpsert?.length ?? 0) + (patch.transcriptAppend?.length ?? 0);
+      let seqMap: Map<number, number> | undefined;
+      if (totalMut > 8) {
+        seqMap = new Map<number, number>();
+        for (let i = 0; i < arr.length; i++) seqMap.set(arr[i]!.seq, i);
+      }
+      const indexOfSeq = (seq: number): number =>
+        seqMap ? (seqMap.get(seq) ?? -1) : findTranscriptIndexBySeq(arr, seq);
 
-    if (patch.transcriptUpsert?.length) {
-      for (const entry of patch.transcriptUpsert) {
-        const idx = indexOfSeq(entry.seq);
-        if (idx >= 0) {
-          arr[idx] = entry;
-        } else {
-          if (seqMap) seqMap.set(entry.seq, arr.length);
-          arr.push(entry);
+      if (patch.transcriptUpsert?.length) {
+        for (const entry of patch.transcriptUpsert) {
+          const idx = indexOfSeq(entry.seq);
+          if (idx >= 0) {
+            arr[idx] = entry;
+          } else {
+            if (seqMap) seqMap.set(entry.seq, arr.length);
+            arr.push(entry);
+          }
         }
       }
-    }
-    if (patch.transcriptAppend?.length) {
-      for (const app of patch.transcriptAppend) {
-        const idx = indexOfSeq(app.seq);
-        if (idx < 0) {
-          if (strict) throw new Error(`applyOps: patchTool transcript seq ${app.seq} not found`);
-          continue;
+      if (patch.transcriptAppend?.length) {
+        for (const app of patch.transcriptAppend) {
+          const idx = indexOfSeq(app.seq);
+          if (idx < 0) {
+            if (strict) throw new Error(`applyOps: patchTool transcript seq ${app.seq} not found`);
+            continue;
+          }
+          const cur = arr[idx]!;
+          const existing = cur[app.field];
+          if (typeof existing !== 'string') {
+            if (strict) throw new Error(`applyOps: patchTool transcript seq ${app.seq} field "${app.field}" is not string`);
+            continue;
+          }
+          arr[idx] = { ...cur, [app.field]: existing + app.delta };
         }
-        const cur = arr[idx]!;
-        const existing = cur[app.field];
-        if (typeof existing !== 'string') {
-          if (strict) throw new Error(`applyOps: patchTool transcript seq ${app.seq} field "${app.field}" is not string`);
-          continue;
-        }
-        arr[idx] = { ...cur, [app.field]: existing + app.delta };
       }
+      out.transcript = arr;
     }
-    out.transcript = arr;
   }
 
   if (patch.unsetTranscriptRef) delete out.transcriptRef;
@@ -614,6 +632,33 @@ function applyProgressPatch(
   else if (patch.transcriptCount !== undefined) out.transcriptCount = patch.transcriptCount;
 
   return out;
+}
+
+/** 判定 `patchTool` 是否命中了渲染层延迟占位（`transcriptRef` / `bodyRef`）的增量更新，需要触发权威尾重拉。 */
+export function isDeferredToolPatchTarget(msg: ToolCallMessage, patch: ToolCallPatch): boolean {
+  const hasBodyRef = msg.bodyRef?.kind === 'sidecar-blob';
+  const p = patch.progress;
+  const prevP = msg.content?.progress;
+  const hasDeferredTranscript = Boolean(prevP?.transcriptRef && !(prevP.transcript?.length));
+  const incrementalTranscript = Boolean(
+    p &&
+      p.transcript === undefined &&
+      !p.unsetTranscript &&
+      (p.transcriptDrop || p.transcriptUpsert?.length || p.transcriptAppend?.length),
+  );
+  if (hasDeferredTranscript && incrementalTranscript) return true;
+  if (
+    hasBodyRef &&
+    (patch.contentSet !== undefined ||
+      (patch.contentUnset !== undefined && patch.contentUnset.length > 0) ||
+      patch.progress !== undefined ||
+      patch.replaceProgress !== undefined ||
+      patch.unsetProgress === true ||
+      patch.locations !== undefined)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** 将 `ToolCallPatch` 不可变地应用到已有 `tool_call` 消息。 */
@@ -642,19 +687,69 @@ export function applyToolCallPatch(
 
   if (contentChanged) {
     const content: ToolCallContent = { ...(old.content ?? {}) };
+    const hadOffloadedDiff = !strict && (content.diffRef !== undefined || content.patchRef !== undefined);
     if (patch.contentSet) {
       Object.assign(content, patch.contentSet);
+      if (!strict) {
+        if (patch.contentSet.text !== undefined && patch.contentSet.textRef === undefined) delete content.textRef;
+        if (patch.contentSet.diff !== undefined && patch.contentSet.diffRef === undefined) {
+          delete content.diffRef;
+          if (hadOffloadedDiff) {
+            if (patch.contentSet.additions === undefined) delete content.additions;
+            if (patch.contentSet.deletions === undefined) delete content.deletions;
+          }
+        }
+        if (patch.contentSet.patch !== undefined && patch.contentSet.patchRef === undefined) {
+          delete content.patchRef;
+          if (hadOffloadedDiff) {
+            if (patch.contentSet.additions === undefined) delete content.additions;
+            if (patch.contentSet.deletions === undefined) delete content.deletions;
+          }
+        }
+        if (patch.contentSet.input !== undefined && patch.contentSet.inputRef === undefined) delete content.inputRef;
+        if (patch.contentSet.taskPrompt !== undefined && patch.contentSet.taskPromptRef === undefined) {
+          delete content.taskPromptRef;
+        }
+        if (patch.contentSet.command !== undefined && patch.contentSet.commandRef === undefined) {
+          delete content.commandRef;
+        }
+      }
     }
     if (patch.contentUnset?.length) {
       const rec = content as Record<string, unknown>;
-      for (const k of patch.contentUnset) delete rec[k];
+      for (const k of patch.contentUnset) {
+        delete rec[k];
+        if (!strict) {
+          if (k === 'text' && patch.contentSet?.textRef === undefined) delete content.textRef;
+          else if (k === 'diff' && patch.contentSet?.diffRef === undefined) {
+            delete content.diffRef;
+            if (hadOffloadedDiff) {
+              if (patch.contentSet?.additions === undefined) delete content.additions;
+              if (patch.contentSet?.deletions === undefined) delete content.deletions;
+            }
+          } else if (k === 'patch' && patch.contentSet?.patchRef === undefined) {
+            delete content.patchRef;
+            if (hadOffloadedDiff) {
+              if (patch.contentSet?.additions === undefined) delete content.additions;
+              if (patch.contentSet?.deletions === undefined) delete content.deletions;
+            }
+          } else if (k === 'input' && patch.contentSet?.inputRef === undefined) delete content.inputRef;
+          else if (k === 'taskPrompt' && patch.contentSet?.taskPromptRef === undefined) delete content.taskPromptRef;
+          else if (k === 'command' && patch.contentSet?.commandRef === undefined) delete content.commandRef;
+        }
+      }
     }
     if (patch.unsetProgress) {
       delete content.progress;
     } else if (patch.replaceProgress !== undefined) {
       content.progress = patch.replaceProgress;
     } else if (patch.progress !== undefined) {
-      content.progress = applyProgressPatch(old.content?.progress, patch.progress, strict);
+      content.progress = applyProgressPatch(
+        old.content?.progress,
+        patch.progress,
+        strict,
+        old.bodyRef?.kind === 'sidecar-blob',
+      );
     }
     next.content = content;
   }

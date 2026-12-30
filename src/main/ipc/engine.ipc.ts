@@ -259,10 +259,10 @@ export function registerEngineIpc({
   onEngineCliUpdateOutcome,
   onEngineCliUpdateProgress,
 }: IpcRegisterContext): void {
-  // 用量统计 — 扫描各会话消息文件的 turn_end 统计行按时间桶聚合。
-  handle(IPC.usageStats, (_e, query: UsageStatsQuery) => sessions.usageStats(query));
-  // 会话顶栏累计费用：与该会话 usageRows 同口径（fork/切引擎历史自然保留）。
-  handle(IPC.sessionUsageCost, (_e, sessionId: string) => sessions.sessionUsageCost(sessionId));
+  // 用量统计 — 异步扫描各会话消息文件的 turn_end 统计行按时间桶聚合（冷会话零同步读盘）。
+  handle(IPC.usageStats, (_e, query: UsageStatsQuery) => sessions.usageStatsAsync(query));
+  // 会话顶栏累计费用：非驻留异步计价，与该会话 usageRows 同口径（fork/切引擎历史自然保留）。
+  handle(IPC.sessionUsageCost, (_e, sessionId: string) => sessions.sessionUsageCostAsync(sessionId));
   // 单条回答费用：渲染层传 turn_end 快照批量计算（同费率表/归一/错峰口径）。
   handle(IPC.turnUsageCosts, (_e, sessionId: string, turns: TurnUsageCostRequest[]) => sessions.turnUsageCosts(sessionId, turns));
   // 供应商套餐余量/余额 — key 只在主进程使用，结果不含任何密钥。

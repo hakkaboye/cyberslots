@@ -38,19 +38,19 @@ import type { EngineId } from './types';
 export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
   dsh: [],
   kimi: ['2.11.0'],
-  omp: ['19.8.11'],
+  omp: ['19.8.15'],
   claude: ['2.1.357'],
   codex: ['0.177.4'],
-  antigravity: ['1.6.3'],
+  antigravity: ['1.6.5'],
   // pi：T2 引擎 —— 1.6.0 在「1.5.2 → 1.6.0」跃迁里录得 11 个真机场景（probe 证据）并晋级
   // 观察期；正式台账只声明 6 个基础场景（basic-turn / cancel / edit / resume / shell / steer），
   // capability-probe / compact / question / question-free-text / skill-prompt 是辅助探针与
   // 能力面证据，留在 live 但不进正式集。1.5.2 已归档 superseded；
   // 回放走 `test/piSnapshot.replay.test.ts`。
   pi: ['1.12.0'],
-  // opencode：2.6.7 经真实引擎录制 19 个场景（probe 证据，含 todowrite / compact / resume）并完成观察期转正。
+  // opencode：2.7.0 经真实引擎录制 19 个场景（probe 证据，含 todowrite / compact / resume）并完成观察期转正。
   // 旧版本已归档（`test/snapshots/_archive/opencode/**`）。
-  opencode: ['2.6.7'],
+  opencode: ['2.7.0'],
 };
 
 /** 观察期版本清单（晋级先入观察期，自动开启 FlightRecorder 取证，零事故后再转正）。 */

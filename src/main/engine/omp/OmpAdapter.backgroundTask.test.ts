@@ -16,7 +16,7 @@
  *   · `details.async` 的 bash/eval 作业建独立 rail 任务（bash→shell、不可取消），
  *     `type:'task'` 由子代理帧负责、不另建。
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BackgroundTaskView } from '@shared/backgroundTask';
 import type { EngineEvent } from '@shared/types';
@@ -383,6 +383,44 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
     expect(lastCard.status).toBe('canceled');
     expect(lastCard.content?.background).toBe(false);
     await adapter.dispose();
+  });
+
+  it('★ detached 子代理与 bgLedger 同步记账：lifecycle started 置 alive=1、agent_end{isTerminal} 不清零、终态回 0（杜绝 reconcile.CounterMismatch）', async () => {
+    const { adapter, as, events } = await makeAdapter();
+    as.handleFrame(lifecycle('started'));
+    expect(statusEvents(events).at(-1)).toMatchObject({ alive: 1 });
+    expect(taskUpserts(events, SUB_TASK_ID)).toHaveLength(1);
+
+    // 主回合 isTerminal 收尾时 detached 子代理仍在运行，bgAlive 必须保持 1，不得掉回 0 引发 CounterMismatch。
+    as.handleFrame({ type: 'agent_end', isTerminal: true });
+    expect(statusEvents(events).at(-1)).toMatchObject({ alive: 1 });
+    expect(settled(events)).toHaveLength(0);
+
+    as.handleFrame(lifecycle('completed'));
+    expect(statusEvents(events).at(-1)).toMatchObject({ alive: 0 });
+    expect(settled(events)).toEqual([
+      expect.objectContaining({ taskId: SUB_TASK_ID, status: 'completed' }),
+    ]);
+    await adapter.dispose();
+  });
+
+  it('★ bgLedger ceiling 到期时同时收口 rail 与计数（alive=0 + settled lost，避免 CounterMismatch）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = await makeAdapter();
+      as.handleFrame(lifecycle('started'));
+      expect(statusEvents(events).at(-1)).toMatchObject({ alive: 1 });
+
+      // OMP 默认 perJobCeilingMs = 30min；到期后 bgLedger 与 rail 必须同步归零/标 lost。
+      vi.advanceTimersByTime(30 * 60_000 + 500);
+      expect(statusEvents(events).at(-1)).toMatchObject({ alive: 0 });
+      expect(settled(events)).toEqual([
+        expect.objectContaining({ taskId: SUB_TASK_ID, status: 'lost' }),
+      ]);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

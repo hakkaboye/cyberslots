@@ -131,11 +131,14 @@ export interface KeyedMutex<K = string> {
   run<T>(key: K, fn: () => Promise<T> | T, signal?: AbortSignal): Promise<T>;
   tryRunIfIdle<T>(key: K, fn: () => Promise<T> | T): Promise<KeyedMutexTryResult<T>>;
   isLocked(key: K): boolean;
+  /** 等待指定 key 当前在途锁队列完全排空；若当前未加锁则立即 resolve。 */
+  waitIdle(key: K): Promise<void>;
   resetForTest(): void;
 }
 
 interface MutexQueue {
   waiters: QueueWaiter[];
+  idleWaiters: Array<() => void>;
 }
 
 /** 创建按 key 隔离的 FIFO 互斥锁；某 key 队列排空后立即从内部 Map 回收。 */
@@ -149,6 +152,8 @@ export function createKeyedMutex<K = string>(): KeyedMutex<K> {
       released = true;
       if (!wakeNextWaiter(entry.waiters) && queues.get(key) === entry) {
         queues.delete(key);
+        const idle = entry.idleWaiters.splice(0);
+        for (let i = 0; i < idle.length; i += 1) idle[i]!();
       }
     };
   };
@@ -158,7 +163,7 @@ export function createKeyedMutex<K = string>(): KeyedMutex<K> {
       throwIfAborted(signal);
       let entry = queues.get(key);
       if (!entry) {
-        entry = { waiters: [] };
+        entry = { waiters: [], idleWaiters: [] };
         queues.set(key, entry);
       } else {
         await enqueueWaiter(entry.waiters, signal);
@@ -174,7 +179,7 @@ export function createKeyedMutex<K = string>(): KeyedMutex<K> {
     },
     async tryRunIfIdle<T>(key: K, fn: () => Promise<T> | T): Promise<KeyedMutexTryResult<T>> {
       if (queues.has(key)) return { acquired: false };
-      const entry: MutexQueue = { waiters: [] };
+      const entry: MutexQueue = { waiters: [], idleWaiters: [] };
       queues.set(key, entry);
       const release = makeRelease(key, entry);
       try {
@@ -186,6 +191,13 @@ export function createKeyedMutex<K = string>(): KeyedMutex<K> {
     },
     isLocked(key: K): boolean {
       return queues.has(key);
+    },
+    waitIdle(key: K): Promise<void> {
+      const entry = queues.get(key);
+      if (!entry) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        entry.idleWaiters.push(resolve);
+      });
     },
     resetForTest(): void {
       if (queues.size > 0) {

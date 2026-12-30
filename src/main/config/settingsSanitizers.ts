@@ -8,6 +8,7 @@ import type {
   SubagentRole,
   WindowBounds,
 } from '@shared/types';
+import { sanitizeDshPresetForContext } from '@shared/dshPresets';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
 import { builtinAgentSwitchKey, engineBuiltinAgent } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
@@ -60,8 +61,11 @@ export function sanitizeEngineDefaults(
     // systemPrompt 是多行文本：只按 trim 判断非空，但保留原值（首尾空白/换行
     //  对用户输入有意义，trim 存储会让回流值≠输入值 → 受控输入被打断）。
     if (typeof entry.systemPrompt === 'string' && entry.systemPrompt.trim()) d.systemPrompt = entry.systemPrompt;
-    // dsh agent preset：单行短串，trim 存储（与 modelId/effort 同口径）。
-    if (typeof entry.agentPreset === 'string' && entry.agentPreset.trim()) d.agentPreset = entry.agentPreset.trim().slice(0, 64);
+    // dsh agent preset：单行短串，trim 存储（与 modelId/effort 同口径），并剥离仅限 chat 会话的 preset。
+    if (typeof entry.agentPreset === 'string' && entry.agentPreset.trim()) {
+      const cleanPreset = sanitizeDshPresetForContext(entry.agentPreset.trim().slice(0, 64), false);
+      if (cleanPreset) d.agentPreset = cleanPreset;
+    }
     // keep 检查须覆盖全部字段（漏 agentPreset 会让「只配 preset」的条目在重启后蒸发）。
     if (d.modelId || d.effort || d.systemPrompt || d.agentPreset) out[id] = d;
   }

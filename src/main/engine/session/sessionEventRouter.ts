@@ -499,12 +499,23 @@ export class SessionEventRouter {
           typeof this.host.messageStore.digestOfIfResident === 'function'
             ? this.host.messageStore.digestOfIfResident(sessionId)
             : this.host.messageStore.digestOf(sessionId);
+        const summary = this.host.messageStore.residentSummaryOfIfResident?.(sessionId);
         const last = this.host.getBatchQueue().at(-1);
         if (last && last !== envelope && last.event.type === 'user.echo') {
           envelope.digest = undefined;
           last.digest = digest;
+          if (summary) {
+            last.storeRev = summary.storeRev;
+            last.totalCount = summary.totalCount;
+            last.tailId = summary.tailId;
+          }
         } else {
           envelope.digest = digest;
+          if (summary) {
+            envelope.storeRev = summary.storeRev;
+            envelope.totalCount = summary.totalCount;
+            envelope.tailId = summary.tailId;
+          }
         }
       }
       this.host.turnOrdering.retireTurn(sessionId, event.turnId);
@@ -918,12 +929,14 @@ export class SessionEventRouter {
       foldFailed = rtFold.failed;
       runtimePatch = rtFold.runtimePatch;
     }
+    const summary = !foldFailed && ops?.length ? this.host.messageStore.residentSummaryOfIfResident?.(sessionId) : undefined;
     const envelope: EngineEventEnvelope = {
       sessionId,
       event,
       ts: Date.now(),
       ...stamp,
       ...(!foldFailed && ops?.length ? { ops } : {}),
+      ...(summary ? { storeRev: summary.storeRev, totalCount: summary.totalCount, tailId: summary.tailId } : {}),
       ...(foldFailed ? { resync: true } : {}),
       ...(!foldFailed && runtimePatch ? { runtimePatch } : {}),
     };
@@ -1004,11 +1017,13 @@ export class SessionEventRouter {
       if (rtFold.failed) resync = true;
       else runtimePatch = rtFold.runtimePatch;
     }
+    const summary = !resync && ops?.length ? this.host.messageStore.residentSummaryOfIfResident?.(raw.sessionId) : undefined;
     const envelope: EngineEventEnvelope = {
       ...rest,
       ...stamp,
       ...(resync ? { resync: true } : {}),
       ...(!resync && ops?.length ? { ops } : {}),
+      ...(summary ? { storeRev: summary.storeRev, totalCount: summary.totalCount, tailId: summary.tailId } : {}),
       ...(!resync && runtimePatch ? { runtimePatch } : {}),
       ...(!resync && rawDigest ? { digest: rawDigest } : {}),
     };

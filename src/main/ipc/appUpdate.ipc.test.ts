@@ -9,11 +9,25 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { IPC } from '@shared/ipc';
 import { APP_UPDATE_REQUEST_TIMEOUT_MS, AppUpdateService } from '../app/appUpdate';
-import { registerAppUpdateIpc, resolveLatestTagWithNetRequest, type AppUpdateNetRequestFactory } from './appUpdate.ipc';
+import { StarPromptService } from '../app/starPrompt';
+import {
+  registerAppUpdateIpc,
+  registerStarPromptIpc,
+  resolveLatestTagWithNetRequest,
+  type AppUpdateNetRequestFactory,
+} from './appUpdate.ipc';
 
 const captured = vi.hoisted(() => ({
   appEvents: new Map<string, (...args: unknown[]) => unknown>(),
   ipcHandlers: new Map<string, (event: unknown, ...args: unknown[]) => unknown>(),
+  windows: [] as Array<{
+    isDestroyed: () => boolean;
+    isVisible: () => boolean;
+    isMinimized: () => boolean;
+    isFocused: () => boolean;
+    webContents: { id: number; isLoading: () => boolean; isDestroyed: () => boolean; send: ReturnType<typeof vi.fn> };
+  }>,
+  isPackaged: true,
 }));
 
 vi.mock('electron', () => ({
@@ -22,10 +36,12 @@ vi.mock('electron', () => ({
     getAppPath: () => process.cwd(),
     getPath: () => '/tmp',
     getVersion: () => '1.0.2',
-    isPackaged: true,
+    get isPackaged() {
+      return captured.isPackaged;
+    },
     runningUnderARM64Translation: false,
   },
-  BrowserWindow: { getAllWindows: () => [] },
+  BrowserWindow: { getAllWindows: () => captured.windows },
   ipcMain: {
     handle: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => captured.ipcHandlers.set(channel, fn),
     on: vi.fn(),
@@ -57,6 +73,8 @@ afterEach(() => {
   captured.appEvents.get('will-quit')?.({});
   captured.appEvents.clear();
   captured.ipcHandlers.clear();
+  captured.windows = [];
+  captured.isPackaged = true;
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -145,5 +163,136 @@ describe('registerAppUpdateIpc 生命周期与主窗聚焦', () => {
 
     captured.appEvents.get('will-quit')!({});
     expect(dispose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('registerStarPromptIpc 接线与生命周期', () => {
+  it('注册全部 starPrompt IPC 通道（含 claimReveal/confirmReveal 与 quitFlush），并在 will-quit 释放', async () => {
+    const dispose = vi.spyOn(StarPromptService.prototype, 'dispose');
+    const flush = vi.spyOn(StarPromptService.prototype, 'flush');
+    const quitFlushers: Array<() => Promise<void>> = [];
+
+    registerStarPromptIpc({
+      sessions: { list: () => [], metaOf: () => undefined, hasPendingWork: () => false },
+      race: { list: () => [] },
+      cron: { runningCount: () => 0 },
+      registerQuitFlush: (fn: () => Promise<void>) => quitFlushers.push(fn),
+    } as never);
+
+    expect(captured.ipcHandlers.has(IPC.starPromptGet)).toBe(true);
+    expect(captured.ipcHandlers.has(IPC.starPromptClaimReveal)).toBe(true);
+    expect(captured.ipcHandlers.has(IPC.starPromptConfirmReveal)).toBe(true);
+    expect(captured.ipcHandlers.has(IPC.starPromptOpen)).toBe(true);
+    expect(captured.ipcHandlers.has(IPC.starPromptSnooze)).toBe(true);
+    expect(captured.ipcHandlers.has(IPC.starPromptDismiss)).toBe(true);
+    expect(captured.ipcHandlers.has(IPC.starPromptHideCard)).toBe(true);
+
+    const state = (await captured.ipcHandlers.get(IPC.starPromptGet)!({ sender: { id: 7 } })) as {
+      candidateReady: boolean;
+      cardVisible: boolean;
+      status: string;
+      repoUrl: string;
+    };
+    expect(state.candidateReady).toBe(false);
+    expect(state.cardVisible).toBe(false);
+    expect(state.repoUrl).toBe('https://github.com/seeyaSisyphus/cyberslots');
+
+    expect(quitFlushers).toHaveLength(1);
+    await quitFlushers[0]!();
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(flush).toHaveBeenCalledTimes(1);
+  });
+
+  it('isQuiet 覆盖主窗锁定/可见聚焦、sessions.hasPendingWork、xagent（含待确认回传）、race 与 cron；非打包态不落盘', async () => {
+    let busySession = false;
+    let xagentBusy = false;
+    let askReturns = 0;
+    let activeRace = false;
+    let runningCron = 0;
+    let focused = true;
+    let minimized = false;
+    let visible = true;
+    let capturedOptions: { isQuiet: () => boolean; canPrompt: () => boolean; canPersist?: () => boolean } | undefined;
+
+    const protoSpy = vi.spyOn(StarPromptService.prototype, 'getState').mockImplementation(async function (this: unknown) {
+      capturedOptions = (this as { ports: typeof capturedOptions }).ports;
+      return { candidateReady: false, cardVisible: false, status: 'pending', repoUrl: `https://github.com/${REPO}` };
+    });
+
+    captured.windows = [
+      {
+        isDestroyed: () => false,
+        isVisible: () => visible,
+        isMinimized: () => minimized,
+        isFocused: () => focused,
+        webContents: { id: 42, isLoading: () => false, isDestroyed: () => false, send: vi.fn() },
+      },
+      {
+        isDestroyed: () => false,
+        isVisible: () => true,
+        isMinimized: () => false,
+        isFocused: () => true,
+        webContents: { id: 99, isLoading: () => false, isDestroyed: () => false, send: vi.fn() },
+      },
+    ];
+    captured.isPackaged = false;
+
+    registerStarPromptIpc({
+      sessions: {
+        list: () => [{ id: 's1', status: 'idle' }],
+        metaOf: () => undefined,
+        hasPendingWork: () => busySession,
+      },
+      xagent: {
+        hasActiveTasksForParent: () => xagentBusy,
+        hasPendingAutoReturn: () => false,
+        countPendingAskReturns: () => askReturns,
+      },
+      race: { list: () => (activeRace ? [{ stage: 'planning' }] : []) },
+      cron: { runningCount: () => runningCron },
+    } as never);
+
+    await captured.ipcHandlers.get(IPC.starPromptGet)!({ sender: { id: 42 } });
+    // 存活期间辅助弹窗（id=99）不得抢占主窗 primarySenderId
+    await captured.ipcHandlers.get(IPC.starPromptGet)!({ sender: { id: 99 } });
+
+    expect(capturedOptions).toBeDefined();
+    expect(capturedOptions!.canPrompt()).toBe(false);
+    expect(capturedOptions!.canPersist?.()).toBe(false);
+    expect(capturedOptions!.isQuiet()).toBe(true);
+
+    // 若辅助窗抢占成功，主窗失焦时这里会误返回 true
+    focused = false;
+    expect(capturedOptions!.isQuiet()).toBe(false);
+    focused = true;
+
+    minimized = true;
+    expect(capturedOptions!.isQuiet()).toBe(false);
+    minimized = false;
+
+    visible = false;
+    expect(capturedOptions!.isQuiet()).toBe(false);
+    visible = true;
+
+    busySession = true;
+    expect(capturedOptions!.isQuiet()).toBe(false);
+    busySession = false;
+
+    xagentBusy = true;
+    expect(capturedOptions!.isQuiet()).toBe(false);
+    xagentBusy = false;
+
+    askReturns = 1;
+    expect(capturedOptions!.isQuiet()).toBe(false);
+    askReturns = 0;
+
+    activeRace = true;
+    expect(capturedOptions!.isQuiet()).toBe(false);
+    activeRace = false;
+
+    runningCron = 1;
+    expect(capturedOptions!.isQuiet()).toBe(false);
+
+    protoSpy.mockRestore();
   });
 });

@@ -158,7 +158,7 @@ export class OmpBackgroundJobs {
 
   settleBackgroundJobs(opts?: { keepLiveAsyncJobs?: boolean }): void {
     this.host.bgLedger.settleMatching(
-      (key) => !(opts?.keepLiveAsyncJobs && this.bgAsyncTaskIds.has(key)),
+      (key) => !(opts?.keepLiveAsyncJobs && (this.bgAsyncTaskIds.has(key) || this.bgTaskSigs.has(key))),
     );
     this.asyncGen += 1;
   }
@@ -193,6 +193,7 @@ export class OmpBackgroundJobs {
     const taskId = this.subagentTaskId(view);
     if (this.bgTaskSigs.has(taskId)) return;
     this.bgTaskSigs.set(taskId, '{}');
+    this.registerBackgroundJob(taskId, view.title ?? view.id, 'subagent');
     const toolCallId = this.subagentLinkToolCallId(view);
     const detail: NonNullable<BackgroundTaskView['detail']> = {
       ...(view.agentType !== undefined ? { agentType: view.agentType } : {}),
@@ -288,6 +289,7 @@ export class OmpBackgroundJobs {
     if (view.detached !== true) return;
     const taskId = this.subagentTaskId(view);
     if (!this.bgTaskSigs.delete(taskId)) return;
+    this.settleBackgroundJob(taskId, view.title ?? view.id, 'subagent');
     const error = errorTextOf(detail);
     const exitCode = detail ? num(detail.exitCode) : undefined;
     this.host.emitFrame({
@@ -364,6 +366,10 @@ export class OmpBackgroundJobs {
             }),
         transcript: [...view.stream.transcript],
       });
+    }
+    for (const taskId of [...this.bgTaskSigs.keys()]) {
+      this.bgTaskSigs.delete(taskId);
+      this.host.emitFrame({ kind: 'background.task.settled', taskId, status: 'lost', error });
     }
     for (const taskId of [...this.bgAsyncTaskIds]) {
       this.bgAsyncTaskIds.delete(taskId);

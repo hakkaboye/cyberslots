@@ -10,7 +10,7 @@
 
 import { create } from 'zustand';
 
-import { applyOpsTolerant, type MessageOp } from '@shared/messageOps';
+import { applyOpsTolerant, consumeAppliedOpsReport, type MessageOp } from '@shared/messageOps';
 import { sliceRecentTurns } from '@shared/turnSlice';
 import type { UnifiedMessage } from '@shared/types';
 
@@ -705,7 +705,8 @@ export function applyLiveTailOps(
   const nextRaw = applyOpsTolerant(entry.messages, ops as MessageOp[], () => {
     missedAnchor = true;
   });
-  if (missedAnchor) {
+  const report = consumeAppliedOpsReport(nextRaw);
+  if (missedAnchor || (report && report.deferredAppendTextIds.length > 0)) {
     invalidateLiveTail(sessionId);
     return;
   }

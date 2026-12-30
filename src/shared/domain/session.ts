@@ -393,6 +393,8 @@ export interface ToolCallContent {
   diffRef?: SidecarBlobRef;
   /** Unified diff patch text (opencode edit/write metadata; omp hashline/ast_edit). */
   patch?: string;
+  /** 终态大 `patch` 外置到独立 sidecar 文件时的内容寻址引用（数据层零截断，展开按需回读）。 */
+  patchRef?: SidecarBlobRef;
   /** 编辑完成后的行数变更统计（+N / -N 徽章）。 */
   additions?: number;
   deletions?: number;
@@ -407,6 +409,8 @@ export interface ToolCallContent {
    *  份原文 —— 包装层被剥掉不等于信息丢失，需要看「到底怎么执行的」时以它为准。
    *  仅命令类卡（toolKind execute）产出。 */
   command?: string;
+  /** 超大命令行在分页传输中临时延迟外置时的按需引用（经 `session:message-body-get` 无损回读）。 */
+  commandRef?: SidecarBlobRef;
   /** 命令回显已由加载期整理剥离过一次（幂等自证，防止输出首行与命令同名时重复裁剪）。 */
   commandEchoHealed?: true;
   /** 该工具**当前已执行**的时长（引擎自报，claude `tool_progress.elapsed_time_seconds`
@@ -529,6 +533,8 @@ export interface ToolCallContent {
    *  经 `@shared/subagentTranscript` 的 `captureTaskPrompt` 统一捕获 ——
    *  非字面字符串（结构化对象）或空串一律不产出该字段。 */
   taskPrompt?: string;
+  /** 终态大 `taskPrompt` 外置到独立 sidecar 文件时的内容寻址引用（数据层零截断，展开/大窗按需回读）。 */
+  taskPromptRef?: SidecarBlobRef;
   /** 引擎**未下发**任务书时的显式中性占位（只在收卡时仍为空才置位，与 taskPrompt 互斥）：
    *  卡面渲染「引擎未下发任务书」，避免空白被误读成界面丢了内容。 */
   taskPromptMissing?: boolean;
@@ -552,6 +558,8 @@ export interface ToolCallContent {
   images?: string[];
   /** 工具调用入参的序列化文本（MCP 等通用工具的参数快照，用于审计、复现与卡片展开展示）。 */
   input?: string;
+  /** 终态大 `input` 外置到独立 sidecar 文件时的内容寻址引用（数据层零截断，展开按需回读）。 */
+  inputRef?: SidecarBlobRef;
 }
 
 /** 动态工作流的一个子代理成员状态。 */
@@ -625,6 +633,8 @@ export interface WorkflowAgentTranscript {
   entries: SubagentTranscriptEntry[];
   /** 派发任务书原文（首条 user 文本）。 */
   taskPrompt?: string;
+  /** 终态大 `taskPrompt` 外置到独立 sidecar 文件时的内容寻址引用（数据层零截断，展开/大窗按需回读）。 */
+  taskPromptRef?: SidecarBlobRef;
   /** 转录文件不存在（引擎已清理 / 老 run 无此目录）。 */
   missing?: boolean;
   /** 无可读转录目录（回执未带 transcriptDir / agentId 非法）。 */
@@ -959,9 +969,45 @@ export function isRaceResultMessage<T extends { kind: string }>(
   );
 }
 
+/** 外置 `user.selections` 时随消息保留的轻量胶囊头元数据（不含 text/html/recording 大正文），
+ *  保证双端离线/分页/手机投影无需同步读侧车即可原位渲染全部魔法贴胶囊，点击时再按需水合完整快照。 */
+export type SelectionSummary =
+  | {
+      kind: 'code';
+      id: string;
+      fileName: string;
+      path: string;
+      startLine: number;
+      endLine: number;
+      truncated?: boolean;
+    }
+  | {
+      kind: 'terminal';
+      id: string;
+      fileName: string;
+      cwd: string;
+      lineCount: number;
+      truncated?: boolean;
+    }
+  | {
+      kind: 'annotation';
+      id: string;
+      url: string;
+      instruction: string;
+      selector?: string;
+    }
+  | {
+      kind: 'race_artifact';
+      id: string;
+      title: string;
+      raceId: string;
+      artifactKind: RaceArtifactSelection['artifactKind'];
+      roleLabel?: string;
+    };
+
 /** 已纳入既有消息 schema 的顶层字段；新增字段不在此表时才会进入有界未知载荷巡检。 */
 export const UNIFIED_MESSAGE_KNOWN_FIELDS: ReadonlySet<string> = new Set([
-  'id', 'kind', 'turnId', 'createdAt', 'text', 'attachments', 'selections', 'steer', 'sentAsGoal',
+  'id', 'kind', 'turnId', 'createdAt', 'text', 'attachments', 'selections', 'selectionsRef', 'selectionSummaries', 'selectionCount', 'pinLabel', 'bodyRef', 'steer', 'sentAsGoal',
   'xagentDispatch', 'sessionLinks', 'sessionLink', 'webDebugCard', 'raceResult', 'handoff', 'streaming', 'messageId', 'planDoc', 'planImplemented',
   'planExitRequestId', 'continuedAfterStop', 'durationMs', 'toolCallId', 'title', 'toolKind', 'toolName',
   'status', 'content', 'locations', 'reopenedAt', 'entries', 'sessionLevel', 'requestId', 'body',
@@ -984,6 +1030,16 @@ export type UnifiedMessage =
       /** 随这条提问发送的选区引用（气泡里显示为卡片；
        *  发送时已序列化进 prompt，此处仅供 UI 回显）。 */
       selections?: ChatSelection[];
+      /** 超大 `selections` 外置到独立 sidecar 文件时的内容寻址引用（undo/详情点击时无损回读）。 */
+      selectionsRef?: SidecarBlobRef;
+      /** 外置 `selections` 时保留的轻量胶囊头列表（零大文本，供双端即时切分魔法贴并按需点击拉取完整快照）。 */
+      selectionSummaries?: SelectionSummary[];
+      /** 外置 `selections` 的条目计数（不读正文即可渲染魔法贴数量）。 */
+      selectionCount?: number;
+      /** 轻量气泡/目录摘要标签（≤120 字，选区或正文外置时供快速回显）。 */
+      pinLabel?: string;
+      /** 单条超大文本在分页传输中临时延迟外置时的按需引用（经 `session:message-body-get` 无损回读）。 */
+      bodyRef?: SidecarBlobRef;
       createdAt: number;
       steer?: boolean;
       /** 该条提问是作为 Goal 发送的（气泡下方标注 Sent as goal）。 */
@@ -1005,6 +1061,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       text: string;
+      /** 单条超大文本在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       createdAt: number;
       raceResult: RaceResultPayload;
       /** 主进程内部接力同步态（远端投影时剥离，不暴露给手机端）。 */
@@ -1015,6 +1073,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       text: string;
+      /** 单条超大文本在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       streaming: boolean;
       createdAt: number;
       /** 引擎侧 assistant 消息 id（omp message_start/update 的帧顶层 id）。
@@ -1035,6 +1095,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       text: string;
+      /** 单条超大思考正文在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       streaming: boolean;
       createdAt: number;
       durationMs?: number;
@@ -1053,6 +1115,8 @@ export type UnifiedMessage =
       status: ToolCallStatus;
       content?: ToolCallContent;
       locations?: string[];
+      /** 单条超大工具载荷在分页传输中临时延迟外置时的按需引用（覆盖 skillProposals/findings/locations/progress.events/tail 等）。 */
+      bodyRef?: SidecarBlobRef;
       /** 工具执行耗时（首个 upsert → 终态 status；由渲染层定格）。
        *  并发工具按各卡分别计时，会话聚合相加（与 Claude Code 展示口径一致）。 */
       durationMs?: number;
@@ -1065,6 +1129,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       entries: PlanEntry[];
+      /** 超大计划条目列表在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       createdAt: number;
       /** 会话级待办卡（sessionLevel plan.update 落地，turnId=0）：不属于任何
        *  对话回合，不进消息流渲染，只作输入框上方 PlanWidget 的数据源。 */
@@ -1079,6 +1145,8 @@ export type UnifiedMessage =
       /** 富确认正文（plan_review 计划全文 / goal_start objective / 长命令），
        *  卡内滚动展示；缺省 = 纯标题卡。 */
       body?: string;
+      /** 超大正文在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       toolCallId?: string;
       planReview?: boolean;
       /** 后台非阻塞请求：不把会话切为 awaiting，回合结束后仍保持未答。
@@ -1111,6 +1179,8 @@ export type UnifiedMessage =
       question: string;
       /** 问题补充正文（KAP question 的 header/body）。 */
       body?: string;
+      /** 超大正文在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       /** 扩展 UI `input` 的占位提示（Pi）；缺省 = 客户端默认文案。 */
       placeholder?: string;
       /** 扩展 UI `editor` 的预填正文（Pi）；缺省 = 空。 */
@@ -1150,6 +1220,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       message: string;
+      /** 超大错误正文在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       createdAt: number;
       /** 分层诊断信息（来源/错误码/HTTP 状态/脱敏原文摘录）。旧消息与无诊断信息的
        *  错误缺省 —— 卡面据此决定是否渲染徽标、meta 行与「查看原文」入口。
@@ -1173,6 +1245,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       text: string;
+      /** 超大系统正文在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       createdAt: number;
       /** 结构化系统提示（可选）：`text` 是**合成时那一刻**的定型文案，用于旧端/旧
        *  记录的兼容回退；`notice` 承载机器可读的语义，让每个客户端按**自己的 locale**
@@ -1334,6 +1408,12 @@ export interface EngineEventEnvelope {
   /** turn.ended 专属：主进程消息库的对账摘要（count:lastId:totalChars）。
    *  渲染层应用 ops 后比对，不一致即重新水合自愈。 */
   digest?: string;
+  /** 主进程消息库当前修订号（供分页视图基于 rev 对账，不再假设渲染层持有全量数组）。 */
+  storeRev?: number;
+  /** 主进程消息库全量条数（供分页视图感知总长度与尾页偏移）。 */
+  totalCount?: number;
+  /** 主进程消息库最后一条消息 id（供分页尾页校验）。 */
+  tailId?: string | null;
   /** 主进程消息折叠异常降级标记：省略 half-baked ops 并通知端侧触发重新水合 / 失效刷新，
    *  避免单次异常演变为桌面与手机端持久分叉。 */
   resync?: true;

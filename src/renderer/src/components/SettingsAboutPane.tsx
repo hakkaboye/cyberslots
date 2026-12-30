@@ -13,6 +13,7 @@ import {
   ExternalLink,
   RefreshCw,
   RotateCcw,
+  Star,
 } from 'lucide-react';
 
 import { compareVersions, isAppUpdateAvailable, type AppUpdateErrorCode } from '@shared/appUpdate';
@@ -22,6 +23,7 @@ import type { AppRuntimeInfo } from '@shared/ipc';
 import { useT, type MsgKey } from '../i18n';
 import { useAppUpdateStore } from '../store/appUpdateStore';
 import { useChatStore } from '../store/chatStore';
+import { useStarPromptStore } from '../store/starPromptStore';
 import { BrandHero, BrandMark, BrandSpinner } from './brand';
 import { ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { SettingGroup, SettingInfoTip, SettingRow, Toggle } from './SettingRow';
@@ -70,6 +72,7 @@ export function AboutPane(): JSX.Element {
   const [appInfo, setAppInfo] = useState<AppRuntimeInfo | null>(null);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const openStarRepo = useStarPromptStore((s) => s.open);
   // 应用更新：主进程权威状态（App 根 init 已订阅）；本组件只读 + 转发动作。
   const updateState = useAppUpdateStore((s) => s.state);
   const checkForUpdate = useAppUpdateStore((s) => s.check);
@@ -189,15 +192,15 @@ export function AboutPane(): JSX.Element {
                 {copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
                 {copied ? t('aboutCopied') : t('aboutCopyInfo')}
               </button>
-              <a
-                href={appRepoUrl}
-                target="_blank"
-                rel="noreferrer"
+              <button
+                type="button"
+                data-about-star-github
+                onClick={() => void openStarRepo(appRepoUrl)}
                 className="flex items-center gap-1.5 rounded-lg border border-line bg-bg px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
               >
-                <ExternalLink size={13} />
-                GitHub
-              </a>
+                <Star size={13} className="text-accent" />
+                {t('starPromptAboutButton')}
+              </button>
             </div>
           </div>
         </div>

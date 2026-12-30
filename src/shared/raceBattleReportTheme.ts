@@ -328,6 +328,220 @@ export interface BattleQrMatrix {
   data: ArrayLike<number>;
 }
 
+/**
+ * 现代雕塑感香槟金冠军奖杯 + 克制悬浮金粉微粒（纯矢量 SVG，零位图、零文字/无 F1/P1 字样）。
+ * 灵感源自当代赛事奖杯：三条扭转交织的拉丝金属飘带自阶梯底座优雅盘升，
+ * 辅以极淡的柔光氛围晕与少量悬浮星芒，严禁廉价彩虹纸屑或遮挡文字。
+ */
+export function renderSculptedTrophySvg(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  theme: BattleReportThemePalette,
+  uid: () => string,
+  defs: string[],
+): string {
+  const isDark = theme.isDark;
+  const gA = uid();
+  const gB = uid();
+  const gC = uid();
+  const gBase = uid();
+  const gRim = uid();
+  const gAura = uid();
+
+  const auraColor = isDark ? '#F0CE82' : theme.accent;
+  const auraPeak = isDark ? '0.24' : '0.15';
+  const auraMid = isDark ? '0.07' : '0.04';
+
+  defs.push(
+    `<radialGradient id="${gAura}" cx="50%" cy="48%" r="46%">` +
+      `<stop offset="0%" stop-color="${auraColor}" stop-opacity="${auraPeak}"/>` +
+      `<stop offset="50%" stop-color="${auraColor}" stop-opacity="${auraMid}"/>` +
+      `<stop offset="90%" stop-color="${auraColor}" stop-opacity="0"/>` +
+      `<stop offset="100%" stop-color="${auraColor}" stop-opacity="0"/>` +
+      `</radialGradient>`,
+  );
+
+  if (isDark) {
+    defs.push(
+      `<linearGradient id="${gA}" x1="0.1" y1="0" x2="0.9" y2="1">` +
+        `<stop offset="0%" stop-color="#FFF2CC"/>` +
+        `<stop offset="30%" stop-color="#E7C274"/>` +
+        `<stop offset="68%" stop-color="#AE8032"/>` +
+        `<stop offset="100%" stop-color="#6F4D17"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gB}" x1="0.85" y1="0.05" x2="0.15" y2="0.95">` +
+        `<stop offset="0%" stop-color="#FFE7A8"/>` +
+        `<stop offset="40%" stop-color="#C99742"/>` +
+        `<stop offset="82%" stop-color="#8A611E"/>` +
+        `<stop offset="100%" stop-color="#4B340E"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gC}" x1="0" y1="0" x2="1" y2="0.8">` +
+        `<stop offset="0%" stop-color="#8B6320"/>` +
+        `<stop offset="50%" stop-color="#F6DC9B"/>` +
+        `<stop offset="100%" stop-color="#9B6F28"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gBase}" x1="0" y1="0" x2="1" y2="1">` +
+        `<stop offset="0%" stop-color="#3C3221"/>` +
+        `<stop offset="55%" stop-color="#1E1A13"/>` +
+        `<stop offset="100%" stop-color="#110F0B"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gRim}" x1="0" y1="0" x2="1" y2="0">` +
+        `<stop offset="0%" stop-color="#9A702A"/>` +
+        `<stop offset="45%" stop-color="#FFF4CF"/>` +
+        `<stop offset="100%" stop-color="#8B621F"/>` +
+        `</linearGradient>`,
+    );
+  } else if (theme.id === 'pure-studio') {
+    defs.push(
+      `<linearGradient id="${gA}" x1="0.1" y1="0" x2="0.9" y2="1">` +
+        `<stop offset="0%" stop-color="#F1CF82"/>` +
+        `<stop offset="38%" stop-color="#CA9639"/>` +
+        `<stop offset="78%" stop-color="#996B1E"/>` +
+        `<stop offset="100%" stop-color="#6F4A12"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gB}" x1="0.85" y1="0.05" x2="0.15" y2="0.95">` +
+        `<stop offset="0%" stop-color="#DFB864"/>` +
+        `<stop offset="48%" stop-color="#B17F2B"/>` +
+        `<stop offset="100%" stop-color="#6E4912"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gC}" x1="0" y1="0" x2="1" y2="0.8">` +
+        `<stop offset="0%" stop-color="#95671B"/>` +
+        `<stop offset="50%" stop-color="#F0D08A"/>` +
+        `<stop offset="100%" stop-color="#8D6119"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gBase}" x1="0" y1="0" x2="1" y2="1">` +
+        `<stop offset="0%" stop-color="#3B3A40"/>` +
+        `<stop offset="60%" stop-color="#26262B"/>` +
+        `<stop offset="100%" stop-color="#19191D"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gRim}" x1="0" y1="0" x2="1" y2="0">` +
+        `<stop offset="0%" stop-color="#A57727"/>` +
+        `<stop offset="48%" stop-color="#F5DC9B"/>` +
+        `<stop offset="100%" stop-color="#8F631B"/>` +
+        `</linearGradient>`,
+    );
+  } else {
+    defs.push(
+      `<linearGradient id="${gA}" x1="0.1" y1="0" x2="0.9" y2="1">` +
+        `<stop offset="0%" stop-color="#ECD08C"/>` +
+        `<stop offset="36%" stop-color="#C8953A"/>` +
+        `<stop offset="74%" stop-color="#9B6C1E"/>` +
+        `<stop offset="100%" stop-color="#6D4911"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gB}" x1="0.85" y1="0.05" x2="0.15" y2="0.95">` +
+        `<stop offset="0%" stop-color="#DEB662"/>` +
+        `<stop offset="48%" stop-color="#AF7C29"/>` +
+        `<stop offset="100%" stop-color="#6C4811"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gC}" x1="0" y1="0" x2="1" y2="0.8">` +
+        `<stop offset="0%" stop-color="#91641B"/>` +
+        `<stop offset="50%" stop-color="#F3D691"/>` +
+        `<stop offset="100%" stop-color="#895E19"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gBase}" x1="0" y1="0" x2="1" y2="1">` +
+        `<stop offset="0%" stop-color="#4A3C26"/>` +
+        `<stop offset="60%" stop-color="#2E2416"/>` +
+        `<stop offset="100%" stop-color="#1E170E"/>` +
+        `</linearGradient>`,
+      `<linearGradient id="${gRim}" x1="0" y1="0" x2="1" y2="0">` +
+        `<stop offset="0%" stop-color="#A17425"/>` +
+        `<stop offset="48%" stop-color="#F4DA97"/>` +
+        `<stop offset="100%" stop-color="#885E18"/>` +
+        `</linearGradient>`,
+    );
+  }
+
+  const dustBright = isDark ? '#FFF2C6' : '#CC9938';
+  const dustMid = isDark ? '#E7C274' : '#B48228';
+  const dustSoft = isDark ? '#C79B48' : '#D5AA56';
+
+  const glint = (gx: number, gy: number, r: number, op: number, col: string): string =>
+    `<path d="M${gx} ${gy - r} Q${gx} ${gy} ${gx + r} ${gy} Q${gx} ${gy} ${gx} ${gy + r} Q${gx} ${gy} ${gx - r} ${gy} Q${gx} ${gy} ${gx} ${gy - r}Z" fill="${col}" opacity="${op}"/>`;
+
+  const dustDots: ReadonlyArray<[number, number, number, number, string]> = [
+    [28, 36, 1.0, 0.26, dustSoft],
+    [40, 22, 1.35, 0.44, dustBright],
+    [52, 46, 0.85, 0.34, dustMid],
+    [60, 14, 1.15, 0.50, dustBright],
+    [74, 9, 0.8, 0.34, dustMid],
+    [90, 6, 1.2, 0.42, dustBright],
+    [108, 12, 0.95, 0.48, dustMid],
+    [124, 21, 1.45, 0.56, dustBright],
+    [136, 15, 0.85, 0.32, dustSoft],
+    [144, 32, 1.15, 0.44, dustMid],
+    [152, 46, 0.8, 0.26, dustSoft],
+    [34, 62, 1.05, 0.28, dustMid],
+    [44, 84, 0.8, 0.22, dustSoft],
+    [130, 52, 1.2, 0.48, dustBright],
+    [140, 72, 0.9, 0.30, dustMid],
+    [126, 94, 1.0, 0.28, dustSoft],
+    [24, 52, 0.7, 0.20, dustSoft],
+    [66, 26, 0.75, 0.38, dustBright],
+    [114, 28, 0.85, 0.44, dustBright],
+    [98, 18, 0.7, 0.32, dustMid],
+    [48, 108, 0.8, 0.20, dustSoft],
+    [138, 108, 0.75, 0.22, dustSoft],
+  ];
+
+  const foilFlecks: ReadonlyArray<[number, number, number, number, number, number, string]> = [
+    [44, 34, 3.4, 1.05, -28, 0.44, dustBright],
+    [128, 35, 3.8, 1.1, 24, 0.50, dustBright],
+    [142, 52, 2.8, 0.95, -38, 0.34, dustMid],
+    [34, 48, 2.6, 0.9, 32, 0.30, dustMid],
+    [116, 16, 3.0, 0.95, -16, 0.38, dustBright],
+    [60, 38, 2.5, 0.85, 40, 0.32, dustMid],
+  ];
+
+  const inner: string[] = [
+    // Seamless spotlight aura (oversized rect so zero ellipse boundary is ever visible)
+    `<rect x="-24" y="-24" width="208" height="196" fill="url(#${gAura})"/>`,
+    // Floor contact shadow under plinth
+    `<ellipse cx="86" cy="144" rx="42" ry="5" fill="${isDark ? '#000000' : '#4A3B23'}" opacity="${isDark ? '0.52' : '0.16'}"/>`,
+  ];
+
+  for (const [cx, cy, r, op, col] of dustDots) {
+    inner.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}" opacity="${op}"/>`);
+  }
+  for (const [fx, fy, fw, fh, rot, op, col] of foilFlecks) {
+    inner.push(
+      `<rect x="${fx}" y="${fy}" width="${fw}" height="${fh}" rx="0.5" fill="${col}" opacity="${op}" transform="rotate(${rot} ${fx} ${fy})"/>`,
+    );
+  }
+  inner.push(
+    glint(50, 26, 4.4, isDark ? 0.84 : 0.70, dustBright),
+    glint(123, 25, 5.2, isDark ? 0.90 : 0.78, dustBright),
+    glint(138, 58, 3.4, isDark ? 0.62 : 0.50, dustMid),
+    glint(38, 72, 3.0, isDark ? 0.50 : 0.42, dustMid),
+  );
+
+  // --- Sculptural Contemporary Twisted Trophy (elongated F1-sculpture silhouette, ZERO text!) ---
+  inner.push(
+    // Rear shadow S-curve ribbon wrapping from back left to inner chalice hollow
+    `<path d="M80 116 C75 94 64 76 62 51 C60 32 70 16 84 12 C74 25 71 42 79 60 C87 77 95 95 93 116 Z" fill="url(#${gB})"/>`,
+    // Right rear sculptural wrap ribbon creating deep interior champagne cavity
+    `<path d="M84 116 C87 95 94 79 102 62 C111 43 107 23 95 13 C113 18 121 38 113 61 C106 81 94 97 92 116 Z" fill="url(#${gC})"/>`,
+    // Primary foreground sweeping diagonal champagne ribbon (cinched waist -> flared sculpted crown)
+    `<path d="M77 116 C76 92 80 73 91 54 C100 38 104 22 97 10 C106 18 108 35 101 52 C92 73 84 93 84 116 Z" fill="url(#${gA})"/>`,
+    // Left foreground sweeping helix wing hugging the crown
+    `<path d="M89 116 C85 95 72 78 63 59 C54 40 57 22 71 14 C65 26 67 42 76 58 C86 76 95 95 96 116 Z" fill="url(#${gA})"/>`,
+    // Soft metallic specular rim highlights along twisted facets
+    `<path d="M68 18 C62 29 63 45 72 62 C80 78 88 94 91 110" fill="none" stroke="#FFF8DF" stroke-width="1.25" opacity="${isDark ? '0.72' : '0.62'}" stroke-linecap="round"/>`,
+    `<path d="M98 14 C104 25 102 41 94 58 C86 75 81 92 81 109" fill="none" stroke="#FFF6D6" stroke-width="1.1" opacity="${isDark ? '0.62' : '0.52'}" stroke-linecap="round"/>`,
+    `<path d="M108 24 C115 37 113 53 105 71 C98 86 92 98 90 110" fill="none" stroke="#FFEBB3" stroke-width="0.9" opacity="${isDark ? '0.45' : '0.38'}" stroke-linecap="round"/>`,
+    // Thin chamfered collar ring seating sculpture into plinth
+    `<rect x="70" y="114.5" width="32" height="3.8" rx="1.9" fill="url(#${gRim})"/>`,
+    // Sleek stepped dark/walnut sculptural pedestal (zero text, clean subtle diamond glint)
+    `<path d="M62 118.5 L110 118.5 L115 124 L57 124 Z" fill="url(#${gRim})" opacity="0.92"/>`,
+    `<rect x="52" y="124" width="68" height="18" rx="3" fill="url(#${gBase})" stroke="url(#${gRim})" stroke-width="0.9"/>`,
+    `<rect x="74" y="130" width="24" height="5" rx="1.4" fill="url(#${gRim})" opacity="0.86"/>`,
+    glint(86, 132.5, 1.9, 0.78, isDark ? '#1E160A' : '#231A0C'),
+  );
+
+  return `<svg x="${x}" y="${y}" width="${width}" height="${height}" viewBox="0 0 160 152" overflow="visible">${inner.join('')}</svg>`;
+}
+
 /** 渲染纯矢量二维码方块矩阵（含 ISO 标准 ≥4 模块浅色静区，无外部图片依赖，永不模糊）。 */
 export function renderQrMatrixSvg(
   qr: BattleQrMatrix,

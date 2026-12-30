@@ -414,6 +414,18 @@
       },
       "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "RaceRepairRoundStepper",
+      "shared": "src/shared-ui/components/RaceRepairRoundStepper.tsx",
+      "desktop": "src/renderer/src/components/race/RaceRepairRoundStepper.tsx",
+      "mobile": "mobile/src/components/RaceRepairRoundStepper.tsx",
+      "exports": ["RaceRepairRoundStepper"],
+      "adapter": {
+        "mobile": "memo 适配器：仅固定 variant=touch；桌面为纯 re-export"
+      },
+      "wrapperBudget": { "lines": 24, "statements": 3, "tokens": 120 },
+      "copyRunTokens": 40
     }
   ]
 }

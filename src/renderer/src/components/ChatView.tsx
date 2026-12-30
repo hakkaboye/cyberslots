@@ -52,6 +52,7 @@ import type { WebViewState } from '@shared/webBrowser';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { rlog } from '../log/logger';
+import { noteSearchHighlightEnd, noteSearchHighlightStart } from '../log/searchNavPerf';
 import { activeFirstRoots, sessionWorkspaceRoots, worktreeDisplayRoot } from '../workspaceContext';
 import { formatShortcutText, inCodeMirror } from '../shortcuts';
 import Composer from './Composer';
@@ -307,19 +308,51 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 新会话内容后才执行，读到的 scrollTop/scrollHeight 是新会话的垃圾值）。
   // 冻结进入会话时刻的 restoreRatio 快照（与 useStickToBottom:501 严格同口径）：
   // 防止会话中途上滚写回 wasAtBottom=false 后翻转触发全量同步挂载风暴与 QuestionPin 落点偏移。
-  const hasRestoreRatio = useMemo(() => chatViewScrollCache.restoreRatio(sessionId) != null, [sessionId]);
+  // 若携带搜索高亮进入目标会话，搜索锚点窗口优先于旧比例恢复。
+  const searchHighlight = useChatStore((s) => s.searchHighlight);
+  const initialRestoreAnchor = useMemo(
+    () =>
+      useChatStore.getState().searchHighlight?.sessionId === sessionId && useChatStore.getState().searchHighlight?.messageId
+        ? null
+        : chatViewScrollCache.restoreAnchor(sessionId),
+    [sessionId],
+  );
+  const hasRestoreRatio = useMemo(
+    () =>
+      initialRestoreAnchor == null &&
+      !(useChatStore.getState().searchHighlight?.sessionId === sessionId && useChatStore.getState().searchHighlight?.messageId) &&
+      chatViewScrollCache.restoreRatio(sessionId) != null,
+    [sessionId, initialRestoreAnchor],
+  );
   const stick = useStickToBottom(messages, sessionId, {
-    restoreRatio: () => chatViewScrollCache.restoreRatio(sessionId),
+    restoreAnchor: () => {
+      const sh = useChatStore.getState().searchHighlight;
+      if (sh?.sessionId === sessionId && sh.messageId) return null;
+      return chatViewScrollCache.restoreAnchor(sessionId);
+    },
+    restoreRatio: () => {
+      const sh = useChatStore.getState().searchHighlight;
+      if (sh?.sessionId === sessionId && sh.messageId) return null;
+      return chatViewScrollCache.restoreRatio(sessionId);
+    },
     onPersist: (el, atBottom) => chatViewScrollCache.save(sessionId, el, atBottom),
   });
   const { scrollRef } = stick;
+
+  // 搜索高亮到达或带高亮切入会话时，在提交后 useLayoutEffect 同步打断贴底守卫，
+  // 防止 useStickToBottom([resetKey]) 把 scrollTop 推入 4800px 底部占位块引发后续 rAF 补挂风暴。
+  useLayoutEffect(() => {
+    if (searchHighlight?.sessionId === sessionId && searchHighlight.messageId) {
+      stick.interrupt();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchHighlight, sessionId]);
 
   // 搜索高亮定位 — searchHighlight 是一次性信号：滚动到目标消息并闪烁后
   // 必须清掉。否则信号残留 → 用户切到别的会话再切回时旧锚点重放「跳闪」，
   // 并被切会话的贴底 guard 拽回底部（表现：闪一下又跳回底部）。
   // 信号属于别的会话（用户已切走）→ 直接丢弃；
   // 目标消息未渲染（水合中）→ 退避重试（总窗口约 3s）后放弃并清信号。
-  const searchHighlight = useChatStore((s) => s.searchHighlight);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const flashTimersRef = useRef(new Map<HTMLElement, ReturnType<typeof setTimeout>>());
   useEffect(
@@ -343,7 +376,11 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     if (!searchHighlight.messageId) return;
     clearTimeout(settleTimerRef.current);
     settleTimerRef.current = undefined;
-    const { messageId } = searchHighlight;
+    const { messageId, nonce } = searchHighlight;
+    const highlightStartedAt = noteSearchHighlightStart({ sessionId, messageId, nonce });
+    let finished = false;
+    // 提前解除切会话钉底守卫与待定比例恢复，防 200ms 定位窗口内把视图拽离搜索锚点窗口。
+    stick.interrupt();
     // 水合可能分帧完成：找不到目标节点时按梯度退避重试；折叠组自动展开与水合退避各记独立预算，
     // 避免长水合耗尽延迟预算后误闪外层折叠容器。
     const delays = [200, 300, 500, 800, 1200];
@@ -385,14 +422,32 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           timer = setTimeout(tryScroll, delays[++attempt]!);
         } else {
           // 超窗未找到 — 清信号避免残留。
+          finished = true;
+          noteSearchHighlightEnd({
+            sessionId,
+            messageId,
+            nonce,
+            startedAt: highlightStartedAt,
+            outcome: 'timeout',
+            attempts: attempt + 1,
+            groupExpandAttempts,
+          });
           useChatStore.setState({ searchHighlight: null });
         }
         return;
       }
       // 刻意离开底部并先置粘性打断（契约 856）：阻止会话切换 guard 与在途推流把视图拽回底部。
       stick.interrupt();
+      const rootRect = root?.getBoundingClientRect();
       const beforeRect = el.getBoundingClientRect();
-      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      // 跨渐进占位块的远距搜索跳定位必须瞬时落位，防止异步 smooth 滚动尚未离开 4800px 占位时
+      // 清空 searchHighlight 解锁 directIo 32 项/帧前插风暴把目标推离视口。
+      const farPlaceholderJump =
+        Boolean(root?.querySelector('[data-progressive-placeholder]')) &&
+        rootRect != null &&
+        rootRect.height > 0 &&
+        (beforeRect.bottom < rootRect.top - rootRect.height || beforeRect.top > rootRect.bottom + rootRect.height);
+      el.scrollIntoView({ block: 'center', behavior: farPlaceholderJump ? 'instant' : 'smooth' });
       if (el.closest('[data-worked-group], [data-tool-group], [data-snapshot-group]')) {
         // 用组件级 ref 持住二段对齐定时器：下方清 searchHighlight 会立即触发本 effect cleanup，
         // 若挂在局部变量并随 cleanup clearTimeout，240ms 的折叠展开后补齐会被瞬间取消而失效。
@@ -415,11 +470,32 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           el.classList.remove('search-flash');
         }, 2000),
       );
+      finished = true;
+      noteSearchHighlightEnd({
+        sessionId,
+        messageId,
+        nonce,
+        startedAt: highlightStartedAt,
+        outcome: 'located',
+        attempts: attempt + 1,
+        groupExpandAttempts,
+      });
       useChatStore.setState({ searchHighlight: null }); // 消费即清
     };
     timer = setTimeout(tryScroll, delays[0]!);
     return () => {
       clearTimeout(timer);
+      if (!finished) {
+        noteSearchHighlightEnd({
+          sessionId,
+          messageId,
+          nonce,
+          startedAt: highlightStartedAt,
+          outcome: 'aborted',
+          attempts: attempt,
+          groupExpandAttempts,
+        });
+      }
     };
     // stick.interrupt 每次渲染都是新闭包，但它只读 ref、无捕获状态，不入依赖安全
     // （入依赖会让 effect 每次渲染重跑、把退避重试链打断）。
@@ -1053,6 +1129,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               sessionId={sessionId}
               messages={messages}
               hasRestoreRatio={hasRestoreRatio}
+              restoreAnchorId={initialRestoreAnchor?.anchorId}
               stick={stick}
               showList={hydrated || messages.length > 0}
               allowTurnChanges={meta?.chatMode === 'work' && Boolean(meta?.cwd) && !meta?.sidechat && !meta?.raceId}

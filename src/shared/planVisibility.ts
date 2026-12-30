@@ -50,20 +50,16 @@ export function planDismissKey(plan: { entries: readonly PlanEntryLike[] }, curr
   return `${planSignature(plan)}@${currentTurnId}`;
 }
 
-/**
- * 返回当前应展示的待办 plan；不应展示时返回 null。规则：
- * - 无 plan / 空清单 → 隐藏。
- * - 全部完成且回合已结束（非运行态）→ 隐藏。
- * - 全部完成的「旧回合」清单（已有更大 turnId 的消息）→ 新回合起跑后也不再
- *   复活；待办真更新时会以新 turnId 生成最新 plan，自然重新出现。
- * - 手动关闭（dismissed === 关闭键：签名@回合）→ 同回合保持隐藏，直至
- *   待办出现任何变化（增删改条目 / 状态翻转）或新回合起跑后重新弹出。
- */
-export function resolveVisiblePlan<M extends TurnMessageLike>(
-  messages: M[],
-  running: boolean,
-  dismissed: string | undefined,
-): Extract<M, { kind: 'plan' }> | null {
+/** 轻量待办投影快照：只存「最后一条 plan」与「最新真实回合号」，避免消费方在无 plan 的大历史会话上每次倒扫全史。 */
+export interface PlanVisibilitySnapshot<M extends TurnMessageLike> {
+  readonly latestPlan: Extract<M, { kind: 'plan' }> | null;
+  readonly currentTurnId: number;
+}
+
+/** 尾扫一次提取轻量待办投影快照（唯一算法真源）。 */
+export function computePlanVisibilitySnapshot<M extends TurnMessageLike>(
+  messages: readonly M[],
+): PlanVisibilitySnapshot<M> {
   let plan: PlanMessageLike | undefined;
   let currentTurnId = 0;
   // 尾扫一次同时取「最后一条 plan」与「最新真实回合号」（乐观 user 气泡 turnId=-1 不计）。
@@ -74,9 +70,46 @@ export function resolveVisiblePlan<M extends TurnMessageLike>(
     if (!plan && m.kind === 'plan') plan = m as unknown as PlanMessageLike;
     if (plan && currentTurnId > 0) break;
   }
-  if (!plan || plan.entries.length === 0) return null;
+  return {
+    latestPlan: (plan as unknown as Extract<M, { kind: 'plan' }>) ?? null,
+    currentTurnId,
+  };
+}
+
+/** 基于轻量投影快照判定当前应展示的待办 plan（O(entries)，零历史数组扫描）。 */
+export function resolveVisiblePlanFromSnapshot<M extends TurnMessageLike>(
+  snapshot: PlanVisibilitySnapshot<M>,
+  running: boolean,
+  dismissed: string | undefined,
+): Extract<M, { kind: 'plan' }> | null {
+  const plan = snapshot.latestPlan as unknown as (PlanMessageLike & { bodyRef?: { kind?: unknown } }) | null;
+  const currentTurnId = snapshot.currentTurnId;
+  if (!plan) return null;
+  const isDeferred = plan.bodyRef?.kind === 'sidecar-blob';
+  if (plan.entries.length === 0) {
+    if (!isDeferred) return null;
+    if (dismissed === planDismissKey(plan, currentTurnId)) return null;
+    return plan as unknown as Extract<M, { kind: 'plan' }>;
+  }
   const done = plan.entries.filter((e) => e.status === 'completed').length;
   if (done === plan.entries.length && (!running || plan.turnId < currentTurnId)) return null;
   if (dismissed === planDismissKey(plan, currentTurnId)) return null;
   return plan as unknown as Extract<M, { kind: 'plan' }>;
+}
+
+/**
+ * 返回当前应展示的待办 plan；不应展示时返回 null。规则：
+ * - 无 plan / 空清单 → 隐藏。
+ * - 全部完成且回合已结束（非运行态）→ 隐藏。
+ * - 全部完成的「旧回合」清单（已有更大 turnId 的消息）→ 新回合起跑后也不再
+ *   复活；待办真更新时会以新 turnId 生成最新 plan，自然重新出现。
+ * - 手动关闭（dismissed === 关闭键：签名@回合）→ 同回合保持隐藏，直至
+ *   待办出现任何变化（增删改条目 / 状态翻转）或新回合起跑后重新弹出。
+ */
+export function resolveVisiblePlan<M extends TurnMessageLike>(
+  messages: readonly M[],
+  running: boolean,
+  dismissed: string | undefined,
+): Extract<M, { kind: 'plan' }> | null {
+  return resolveVisiblePlanFromSnapshot(computePlanVisibilitySnapshot(messages), running, dismissed);
 }

@@ -54,6 +54,7 @@ import {
   setEventFilterAck,
   setEventFilterRejected,
 } from './fixtures/rpcSamples';
+import { log } from '../../log/logger';
 import { OmpTransport } from './rpcTransport';
 
 type Json = Record<string, unknown>;
@@ -88,7 +89,7 @@ interface Harness {
   setResponder(fn: (frame: Json) => Json | undefined): void;
 }
 
-function makeHarness(): Harness {
+function makeHarness(opts?: { sessionId?: string }): Harness {
   const written: Json[] = [];
   let responder: (frame: Json) => Json | undefined = (frame) => {
     const id = String(frame.id ?? '');
@@ -129,6 +130,7 @@ function makeHarness(): Harness {
     args: ['--mode', 'rpc-ui'],
     cwd: '.',
     env: {},
+    ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
     onFrame,
     onExit,
   });
@@ -370,5 +372,76 @@ describe('OmpTransport 超大进度帧背压', () => {
     h.feed({ type: 'tool_execution_update', toolCallId: 'call_3', partialResult: { content: [] } });
     expect(h.onFrame).toHaveBeenCalledTimes(1);
     await h.transport.dispose();
+  });
+
+  it('首片即判弃超大 tool_execution_update：后续分片跳过 base64 解码与 3MB 缓冲拼接，日志带 sessionId/via/reason', async () => {
+    audit.calls.length = 0;
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const h = makeHarness({ sessionId: 'sess-omp-backpressure' });
+    try {
+      await handshake(h);
+      const raw = Buffer.from(JSON.stringify(oversizedFrame('tool_execution_update')), 'utf8');
+      const chunks = splitChunks(raw, raw.byteLength, 'rpc-drop-1');
+      expect(chunks.length).toBeGreaterThanOrEqual(4);
+      // 故意把后续分片载荷改成非法 base64：若首片已正确开启 dropProgress，后续分片只验序号不解码，绝不报 invalid-rpc-chunk-payload。
+      h.feed(chunks[0]!);
+      for (let i = 1; i < chunks.length; i += 1) {
+        h.feed({ ...chunks[i]!, data: '!!!!' });
+      }
+      expect(h.onFrame).not.toHaveBeenCalled();
+      expect(audit.calls.map((c) => c.detail)).not.toContain('invalid-rpc-chunk-payload');
+      expect(warnSpy).toHaveBeenCalledWith(
+        'engine.omp',
+        'oversized tool progress frame dropped (backpressure)',
+        expect.objectContaining({
+          sessionId: 'sess-omp-backpressure',
+          reason: 'oversized',
+          via: 'chunk',
+          droppedTotal: 1,
+        }),
+      );
+
+      // 丢弃完所有分片后 assembly 已复位，紧随其后的终态分片帧照常交付。
+      await feedChunked(h, oversizedFrame('tool_execution_end'));
+      expect(h.onFrame).toHaveBeenCalledTimes(1);
+      expect(h.onFrame.mock.calls[0]![0]).toMatchObject({ type: 'tool_execution_end' });
+    } finally {
+      warnSpy.mockRestore();
+      await h.transport.dispose();
+    }
+  });
+
+  it('>=128KiB 且 <1MiB 的高频 tool_execution_update 250ms 内节流丢弃（tool_execution_end 永不节流）', async () => {
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    const h = makeHarness({ sessionId: 'sess-omp-throttle' });
+    try {
+      await handshake(h);
+      const mediumUpdate: Json = {
+        type: 'tool_execution_update',
+        toolCallId: 'call_med',
+        partialResult: { content: [{ type: 'text', text: 'x'.repeat(160_000) }] },
+      };
+      // 第一帧放行，紧邻的第二帧命中 250ms 节流丢弃。
+      h.feed(mediumUpdate);
+      h.feed(mediumUpdate);
+      expect(h.onFrame).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        'engine.omp',
+        'oversized tool progress frame dropped (backpressure)',
+        expect.objectContaining({
+          sessionId: 'sess-omp-throttle',
+          reason: 'throttled',
+          via: 'line',
+        }),
+      );
+
+      // 同尺寸 tool_execution_end 绝不受节流影响。
+      h.feed({ ...mediumUpdate, type: 'tool_execution_end' });
+      expect(h.onFrame).toHaveBeenCalledTimes(2);
+      expect(h.onFrame.mock.calls[1]![0]).toMatchObject({ type: 'tool_execution_end', toolCallId: 'call_med' });
+    } finally {
+      warnSpy.mockRestore();
+      await h.transport.dispose();
+    }
   });
 });

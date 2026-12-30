@@ -140,7 +140,10 @@ describe('changesList 与 diff 缓存调用次数天花板（wireEfficiency 式�
 
     const normalAD = deferred<SessionChangeEntry[]>();
     const freshAD = deferred<SessionChangeEntry[]>();
+    const safety1AD = deferred<SessionChangeEntry[]>();
+    const safety2AD = deferred<SessionChangeEntry[]>();
     const normalBD = deferred<SessionChangeEntry[]>();
+    const classifySnapshotFreshFlags: Array<boolean | undefined> = [];
 
     let listMergedCallsA = 0;
     let listMergedCallsB = 0;
@@ -152,16 +155,20 @@ describe('changesList 与 diff 缓存调用次数天花板（wireEfficiency 式�
         }
         listMergedCallsA += 1;
         listMergedFreshFlags.push(opts?.fresh);
-        return listMergedCallsA === 1 ? normalAD.promise : freshAD.promise;
+        if (listMergedCallsA === 1) return normalAD.promise;
+        if (listMergedCallsA === 2) return freshAD.promise;
+        if (listMergedCallsA === 3) return safety1AD.promise;
+        return safety2AD.promise;
       },
     );
     const classifySessionChanges = vi.fn(
       async (
         _entries: readonly SessionChangeEntry[],
         _roots: readonly string[],
-        opts?: { fresh?: boolean },
+        opts?: { fresh?: boolean; snapshotFresh?: boolean },
       ) => {
         classifyFreshFlags.push(opts?.fresh);
+        classifySnapshotFreshFlags.push(opts?.snapshotFresh);
         return new Map<string, SessionChangeEntry['gitState']>();
       },
     );
@@ -199,11 +206,11 @@ describe('changesList 与 diff 缓存调用次数天花板（wireEfficiency 式�
     ];
     expect(listMergedCallsA).toBe(CHANGE_CEILINGS.concurrentNormalBurst);
 
-    // 3) sA 再来 3 个并发 fresh:true + 2 个 trailing normal -> 取代旧 normal，只再启动 1 次 fresh
+    // 3) sA 再来 3 个并发 revalidate + 2 个 trailing normal -> 取代旧 normal，只再启动 1 次 fresh（单飞合并防踩踏）
     const freshBurst = [
-      coord.changesList('sA', { fresh: true }),
-      coord.changesList('sA', { fresh: true }),
-      coord.changesList('sA', { fresh: true }),
+      coord.changesList('sA', { mode: 'revalidate' }),
+      coord.changesList('sA', { mode: 'revalidate' }),
+      coord.changesList('sA', { mode: 'revalidate' }),
       coord.changesList('sA'),
       coord.changesList('sA'),
     ];
@@ -213,25 +220,36 @@ describe('changesList 与 diff 缓存调用次数天花板（wireEfficiency 式�
     // clearDiffCachesForSession 已在 prepareFresh 完成单次清理，listMerged 不再二次 fresh 清缓存
     expect(listMergedFreshFlags).toEqual([undefined, undefined]);
 
+    // 4) fail-closed 安全闸对照：两次 safetyGate（含旧 fresh:true）绝不互相复用在飞 Promise，各自启动独立探测
+    const safety1 = coord.changesList('sA', { mode: 'safetyGate' });
+    const safety2 = coord.changesList('sA', { fresh: true });
+    expect(safety2).not.toBe(safety1);
+    expect(listMergedCallsA).toBe(CHANGE_CEILINGS.normalSupersededByFreshBurst + 2);
+
     // sB 仍命中最初的单飞飞行，未因 sA fresh 被踩踏重启
     const pB3 = coord.changesList('sB');
     expect(listMergedCallsB - CHANGE_CEILINGS.concurrentNormalBurst).toBe(
       CHANGE_CEILINGS.unrelatedSessionFlightsSpawned,
     );
 
-    // 旧 normal 迟到结算不影响 fresh 结果
+    // 旧 normal 迟到结算不影响 fresh / safetyGate 结果
     normalAD.resolve([entryA1]);
     freshAD.resolve([entryA2]);
+    safety1AD.resolve([entryA2]);
+    safety2AD.resolve([entryA2]);
     normalBD.resolve([entryB]);
 
     const normalRes = await Promise.all(normalBurst);
     const freshRes = await Promise.all(freshBurst);
+    const safetyRes = await Promise.all([safety1, safety2]);
     const bRes = await Promise.all([pB1, pB2, pB3]);
 
     expect(normalRes.every((r) => r[0]?.path === entryA1.path)).toBe(true);
     expect(freshRes.every((r) => r[0]?.path === entryA2.path)).toBe(true);
+    expect(safetyRes.every((r) => r[0]?.path === entryA2.path)).toBe(true);
     expect(bRes.every((r) => r[0]?.path === entryB.path)).toBe(true);
-    // classifySessionChanges 对 fresh 飞行透传 fresh:true，对 normal 不传
-    expect(classifyFreshFlags.filter(Boolean)).toHaveLength(1);
+    // classifySessionChanges：仅两次 safetyGate 透传 fresh:true，revalidate 透传 snapshotFresh:true（不触发双 HEAD 探测）
+    expect(classifyFreshFlags.filter(Boolean)).toHaveLength(2);
+    expect(classifySnapshotFreshFlags.filter(Boolean)).toHaveLength(1);
   });
 });

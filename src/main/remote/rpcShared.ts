@@ -41,6 +41,8 @@ import type { WebPushService } from './webPushService';
 import { planRemoteAttachments, saveRemoteAttachments, type AttachmentIngestLimits } from './attachmentStore';
 import { resolveSessionReadFs } from './remoteFs';
 import { toRemoteMessageBody } from './settingsProjection';
+import { defaultColdReadScheduler } from './coldReadScheduler';
+import { readMessageStampForRemote } from './sessionRuntimeMirror';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { TerminalService } from '../terminal/TerminalService';
 import { REMOTE_TERMINAL_PREFIX } from '../terminal/terminalAgentTypes';
@@ -295,13 +297,133 @@ export function msgLang(deps: RpcDeps): 'zh' | 'en' {
   return deps.settings.get().language === 'en' ? 'en' : 'zh';
 }
 
-/** 按 id 取单条 tool_call 的全文正文（两个 RPC 共用；守卫由调用方各自把关）。 */
-export function messageBodyOf(deps: RpcDeps, sessionId: string, messageIdRaw: unknown): RemoteMessageBody {
+/** 异步非驻留冷读会话完整消息（受 `defaultColdReadScheduler` 双优先级并发调度保护）。 */
+export async function readMessagesForRemote(
+  sessions: RpcDeps['sessions'],
+  sessionId: string,
+  priority: 'foreground' | 'background' = 'foreground',
+  signal?: AbortSignal,
+): Promise<{ messages: UnifiedMessage[]; degraded: boolean }> {
+  if (typeof sessions.readMessagesColdAsync === 'function') {
+    const res = await defaultColdReadScheduler.schedule(
+      priority,
+      () => sessions.readMessagesColdAsync!(sessionId),
+      { signal },
+    );
+    return { messages: res.messages, degraded: Boolean(res.degraded) };
+  }
+  return { messages: sessions.getMessages(sessionId), degraded: false };
+}
+
+/** 异步读取会话消息版本戳（用于冷读前后防跨拍错位对账）。 */
+export async function readStampAsyncForRemote(sessions: RpcDeps['sessions'], meta: SessionMeta): Promise<string> {
+  if (typeof sessions.readMessagesStampAsync === 'function') {
+    return (await sessions.readMessagesStampAsync(meta.id)) ?? `${meta.updatedAt}`;
+  }
+  return readMessageStampForRemote(sessions, meta.id) ?? `${meta.updatedAt}`;
+}
+
+/** 按 id 取单条 tool_call / user 的全文正文（两个 RPC 共用；守卫由调用方各自把关）。
+ *  真实运行时优先走 `sessions.readMessageBody` 冷感知全异步侧车路径（零同步读盘、零常驻污染）；
+ *  仅当单测替身未挂载 `readMessageBody` 时回落同步路径。 */
+export function messageBodyOf(
+  deps: RpcDeps,
+  sessionId: string,
+  messageIdRaw: unknown,
+): RemoteMessageBody | Promise<RemoteMessageBody> {
   const messageId = str(messageIdRaw, 'messageId', 64);
+  if (typeof deps.sessions.readMessageBody === 'function') {
+    return (async (): Promise<RemoteMessageBody> => {
+      const bodyRes = await deps.sessions.readMessageBody(sessionId, messageId);
+      if (!bodyRes || (bodyRes.kind !== 'tool_call' && bodyRes.kind !== 'user')) {
+        throw new RemoteError(4000, 'message_not_found');
+      }
+      if (bodyRes.kind === 'user') {
+        return bodyRes.body.selections?.length ? { selections: bodyRes.body.selections } : {};
+      }
+      // 读取结构化元数据（events/tail/skillProposals/subagent）并叠加已无损水合的侧车正文；
+      // 驻留态零 IO，冷会话走单条字节切片冷读（零常驻污染、绝不丢 skillProposals/events/tail/subagent）。
+      const resident = deps.sessions.peekCachedMessages?.(sessionId);
+      let rawMsg = resident?.find(
+        (m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.id === messageId,
+      );
+      if (!rawMsg && typeof deps.sessions.readMessageColdAwareAsync === 'function') {
+        const coldSingle = await deps.sessions.readMessageColdAwareAsync(sessionId, messageId);
+        if (coldSingle?.kind === 'tool_call') rawMsg = coldSingle;
+      }
+      if (rawMsg) {
+        const merged: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+          ...rawMsg,
+          content: {
+            ...rawMsg.content,
+            ...(bodyRes.body.diff ? { diff: bodyRes.body.diff } : {}),
+            ...(bodyRes.body.text !== undefined ? { text: bodyRes.body.text } : {}),
+            ...(bodyRes.body.command !== undefined ? { command: bodyRes.body.command } : {}),
+            ...(bodyRes.body.patch !== undefined ? { patch: bodyRes.body.patch } : {}),
+            ...(bodyRes.body.input !== undefined ? { input: bodyRes.body.input } : {}),
+            ...(bodyRes.body.taskPrompt !== undefined ? { taskPrompt: bodyRes.body.taskPrompt } : {}),
+            ...(bodyRes.body.skillProposals?.items?.length ? { skillProposals: bodyRes.body.skillProposals } : {}),
+            ...(bodyRes.body.transcript?.length || bodyRes.body.events?.length || bodyRes.body.tail?.length
+              ? {
+                  progress: {
+                    ...rawMsg.content?.progress,
+                    ...(bodyRes.body.transcript?.length ? { transcript: bodyRes.body.transcript } : {}),
+                    ...(bodyRes.body.events?.length ? { events: bodyRes.body.events } : {}),
+                    ...(bodyRes.body.tail?.length ? { tail: bodyRes.body.tail } : {}),
+                  },
+                }
+              : {}),
+          },
+        };
+        return toRemoteMessageBody(merged);
+      }
+      const synthetic: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+        kind: 'tool_call',
+        id: messageId,
+        turnId: 0,
+        toolCallId: messageId,
+        title: '',
+        toolKind: '',
+        status: 'completed',
+        createdAt: 0,
+        content: {
+          ...(bodyRes.body.diff ? { diff: bodyRes.body.diff } : {}),
+          ...(bodyRes.body.text !== undefined ? { text: bodyRes.body.text } : {}),
+          ...(bodyRes.body.command !== undefined ? { command: bodyRes.body.command } : {}),
+          ...(bodyRes.body.patch !== undefined ? { patch: bodyRes.body.patch } : {}),
+          ...(bodyRes.body.input !== undefined ? { input: bodyRes.body.input } : {}),
+          ...(bodyRes.body.taskPrompt !== undefined ? { taskPrompt: bodyRes.body.taskPrompt } : {}),
+          ...(bodyRes.body.skillProposals?.items?.length ? { skillProposals: bodyRes.body.skillProposals } : {}),
+          ...(bodyRes.body.transcript?.length || bodyRes.body.events?.length || bodyRes.body.tail?.length
+            ? {
+                progress: {
+                  ...(bodyRes.body.transcript?.length ? { transcript: bodyRes.body.transcript } : {}),
+                  ...(bodyRes.body.events?.length ? { events: bodyRes.body.events } : {}),
+                  ...(bodyRes.body.tail?.length ? { tail: bodyRes.body.tail } : {}),
+                },
+              }
+            : {}),
+        },
+      };
+      return toRemoteMessageBody(synthetic);
+    })();
+  }
   const msg = deps.sessions
     .getMessages(sessionId)
-    .find((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.id === messageId);
+    .find(
+      (m): m is Extract<UnifiedMessage, { kind: 'tool_call' | 'user' }> =>
+        (m.kind === 'tool_call' || m.kind === 'user') && m.id === messageId,
+    );
   if (!msg) throw new RemoteError(4000, 'message_not_found');
+  if (msg.kind === 'user') {
+    if (msg.selectionsRef && !msg.selections?.length) {
+      const hydrated = deps.sessions.readUserSelectionsSync?.(sessionId, msg);
+      if (hydrated && hydrated.length > 0) {
+        return toRemoteMessageBody({ ...msg, selections: hydrated });
+      }
+    }
+    return toRemoteMessageBody(msg);
+  }
   const progress = msg.content?.progress;
   let effectiveMsg = msg;
   if (progress?.transcriptRef && !progress.transcript?.length) {
@@ -319,7 +441,10 @@ export function messageBodyOf(deps: RpcDeps, sessionId: string, messageIdRaw: un
   const content = effectiveMsg.content;
   if (
     (content?.diffRef && content.diff?.oldText === undefined && content.diff?.newText === undefined) ||
-    (content?.textRef && content.text === undefined)
+    (content?.textRef && content.text === undefined) ||
+    (content?.patchRef && content.patch === undefined) ||
+    (content?.inputRef && content.input === undefined) ||
+    (content?.taskPromptRef && content.taskPrompt === undefined)
   ) {
     const blobs = deps.sessions.readMessageToolBlobsSync?.(sessionId, messageId);
     if (blobs) {
@@ -329,6 +454,9 @@ export function messageBodyOf(deps: RpcDeps, sessionId: string, messageIdRaw: un
           ...content,
           ...(blobs.diff ? { diff: blobs.diff } : {}),
           ...(blobs.text !== undefined ? { text: blobs.text } : {}),
+          ...(blobs.patch !== undefined ? { patch: blobs.patch } : {}),
+          ...(blobs.input !== undefined ? { input: blobs.input } : {}),
+          ...(blobs.taskPrompt !== undefined ? { taskPrompt: blobs.taskPrompt } : {}),
         },
       };
     }

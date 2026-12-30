@@ -1846,4 +1846,140 @@ describe('★ text.continued —— 已 stop 正文在 todo_reminder 续跑时�
     );
     expect((withoutName[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).title).toBe('call_orphan_2');
   });
+
+  it('Round-3 P0 回归：tool.upsert 新波次/新 epoch/新内联覆盖必须清除陈旧外置 *Ref，user.echo 新 selections 清除旧 selectionsRef', () => {
+    const mkBlob = (ref: string) => ({ kind: 'sidecar-blob' as const, ref, bytes: 4096 });
+    const diffBlob = mkBlob('tb-old-diff.txt');
+    const offloadedCard: UnifiedMessage = {
+      id: 'tc-stale-ref',
+      kind: 'tool_call',
+      turnId: 1,
+      createdAt: 10,
+      toolCallId: 'call-stale-ref',
+      toolName: 'Agent',
+      toolKind: 'task',
+      title: 'Agent',
+      status: 'completed',
+      content: {
+        textRef: mkBlob('tb-old-text.txt'),
+        diff: { path: 'old.ts' },
+        diffRef: diffBlob,
+        patchRef: mkBlob('tb-old-patch.txt'),
+        additions: 12,
+        deletions: 3,
+        inputRef: mkBlob('tb-old-input.txt'),
+        taskPromptRef: mkBlob('tb-old-prompt.txt'),
+        commandRef: mkBlob('tb-old-cmd.txt'),
+        subagent: { name: 'worker', wave: 1, runEpoch: 1 },
+      },
+    };
+
+    // 1) wave 推进（wave 2 且未传 text）→ clearPrevOutcome 同时清除 textRef
+    const wave2 = fold(
+      [offloadedCard],
+      {
+        type: 'tool.upsert',
+        turnId: 2,
+        toolCallId: 'call-stale-ref',
+        status: 'in_progress',
+        content: { subagent: { name: 'worker', wave: 2, runEpoch: 1 } },
+      },
+      ctx,
+    );
+    const wave2Content = (wave2[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content!;
+    expect(wave2Content.textRef).toBeUndefined();
+    expect(wave2Content.diffRef).toEqual(diffBlob);
+
+    // 2) runEpoch 推进 → 清除 textRef/diffRef/patchRef 及外置桩 diff 与旧行计数
+    const epoch2 = fold(
+      [offloadedCard],
+      {
+        type: 'tool.upsert',
+        turnId: 2,
+        toolCallId: 'call-stale-ref',
+        status: 'in_progress',
+        content: { subagent: { name: 'worker', runEpoch: 2 } },
+      },
+      ctx,
+    );
+    const epoch2Content = (epoch2[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content!;
+    expect(epoch2Content.textRef).toBeUndefined();
+    expect(epoch2Content.diffRef).toBeUndefined();
+    expect(epoch2Content.patchRef).toBeUndefined();
+    expect(epoch2Content.diff).toBeUndefined();
+    expect(epoch2Content.additions).toBeUndefined();
+    expect(epoch2Content.deletions).toBeUndefined();
+
+    // 3) 新内联字段覆盖 → 全部对应 *Ref 及旧外置行计数被剥离
+    const overwritten = fold(
+      [offloadedCard],
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'call-stale-ref',
+        status: 'completed',
+        content: {
+          text: 'new-text',
+          diff: { path: 'a.ts', newText: 'x' },
+          patch: '@@ new @@',
+          input: '{"fresh":true}',
+          taskPrompt: 'fresh prompt',
+          command: 'echo fresh',
+        },
+      },
+      ctx,
+    );
+    const ovContent = (overwritten[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content!;
+    expect(ovContent.text).toBe('new-text');
+    expect(ovContent.textRef).toBeUndefined();
+    expect(ovContent.diffRef).toBeUndefined();
+    expect(ovContent.patchRef).toBeUndefined();
+    expect(ovContent.additions).toBeUndefined();
+    expect(ovContent.deletions).toBeUndefined();
+    expect(ovContent.inputRef).toBeUndefined();
+    expect(ovContent.taskPromptRef).toBeUndefined();
+    expect(ovContent.commandRef).toBeUndefined();
+
+    // 4) user.echo 覆写 selections 与 text → 剥离陈旧 selectionsRef/selectionSummaries/selectionCount/pinLabel/bodyRef
+    const offloadedUser: UnifiedMessage = {
+      id: 'u-stale-sel',
+      kind: 'user',
+      turnId: 1,
+      createdAt: 10,
+      text: '',
+      pinLabel: '旧提问摘要',
+      selectionCount: 9,
+      selectionSummaries: [{ id: 's0', kind: 'code', path: 'old.ts', fileName: 'old.ts', startLine: 1, endLine: 2 }],
+      selectionsRef: mkBlob('sel-old.json'),
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 40_000 },
+    };
+    const freshSel = {
+      id: 'rs-new',
+      kind: 'race_artifact' as const,
+      raceId: 'r2',
+      artifactKind: 'finalPlan' as const,
+      title: '新方案',
+      roleLabel: '裁判',
+      text: '# new',
+    };
+    const echoed = fold(
+      [offloadedUser],
+      {
+        type: 'user.echo',
+        turnId: 1,
+        messageId: 'u-stale-sel',
+        text: '更新后的问题',
+        selections: [freshSel],
+      },
+      ctx,
+    );
+    const echoedUser = echoed[0] as Extract<UnifiedMessage, { kind: 'user' }>;
+    expect(echoedUser.text).toBe('更新后的问题');
+    expect(echoedUser.selections).toEqual([freshSel]);
+    expect(echoedUser.selectionsRef).toBeUndefined();
+    expect(echoedUser.selectionSummaries).toBeUndefined();
+    expect(echoedUser.selectionCount).toBeUndefined();
+    expect(echoedUser.pinLabel).toBeUndefined();
+    expect(echoedUser.bodyRef).toBeUndefined();
+  });
 });

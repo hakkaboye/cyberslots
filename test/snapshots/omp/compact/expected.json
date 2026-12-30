@@ -6,7 +6,7 @@
       "permission.request": 0,
       "permission.resolved": 0,
       "text.delta": 5,
-      "thinking.delta": 21,
+      "thinking.delta": 0,
       "tool.upsert": 2,
       "turn.ended": 2,
       "turn.started": 2
@@ -17,12 +17,12 @@
         "turnId": 1,
         "usage": {
           "apiCalls": 1,
-          "cachedInputTokens": 18944,
+          "cachedInputTokens": 18688,
           "contextMax": 1000000,
-          "contextUsed": 17655,
-          "inputTokens": 71233,
-          "outputTokens": 27,
-          "totalTokens": 71260
+          "contextUsed": 17386,
+          "inputTokens": 70960,
+          "outputTokens": 6,
+          "totalTokens": 70966
         }
       },
       {
@@ -33,38 +33,6 @@
     ]
   },
   "messages": [
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": {
-        "lengths": [
-          3,
-          5,
-          5,
-          1,
-          6,
-          5,
-          8,
-          2,
-          3,
-          5,
-          3,
-          2,
-          4,
-          3,
-          4,
-          5,
-          4,
-          6,
-          1,
-          7,
-          1
-        ],
-        "placeholders": 21,
-        "residualChars": 0
-      },
-      "turnId": 1
-    },
     {
       "kind": "text",
       "streaming": false,
@@ -88,12 +56,12 @@
       "turnId": 1,
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 18944,
+        "cachedInputTokens": 18688,
         "contextMax": 1000000,
-        "contextUsed": 17655,
-        "inputTokens": 71233,
-        "outputTokens": 27,
-        "totalTokens": 71260
+        "contextUsed": 17386,
+        "inputTokens": 70960,
+        "outputTokens": 6,
+        "totalTokens": 70966
       }
     },
     {
@@ -117,38 +85,6 @@
     }
   ],
   "remote": [
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": {
-        "lengths": [
-          3,
-          5,
-          5,
-          1,
-          6,
-          5,
-          8,
-          2,
-          3,
-          5,
-          3,
-          2,
-          4,
-          3,
-          4,
-          5,
-          4,
-          6,
-          1,
-          7,
-          1
-        ],
-        "placeholders": 21,
-        "residualChars": 0
-      },
-      "turnId": 1
-    },
     {
       "kind": "text",
       "streaming": false,

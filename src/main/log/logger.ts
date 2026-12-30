@@ -21,11 +21,14 @@
 
 import { app } from 'electron';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { redactErrorRaw } from '@shared/errorDetail';
 import { perfLoggingEnabled } from '@shared/perfBudgets';
+import { perfNow } from '@shared/perfWindow';
 import { cutText } from '@shared/text';
+import { recordMainSyncSpan } from '../system/mainActivity';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -281,14 +284,18 @@ function serializeErr(err: unknown): { name?: string; message: string; stack?: s
 }
 
 function writeLine(file: string, line: string): boolean {
+  const t0 = perfNow();
   try {
     if (!dirReady) {
       mkdirSync(logDir(), { recursive: true });
       dirReady = true;
     }
     appendFileSync(file, line + '\n', 'utf8');
+    recordMainSyncSpan('log:append-sync', perfNow() - t0);
     return true;
   } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') dirReady = false;
+    recordMainSyncSpan('log:append-sync', perfNow() - t0);
     // 日志写失败绝不外抛（避免反过来弄崩业务链路），console 只报一次。
     if (!writeFailureReported) {
       writeFailureReported = true;
@@ -386,6 +393,200 @@ function admit(scope: unknown, msg: unknown, level: unknown, counts: LogWriteCou
   return { ok: true, level: typedLevel };
 }
 
+const MAIN_ASYNC_FLUSH_BYTES = 512 * 1024;
+const MAIN_ASYNC_FLUSH_LINES = 256;
+
+/**
+ * 主进程 `info`/`debug` 选择性异步微批缓冲：
+ *  - `warn` / `error` / `logMainWithCounts` / `writeEntries`（renderer/mobile 含 ACK）恒保持同步 `writeLine`；
+ *  - 同步写 `main` 流之前先 `flushSync()` 排空同流缓冲，严保落盘时序；
+ *  - 进程退出（`process.on('exit')` / `QuitFlow` / `will-quit`）同步排空，`POST /logs/flush` 异步排空。
+ */
+class MainAsyncLogBuffer {
+  private readonly pending = new Map<string, string[]>();
+  private queuedBytes = 0;
+  private queuedLines = 0;
+  private scheduled: ReturnType<typeof setImmediate> | null = null;
+  private draining: Promise<void> | null = null;
+  /** 正在 libuv 异步写盘的当前批次及未完成游标（仅 `emergencyExit` 进程退出时同步补写防丢）。 */
+  private inFlightBatch: Array<[string, string]> | null = null;
+  private inFlightIndex = 0;
+
+  hasPending(): boolean {
+    return this.pending.size > 0;
+  }
+
+  isDraining(): boolean {
+    return this.draining !== null;
+  }
+
+  enqueue(file: string, line: string, opts?: { allowSyncHighWater?: boolean }): void {
+    let list = this.pending.get(file);
+    if (!list) {
+      list = [];
+      this.pending.set(file, list);
+    }
+    list.push(line);
+    this.queuedLines += 1;
+    this.queuedBytes += line.length + 1;
+    // 在途异步写未结束时严禁抢先 appendFileSync，否则会与 libuv 交错乱序；drainAsync 的 while 循环会立即顺序吃掉新批。
+    if (
+      opts?.allowSyncHighWater !== false &&
+      !this.draining &&
+      (this.queuedBytes >= MAIN_ASYNC_FLUSH_BYTES || this.queuedLines >= MAIN_ASYNC_FLUSH_LINES)
+    ) {
+      this.flushSync();
+      return;
+    }
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (this.scheduled || this.draining) return;
+    this.scheduled = setImmediate(() => {
+      this.scheduled = null;
+      void this.drainAsync();
+    });
+    this.scheduled.unref?.();
+  }
+
+  private takeBatch(): Array<[string, string]> {
+    if (this.pending.size === 0) return [];
+    const batch: Array<[string, string]> = [];
+    for (const [file, lines] of this.pending) {
+      if (lines.length > 0) batch.push([file, lines.join('\n')]);
+    }
+    this.pending.clear();
+    this.queuedBytes = 0;
+    this.queuedLines = 0;
+    return batch;
+  }
+
+  private drainAsync(): Promise<void> {
+    if (this.draining) return this.draining;
+    const run = (async (): Promise<void> => {
+      try {
+        while (this.pending.size > 0) {
+          const batch = this.takeBatch();
+          if (batch.length === 0) break;
+          this.inFlightBatch = batch;
+          this.inFlightIndex = 0;
+          try {
+            if (!dirReady) {
+              await mkdir(logDir(), { recursive: true });
+              dirReady = true;
+            }
+            for (let i = 0; i < batch.length; i += 1) {
+              this.inFlightIndex = i;
+              const [file, chunk] = batch[i]!;
+              try {
+                await appendFile(file, chunk + '\n', 'utf8');
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+                  dirReady = false;
+                  try {
+                    await mkdir(logDir(), { recursive: true });
+                    dirReady = true;
+                    await appendFile(file, chunk + '\n', 'utf8');
+                  } catch (retryErr) {
+                    if (!writeFailureReported) {
+                      writeFailureReported = true;
+                      safeConsole('error', '[log] async write failed (further failures muted):', retryErr);
+                    }
+                  }
+                } else if (!writeFailureReported) {
+                  writeFailureReported = true;
+                  safeConsole('error', '[log] async write failed (further failures muted):', err);
+                }
+              }
+              this.inFlightIndex = i + 1;
+            }
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') dirReady = false;
+            if (!writeFailureReported) {
+              writeFailureReported = true;
+              safeConsole('error', '[log] async write failed (further failures muted):', err);
+            }
+          } finally {
+            this.inFlightBatch = null;
+            this.inFlightIndex = 0;
+          }
+        }
+      } finally {
+        this.draining = null;
+        if (this.pending.size > 0) this.schedule();
+      }
+    })();
+    this.draining = run;
+    return run;
+  }
+
+  flushSync(opts?: { emergencyExit?: boolean }): void {
+    if (this.scheduled) {
+      clearImmediate(this.scheduled);
+      this.scheduled = null;
+    }
+    if (this.draining && !opts?.emergencyExit) {
+      // 非紧急退出路径在异步批尚未结束时不得跳过 inFlightBatch 抢先同步写 pending（防乱序与同文件并发追加）。
+      return;
+    }
+    if (opts?.emergencyExit && this.inFlightBatch) {
+      const remaining = this.inFlightBatch.slice(this.inFlightIndex);
+      this.inFlightBatch = null;
+      this.inFlightIndex = 0;
+      for (const [file, chunk] of remaining) {
+        writeLine(file, chunk);
+      }
+    }
+    const batch = this.takeBatch();
+    for (const [file, chunk] of batch) {
+      writeLine(file, chunk);
+    }
+  }
+
+  async flushAsync(): Promise<void> {
+    if (this.scheduled) {
+      clearImmediate(this.scheduled);
+      this.scheduled = null;
+    }
+    for (let guard = 0; guard < 16; guard += 1) {
+      if (this.draining) {
+        await this.draining.catch(() => undefined);
+      }
+      if (this.pending.size === 0) break;
+      await this.drainAsync().catch(() => undefined);
+    }
+  }
+}
+
+const mainAsyncBuffer = new MainAsyncLogBuffer();
+
+const EXIT_FLUSH_KEY = Symbol.for('cyberslots.logger.exitFlush');
+
+function watchProcessExitFlush(): void {
+  const registry = globalThis as unknown as Record<symbol, (() => void) | undefined>;
+  const prev = registry[EXIT_FLUSH_KEY];
+  if (prev && typeof process.off === 'function') process.off('exit', prev);
+  const handler = (): void => {
+    mainAsyncBuffer.flushSync({ emergencyExit: true });
+  };
+  if (typeof process.on === 'function') {
+    process.on('exit', handler);
+    registry[EXIT_FLUSH_KEY] = handler;
+  }
+}
+watchProcessExitFlush();
+
+/** 同步刷盘全部待写主进程异步缓冲日志（供退出链路/崩溃路径调用）。 */
+export function flushLogsSync(opts?: { emergencyExit?: boolean }): void {
+  mainAsyncBuffer.flushSync(opts);
+}
+
+/** 异步刷盘全部待写主进程异步缓冲日志（供 Dev Harness `POST /logs/flush` 与测试等待落盘）。 */
+export function flushLogsAsync(): Promise<void> {
+  return mainAsyncBuffer.flushAsync();
+}
+
 function record(
   stream: LogStream,
   ts: Date,
@@ -394,6 +595,7 @@ function record(
   msg: string,
   data?: LogData,
   err?: unknown,
+  opts?: { asyncMain?: boolean; forceSync?: boolean },
 ): LogWriteCounts {
   const counts = emptyWriteCounts();
   // mirror 必须先于 perf/level 文件门控，确保 console 诊断不会静默消失。
@@ -409,7 +611,25 @@ function record(
     return counts;
   }
   try {
-    if (writeLine(join(logDir(), `${stream}-${dayKey(ts)}.jsonl`), built.line)) counts.written = 1;
+    const file = join(logDir(), `${stream}-${dayKey(ts)}.jsonl`);
+    if (opts?.asyncMain && stream === 'main' && (admitted.level === 'info' || admitted.level === 'debug')) {
+      mainAsyncBuffer.enqueue(file, built.line);
+      counts.written = 1;
+      return counts;
+    }
+    if (stream === 'main') {
+      if (!opts?.forceSync && mainAsyncBuffer.isDraining()) {
+        // 若此时有 libuv 异步批正在写盘，按 FIFO 尾随入队避免与在途 info/debug 乱序交错（退出仍由 emergencyExit 同步兜底）。
+        mainAsyncBuffer.enqueue(file, built.line, { allowSyncHighWater: false });
+        counts.written = 1;
+        return counts;
+      }
+      if (!mainAsyncBuffer.isDraining() && mainAsyncBuffer.hasPending()) {
+        // 含 forceSync 在内，只要当前没有异步批在途，先刷出早先排队的 pending 行保持磁盘时间序。
+        mainAsyncBuffer.flushSync();
+      }
+    }
+    if (writeLine(file, built.line)) counts.written = 1;
     else counts.failedWrite = 1;
   } catch {
     counts.failedWrite = 1;
@@ -421,10 +641,10 @@ function record(
  *  race / cron / fs / settings / ipc / host.opencode … */
 export const log = {
   debug: (scope: string, msg: string, data?: LogData): void => {
-    record('main', new Date(), 'debug', scope, msg, data);
+    record('main', new Date(), 'debug', scope, msg, data, undefined, { asyncMain: true });
   },
   info: (scope: string, msg: string, data?: LogData): void => {
-    record('main', new Date(), 'info', scope, msg, data);
+    record('main', new Date(), 'info', scope, msg, data, undefined, { asyncMain: true });
   },
   warn: (scope: string, msg: string, data?: LogData, err?: unknown): void => {
     record('main', new Date(), 'warn', scope, msg, data, err);
@@ -435,7 +655,8 @@ export const log = {
 };
 
 export function logMainWithCounts(level: LogLevel, scope: string, msg: string, data?: LogData, err?: unknown): LogWriteCounts {
-  return record('main', new Date(), level, scope, msg, data, err);
+  // 需要精确 written ACK 的调用方（如手机端启动/崩溃面包屑）必须同步落盘后才返回 written > 0。
+  return record('main', new Date(), level, scope, msg, data, err, { forceSync: true });
 }
 
 /** 远端批量日志落盘的共享实现（渲染层 IPC / 手机端 RPC 同一套校验与落盘）。

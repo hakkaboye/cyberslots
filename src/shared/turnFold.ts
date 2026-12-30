@@ -228,10 +228,13 @@ function trailingActivityGroup<T extends StreamMsg>(items: Array<StreamItemOf<T>
 
 /**
  * 透明 plan 快照判定（不落对话流，也不构成在途或活动组封口信号）：
- * 空条目、会话级同步（`sessionLevel: true`）或未绑号快照（`turnId <= 0`）。
+ * 空条目（且非分页 `bodyRef` 延迟占位）、会话级同步（`sessionLevel: true`）或未绑号快照（`turnId <= 0`）。
  */
 export function isTransparentPlanMsg(m: StreamMsg): boolean {
-  return m.kind === 'plan' && ((m.entries ?? []).length === 0 || m.sessionLevel === true || m.turnId <= 0);
+  if (m.kind !== 'plan') return false;
+  if (m.sessionLevel === true || m.turnId <= 0) return true;
+  const hasDeferredBody = (m as { bodyRef?: { kind?: unknown } }).bodyRef?.kind === 'sidecar-blob';
+  return (m.entries ?? []).length === 0 && !hasDeferredBody;
 }
 
 export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamItemOf<T>> {
@@ -260,9 +263,9 @@ export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamIte
     // 空计划不渲染（避免空 wrapper 撑大 flex gap）；会话级待办（sessionLevel / turnId<=0）
     // 不属于任何回合，只喂 PlanWidget，不落对话流。
     if (isTransparentPlanMsg(m)) continue;
-    // 已定稿的空 text 段跳过（流式中的保留——golden 锁定该形态；它不切断分组，
-    // 见 trailingActivityGroup）。
-    if (m.kind === 'text' && !m.streaming && !m.planDoc && !(m.text ?? '').trim()) continue;
+    // 已定稿的空 text 段跳过（流式中的保留——golden 锁定该形态；带 bodyRef 延迟占位的超大回复绝不跳过）。
+    const hasDeferredBody = (m as { bodyRef?: { kind?: unknown } }).bodyRef?.kind === 'sidecar-blob';
+    if (m.kind === 'text' && !m.streaming && !m.planDoc && !(m.text ?? '').trim() && !hasDeferredBody) continue;
     // 裸 ``` / ~~~ 围栏碎片：不是真实代码块，也会切断工具分组。
     if (m.kind === 'text' && !m.planDoc && isFenceOnlyText(m.text ?? '')) continue;
     // 引擎内部记账（omp 自动压缩的 <analysis>/<summary> 摘要器信封）：不是助手
@@ -1007,6 +1010,7 @@ export function hasTailOpenActivityGroup<T extends StreamMsg>(messages: T[]): bo
     if (m.kind === 'thinking') continue;
     if (m.kind === 'text') {
       if (m.planDoc) return false;
+      if ((m as { bodyRef?: { kind?: unknown } }).bodyRef?.kind === 'sidecar-blob') return false;
       const text = m.text ?? '';
       if (!text.trim() || isFenceOnlyText(text) || isEngineBookkeepingText(text)) continue;
       return false;

@@ -2,7 +2,7 @@ import { ABS_PATH_RE, filePathFromFileUrl, isPathInsideAnyRoot } from '@shared/l
 import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
-import type { DiffComment, SessionMeta, TurnRetryViewState, UnifiedMessage } from '@shared/types';
+import { isSidecarBlobRef, type DiffComment, type SessionMeta, type TurnRetryViewState, type UnifiedMessage } from '@shared/types';
 import type { WebErrorReport } from '@shared/webBrowser';
 
 import {
@@ -18,6 +18,8 @@ import { removePendingMessage as removePendingMessageFromState } from './pending
 import { persistDismissMap } from './dismissMap';
 import { bumpFileToolTick, messageMatchesFileTool } from './fileToolTick';
 import { findPendingRequest, planProgress } from './sessionCardSummary';
+import { isPagedSessionWindow, useSessionPageStore } from './chatStorePageState';
+import { syncPlanVisibilityMap, type SyncPlanVisibilityOptions } from './chatStorePlanVisibility';
 import { showToast } from './toastStore';
 import type {
   ChatGetFn,
@@ -218,6 +220,8 @@ export function applySessionMessagesTruncated(
   const ui = get().ui[payload.sessionId];
   bumpSwarmRefreshSeq(payload.sessionId);
   clearSessionSwarmDismiss(set, get, payload.sessionId);
+  const wasPaged = isPagedSessionWindow(payload.sessionId);
+  useSessionPageStore.getState().clearSession(payload.sessionId);
   if (!ui) return;
   const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === payload.messageId);
   // 回退 = 引擎会话被换新（主进程 close → 台账 reset）。即使本端视图里已找不到
@@ -243,10 +247,15 @@ export function applySessionMessagesTruncated(
     };
   });
   if (removedFileTool) bumpFileToolTick(payload.sessionId);
+  // 若当前视图处于分页局部窗口且回退锚点位于已加载起始页之前（idx < 0），立刻重拉新尾页清理幽灵消息。
+  if (idx < 0 && wasPaged && ui.hydrated) {
+    void get().hydrateSessionPage(payload.sessionId, { direction: 'tail' }).catch(() => undefined);
+  }
 }
 
 /** 本地回退后同步截断视图消息并按需推进 `fileToolTick`。 */
 export function applyLocalUndoUi(set: ChatSetFn, sessionId: string, messageId: string): void {
+  useSessionPageStore.getState().clearSession(sessionId);
   let removedFileTool = false;
   mutateUi(set, sessionId, (ui) => {
     const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
@@ -470,12 +479,50 @@ export function touchActivity(ui: SessionUiState, now: number): SessionUiState {
   return { ...ui, lastActivityAt: now };
 }
 
-export function mutateUi(set: ChatSetFn, sessionId: string, fn: (ui: SessionUiState) => SessionUiState): void {
+/** 检查指定待审批/提问请求当前是否仍处于 bodyRef 延迟占位态（未水合全文与选项前严禁任何面直接应答引擎）。 */
+export function isDeferredPendingDecision(
+  ui: SessionUiState | undefined,
+  requestId: string,
+): boolean {
+  if (!ui) return false;
+  if (
+    ui.pendingRequest &&
+    ui.pendingRequest.requestId === requestId &&
+    ui.pendingRequest.answeredOptionId === undefined &&
+    isSidecarBlobRef(ui.pendingRequest.bodyRef)
+  ) {
+    return true;
+  }
+  for (let i = ui.messages.length - 1; i >= 0; i -= 1) {
+    const m = ui.messages[i]!;
+    if (
+      (m.kind === 'permission' || m.kind === 'ask_user') &&
+      m.requestId === requestId &&
+      m.answeredOptionId === undefined
+    ) {
+      return isSidecarBlobRef(m.bodyRef);
+    }
+  }
+  return false;
+}
+
+export function mutateUi(
+  set: ChatSetFn,
+  sessionId: string,
+  fn: (ui: SessionUiState) => SessionUiState,
+  planOpts?: SyncPlanVisibilityOptions,
+): void {
   set((s) => {
     const prev = s.ui[sessionId];
     const updated = fn(prev ?? emptyUi());
     if (updated === prev) return s;
-    return { ui: { ...s.ui, [sessionId]: updated } };
+    const nextPlanVisibility =
+      updated.messages !== prev?.messages
+        ? syncPlanVisibilityMap(s.planVisibilityBySession, sessionId, prev?.messages, updated.messages, planOpts)
+        : s.planVisibilityBySession;
+    return nextPlanVisibility !== s.planVisibilityBySession
+      ? { ui: { ...s.ui, [sessionId]: updated }, planVisibilityBySession: nextPlanVisibility }
+      : { ui: { ...s.ui, [sessionId]: updated } };
   });
 }
 
@@ -487,6 +534,7 @@ export function mutateUiBatch(
   if (updates.size === 0) return;
   set((s) => {
     let nextUi: Record<string, SessionUiState> | undefined;
+    let nextPlanVisibility = s.planVisibilityBySession;
     for (const [sessionId, fn] of updates) {
       const prev = s.ui[sessionId];
       const base = prev ?? emptyUi();
@@ -494,8 +542,14 @@ export function mutateUiBatch(
       if (updated === prev) continue;
       if (!nextUi) nextUi = { ...s.ui };
       nextUi[sessionId] = updated;
+      if (updated.messages !== prev?.messages) {
+        nextPlanVisibility = syncPlanVisibilityMap(nextPlanVisibility, sessionId, prev?.messages, updated.messages);
+      }
     }
-    return nextUi ? { ui: nextUi } : s;
+    if (!nextUi) return s;
+    return nextPlanVisibility !== s.planVisibilityBySession
+      ? { ui: nextUi, planVisibilityBySession: nextPlanVisibility }
+      : { ui: nextUi };
   });
 }
 

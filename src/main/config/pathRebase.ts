@@ -114,8 +114,38 @@ function rebaseTextMarkers(
   return { changed, text: out };
 }
 
-/** messages/<id>.json（仅消息数组；自描述 *.undo-bak.json 由 dataDir.ts 跳过）：改写 user 消息
- *  attachments[]、selections[]（CodeSelection.path / TerminalSelection.cwd）
+/** 改写 `selections` 或 `selectionSummaries` 数组中的 `path` / `cwd` 字段（供消息数组与外置选区侧车共用）。 */
+export function rebaseSelectionItems(
+  items: readonly unknown[],
+  oldRoot: string,
+  newRoot: string,
+  options: PathRebaseOptions = {},
+): { changed: boolean; items: unknown[] } {
+  let changed = false;
+  const next = items.map((s) => {
+    if (!s || typeof s !== 'object') return s;
+    const sel = s as Record<string, unknown>;
+    if (typeof sel.path === 'string') {
+      const r = rebasePath(sel.path, oldRoot, newRoot, options);
+      if (r !== sel.path) {
+        changed = true;
+        return { ...sel, path: r };
+      }
+    }
+    if (typeof sel.cwd === 'string') {
+      const r = rebasePath(sel.cwd, oldRoot, newRoot, options);
+      if (r !== sel.cwd) {
+        changed = true;
+        return { ...sel, cwd: r };
+      }
+    }
+    return sel;
+  });
+  return { changed, items: changed ? next : (items as unknown[]) };
+}
+
+/** messages/<id>.json（仅消息数组；自描述 *.undo-bak.json 与 *.idx.json 由 dataDir.ts 跳过）：改写 user 消息
+ *  attachments[]、selections[] / selectionSummaries[]（CodeSelection.path / TerminalSelection.cwd）
  *  与 text 里魔法贴标记的路径段。非数组输入原样返回。 */
 export function rebaseMessages(
   msgs: unknown,
@@ -127,33 +157,30 @@ export function rebaseMessages(
   let changed = false;
   const next = msgs.map((m) => {
     if (!m || typeof m !== 'object' || (m as { kind?: unknown }).kind !== 'user') return m;
-    const u = m as UnifiedMessage & { attachments?: string[]; selections?: unknown[]; text?: string };
+    const u = m as UnifiedMessage & {
+      attachments?: string[];
+      selections?: unknown[];
+      selectionSummaries?: unknown[];
+      text?: string;
+    };
     const att = rebaseList(u.attachments, oldRoot, newRoot, options);
     let msgChanged = att.changed;
     const out: Record<string, unknown> = { ...u };
     if (att.changed) out.attachments = att.list;
-    // selections 三型：CodeSelection.path / TerminalSelection.cwd；AnnotationSelection 无路径。
+    // selections / selectionSummaries 三型：CodeSelection.path / TerminalSelection.cwd；AnnotationSelection 无路径。
     if (Array.isArray(u.selections)) {
-      const sels = u.selections.map((s) => {
-        if (!s || typeof s !== 'object') return s;
-        const sel = s as Record<string, unknown>;
-        if (typeof sel.path === 'string') {
-          const r = rebasePath(sel.path, oldRoot, newRoot, options);
-          if (r !== sel.path) {
-            msgChanged = true;
-            return { ...sel, path: r };
-          }
-        }
-        if (typeof sel.cwd === 'string') {
-          const r = rebasePath(sel.cwd, oldRoot, newRoot, options);
-          if (r !== sel.cwd) {
-            msgChanged = true;
-            return { ...sel, cwd: r };
-          }
-        }
-        return sel;
-      });
-      if (msgChanged || sels !== u.selections) out.selections = sels;
+      const sels = rebaseSelectionItems(u.selections, oldRoot, newRoot, options);
+      if (sels.changed) {
+        out.selections = sels.items;
+        msgChanged = true;
+      }
+    }
+    if (Array.isArray(u.selectionSummaries)) {
+      const sums = rebaseSelectionItems(u.selectionSummaries, oldRoot, newRoot, options);
+      if (sums.changed) {
+        out.selectionSummaries = sums.items;
+        msgChanged = true;
+      }
     }
     if (typeof u.text === 'string') {
       const t = rebaseTextMarkers(u.text, u.attachments, oldRoot, newRoot, options);

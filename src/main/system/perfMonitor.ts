@@ -17,13 +17,28 @@ import {
   getLatestDiagnosisSummary,
   hasMainActivity,
   resetMainActivity,
+  snapshotMainInFlight,
   STALL_ATTRIBUTION_LAG_MS,
   takeActivitySummary,
+  takeMainSyncSpans,
 } from './mainActivity';
+import { MainStallProfiler, type MainStallProfilerDeps } from './mainStallProfiler';
 import { drainGitTelemetryWindow } from './gitTelemetry';
 import { managedRuntimeStats, registerManagedInterval, type ManagedIntervalHandle } from './managedRuntime';
 
-export { STALL_ATTRIBUTION_LAG_MS, noteMainActivity, resetMainActivity, type MainActivitySummary } from './mainActivity';
+export {
+  beginMainInFlight,
+  noteMainActivity,
+  recordMainSyncSpan,
+  resetMainActivity,
+  resetMainInFlightForTest,
+  snapshotMainInFlight,
+  STALL_ATTRIBUTION_LAG_MS,
+  takeMainSyncSpans,
+  type MainActivitySummary,
+  type MainInFlightEntry,
+  type MainSyncSpan,
+} from './mainActivity';
 
 export interface AppProcessMetric {
   pid: number;
@@ -63,6 +78,7 @@ interface MainPerfMonitorDeps {
   eventLoop?: () => EventLoopReading;
   logger?: Pick<typeof log, 'info' | 'warn'>;
   onPressure?: (pressure: PerfPressure) => void;
+  stallProfiler?: MainStallProfiler | MainStallProfilerDeps | false;
 }
 
 export function collectMainPerfSample(metrics: AppProcessMetric[] = app.getAppMetrics()): MainPerfSample {
@@ -96,6 +112,7 @@ export class MainPerfMonitor {
   private readonly readEventLoop: () => EventLoopReading;
   private readonly logger: Pick<typeof log, 'info' | 'warn'>;
   private readonly onPressure?: (pressure: PerfPressure) => void;
+  private readonly stallProfiler?: MainStallProfiler;
   private timer?: ManagedIntervalHandle;
   private histogram?: ReturnType<typeof monitorEventLoopDelay>;
   private previousElu?: ReturnType<typeof eventLoopUtilization>;
@@ -117,6 +134,17 @@ export class MainPerfMonitor {
     this.sample = deps.sample ?? (() => collectMainPerfSample());
     this.logger = deps.logger ?? log;
     this.onPressure = deps.onPressure;
+    if (deps.stallProfiler === false) {
+      this.stallProfiler = undefined;
+    } else if (deps.stallProfiler instanceof MainStallProfiler) {
+      this.stallProfiler = deps.stallProfiler;
+    } else {
+      this.stallProfiler = new MainStallProfiler({
+        logger: this.logger,
+        now: this.wallNow,
+        ...(deps.stallProfiler ?? {}),
+      });
+    }
     if (deps.eventLoop) {
       this.readEventLoop = deps.eventLoop;
     } else {
@@ -144,6 +172,7 @@ export class MainPerfMonitor {
   start(): void {
     if (this.timer || !perfLoggingEnabled()) return;
     this.histogram?.enable();
+    this.stallProfiler?.armIfRequested();
     this.sampleOnce();
     this.timer = registerManagedInterval('main-perf-monitor', PERF_MAIN_SAMPLE_MS, () => this.sampleOnce());
   }
@@ -152,6 +181,7 @@ export class MainPerfMonitor {
     this.timer?.stop();
     this.timer = undefined;
     this.histogram?.disable();
+    this.stallProfiler?.stop();
   }
 
   sampleOnce(now = this.now()): void {
@@ -180,16 +210,27 @@ export class MainPerfMonitor {
       eventLoop.p95Ms >= PERF_BUDGETS['main.eventLoopLag'].warnMs ||
       (!eventLoop.eluUnavailable && eventLoop.elu >= PERF_BUDGETS['main.eventLoopLag'].eluWarn)
     )) {
-      if (now - this.lastEventWarnAt >= PERF_THROTTLE_MS.mainEventLoop) {
+      // 允许 100ms setInterval 抖动宽容（PERF_THROTTLE_MS.mainEventLoop 与 PERF_MAIN_SAMPLE_MS 均为 30s），
+      // 防止首拍停顿轻微延迟后次拍 29995ms 误命中节流而吞掉连发停顿与采样落盘。
+      const throttleWindowMs = Math.max(0, PERF_THROTTLE_MS.mainEventLoop - 100);
+      if (now - this.lastEventWarnAt >= throttleWindowMs) {
         this.lastEventWarnAt = now;
-        const activity = eventLoop.maxMs >= STALL_ATTRIBUTION_LAG_MS ? takeActivitySummary() : undefined;
+        const severe = eventLoop.maxMs >= STALL_ATTRIBUTION_LAG_MS;
+        const activity = severe ? takeActivitySummary() : undefined;
+        const slowSync = severe ? takeMainSyncSpans() : [];
+        const inFlight = severe ? snapshotMainInFlight(this.wallNow()) : [];
         this.logger.warn('perf.main', 'event loop stall', {
           maxLagMs: round(eventLoop.maxMs),
           p95LagMs: round(eventLoop.p95Ms),
           elu: round(eventLoop.elu),
           ...(eventLoop.eluUnavailable ? { eluUnavailable: true } : {}),
           ...(activity ? { activity } : {}),
+          ...(inFlight.length > 0 ? { inFlight } : {}),
+          ...(slowSync.length > 0 ? { slowSync } : {}),
         });
+        this.stallProfiler?.onStall(eventLoop.maxMs, now);
+      } else if (eventLoop.maxMs >= STALL_ATTRIBUTION_LAG_MS && this.stallProfiler?.isArmed()) {
+        this.stallProfiler.onStall(eventLoop.maxMs, now);
       }
     }
     if (hasMainActivity()) resetMainActivity();

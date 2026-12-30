@@ -205,6 +205,7 @@ import { projectMetasForBroadcast } from './session/sessionTypes';
 import { SessionPersistenceCoordinator, reconcileLoadedMessages } from './session/sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator, normalizeModelName, rowSegments } from './session/sessionUsageLedgerCoordinator';
 import type { SessionUsageRuntimeCoordinator } from './session/sessionUsageRuntimeCoordinator';
+import { SessionUsageAsyncCoordinator } from './session/sessionUsageCostAsync';
 import type { SessionDomainEventPort } from './session/domainEventPort';
 import type { SessionEventRouter } from './session/sessionEventRouter';
 import type { SessionSwitchCoordinator } from './session/sessionSwitchCoordinator';
@@ -267,6 +268,7 @@ export class SessionManager implements SessionPort {
   private readonly persistenceCoordinator: SessionPersistenceCoordinator;
   private readonly usageLedgerCoordinator: SessionUsageLedgerCoordinator;
   private readonly usageRuntimeCoordinator: SessionUsageRuntimeCoordinator;
+  private readonly usageAsyncCoordinator: SessionUsageAsyncCoordinator;
   private readonly eventRouter: SessionEventRouter;
   private readonly switchCoordinator: SessionSwitchCoordinator;
   private readonly promptCoordinator: SessionPromptCoordinator;
@@ -952,6 +954,7 @@ export class SessionManager implements SessionPort {
     this.persistenceCoordinator = assembled.persistenceCoordinator;
     this.usageLedgerCoordinator = assembled.usageLedgerCoordinator;
     this.usageRuntimeCoordinator = assembled.usageRuntimeCoordinator;
+    this.usageAsyncCoordinator = assembled.usageAsyncCoordinator;
     this.eventRouter = assembled.eventRouter;
     this.switchCoordinator = assembled.switchCoordinator;
     this.promptCoordinator = assembled.promptCoordinator;
@@ -2009,7 +2012,10 @@ export class SessionManager implements SessionPort {
   }
 
   /** 本会话 AI 编辑过的文件清单（含 +/- 与变更类型）。 */
-  async changesList(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionChangeEntry[]> {
+  async changesList(
+    sessionId: string,
+    opts?: import('@shared/changesVisibility').ChangesListOptions,
+  ): Promise<SessionChangeEntry[]> {
     return this.lifecycleOpsCoordinator.changesList(sessionId, opts);
   }
 
@@ -2061,8 +2067,12 @@ export class SessionManager implements SessionPort {
       }
     }
     this.lifecycleOpsCoordinator.invalidateChangesSession(sessionId);
-    this.changes.clearDiffCaches?.();
-    return this.lifecycleOpsCoordinator.changesList(sessionId);
+    if (s) {
+      this.changes.clearDiffCachesForSession?.(sessionId, s.meta.cwd);
+    } else {
+      this.changes.clearDiffCaches?.();
+    }
+    return this.lifecycleOpsCoordinator.changesList(sessionId, { mode: 'safetyGate' });
   }
 
   async pathClaimants(
@@ -2163,8 +2173,7 @@ export class SessionManager implements SessionPort {
   }
 
   async invalidateChangesForTarget(targetKey: string, scope: 'checkout' | 'repo'): Promise<void> {
-    this.changes.clearDiffCaches?.();
-    invalidateGitClassifyInflight(scope === 'checkout' ? targetKey : undefined);
+    invalidateGitClassifyInflight(targetKey, scope);
     const norm = (p: string): string => {
       try {
         return workspacePathKey(canonicalWorkspaceRoot(p));
@@ -2174,6 +2183,7 @@ export class SessionManager implements SessionPort {
     };
     const needle = scope === 'checkout' ? norm(targetKey) : targetKey;
     const needlePrefix = needle.endsWith('/') ? needle : `${needle}/`;
+    const affectedRoots = new Set<string>(scope === 'checkout' ? [targetKey] : []);
     const lockCache = new Map<string, string>();
     const topCache = new Map<string, string>();
     const getLockKey = async (r: string): Promise<string> => {
@@ -2193,6 +2203,7 @@ export class SessionManager implements SessionPort {
       topCache.set(k, top);
       return top;
     };
+    const matchedSessionIds: string[] = [];
     for (const s of this.sessions.values()) {
       if (s.meta.chatMode !== 'work') continue;
       const roots = new Set<string>(this.effectiveWorkspaceRoots(s.meta));
@@ -2204,19 +2215,25 @@ export class SessionManager implements SessionPort {
           const rk = norm(r);
           if (rk === needle || (rk.startsWith(needlePrefix) && (await getTopKey(r)) === needle)) {
             matched = true;
-            break;
+            affectedRoots.add(r);
           }
         } else {
           if ((await getLockKey(r)) === needle) {
             matched = true;
-            break;
+            affectedRoots.add(r);
           }
         }
       }
       if (matched) {
-        this.lifecycleOpsCoordinator.invalidateChangesSession(s.meta.id);
-        this.eventRouter.domainEvents.emitSessionChangesInvalidated(s.meta.id);
+        matchedSessionIds.push(s.meta.id);
       }
+    }
+    if (affectedRoots.size > 0) {
+      this.changes.clearDiffCaches?.([...affectedRoots]);
+    }
+    for (const sid of matchedSessionIds) {
+      this.lifecycleOpsCoordinator.invalidateChangesSession(sid);
+      this.eventRouter.domainEvents.emitSessionChangesInvalidated(sid);
     }
   }
 
@@ -2288,6 +2305,12 @@ export class SessionManager implements SessionPort {
   /** 查询主进程权威消息库中是否存在指定消息 ID。 */
   messageExists(sessionId: string, messageId: string): boolean {
     return this.lifecycleOpsCoordinator.messageExists(sessionId, messageId);
+  }
+
+  /** 冷态感知的消息存在性查询（零同步读盘、零常驻污染，供 `session:message-exists` IPC）。 */
+  async messageExistsAsync(sessionId: string, messageId: string): Promise<boolean> {
+    if (!this.sessions.has(sessionId)) return false;
+    return this.messageStore.messageExistsAsync(sessionId, messageId);
   }
 
   /**
@@ -2957,10 +2980,11 @@ export class SessionManager implements SessionPort {
   }
 
   async delete(sessionId: string, opts?: { worktreeForce?: boolean }): Promise<void> {
-    return this.persistenceCoordinator.contextSeedStore.withReady(
+    await this.persistenceCoordinator.contextSeedStore.withReady(
       () => this.lifecycleOpsCoordinator.delete(sessionId, opts),
       { sessionId },
     );
+    await this.changes.flushLedgers(sessionId);
   }
 
   /** worktree 删除预检（渲染层确认框数据源）；非 worktree 会话 = null。 */
@@ -3283,6 +3307,71 @@ export class SessionManager implements SessionPort {
     return this.messageStore.getForDesktopAsync(sessionId);
   }
 
+  /** 热冷统一消息分页读取（单页严格 ≤512 KiB，冷态零同步读盘、不污染常驻缓存）。 */
+  getMessagePage(
+    sessionId: string,
+    req?: import('@shared/messagePage').MessagePageRequest,
+  ): Promise<import('@shared/messagePage').MessagePageResult> {
+    if (!this.sessions.has(sessionId)) {
+      return Promise.resolve({
+        sessionId,
+        storeRev: 0,
+        totalCount: 0,
+        startIndex: 0,
+        endIndex: 0,
+        hasBefore: false,
+        hasAfter: false,
+        messages: [],
+        approxBytes: 0,
+      });
+    }
+    return this.messageStore.getMessagePageAsync(sessionId, req);
+  }
+
+  /** 会话全史轻索引（回合目录 / 待办计划 / 切换前错误 / 赛马锚点，冷态不触发常驻污染）。 */
+  getHistoryIndex(sessionId: string): Promise<import('@shared/messagePage').MessageHistoryIndex> {
+    if (!this.sessions.has(sessionId)) {
+      return Promise.resolve({
+        sessionId,
+        storeRev: 0,
+        totalCount: 0,
+        tailId: null,
+        latestTurnId: 0,
+        turns: [],
+        preSwitchErrorIds: [],
+        raceAnchors: [],
+      });
+    }
+    return this.messageStore.getHistoryIndexAsync(sessionId);
+  }
+
+  /** 按需读取单条消息的完整外置正文（工具卡/用户选区/超大文本统一无损回读）。 */
+  async readMessageBody(
+    sessionId: string,
+    messageId: string,
+  ): Promise<import('@shared/messagePage').MessageBodyResult | null> {
+    if (!this.sessions.has(sessionId)) return null;
+    return (await this.messageStore.readMessageBodyAsync(sessionId, messageId)) ?? null;
+  }
+
+  /** 冷态感知单条原始消息读取（供远端 `session.messageBody` 在冷会话上保留结构化字段，零常驻污染）。 */
+  async readMessageColdAwareAsync(
+    sessionId: string,
+    messageId: string,
+  ): Promise<UnifiedMessage | undefined> {
+    if (!this.sessions.has(sessionId)) return undefined;
+    return this.messageStore.readMessageColdAwareAsync(sessionId, messageId);
+  }
+
+  /** 按需同步读取单条用户消息的外置选区（供手机端 `session.messageBody` 复用）。 */
+  readUserSelectionsSync(
+    sessionId: string,
+    msg: Extract<UnifiedMessage, { kind: 'user' }>,
+  ): import('@shared/types').ChatSelection[] | undefined {
+    if (!this.sessions.has(sessionId)) return undefined;
+    return this.messageStore.readUserSelectionsSync(sessionId, msg);
+  }
+
   /** 实况卡片专用轻量尾段读取：只取最近 `maxTurns`（默认 2）轮，避免全量读盘与常驻抖动。 */
   getRecentTurnsForDesktop(sessionId: string, maxTurns = 2): Promise<SessionMessagesTailResult> {
     if (!this.sessions.has(sessionId)) {
@@ -3309,20 +3398,34 @@ export class SessionManager implements SessionPort {
     return this.messageStore.readTranscriptSync(sessionId, messageId);
   }
 
-  /** 按需异步读取单张工具卡的外置 `content.diff` / `content.text`（支持内联与侧车外置，零截断）。 */
+  /** 按需异步读取单张工具卡的外置 `diff` / `text` / `patch` / `input` / `taskPrompt`（支持内联与侧车外置，零截断）。 */
   async readMessageToolBlobs(
     sessionId: string,
     messageId: string,
-  ): Promise<{ diff?: { path: string; oldText?: string; newText?: string }; text?: string } | null> {
+  ): Promise<{
+    diff?: { path: string; oldText?: string; newText?: string };
+    text?: string;
+    patch?: string;
+    input?: string;
+    taskPrompt?: string;
+  } | null> {
     if (!this.sessions.has(sessionId)) return null;
     return (await this.messageStore.readToolBlobsAsync(sessionId, messageId)) ?? null;
   }
 
-  /** 按需同步读取单张工具卡的外置 `content.diff` / `content.text`（供手机端 `session.messageBody` / `race.messageBody` 复用）。 */
+  /** 按需同步读取单张工具卡的外置 `diff` / `text` / `patch` / `input` / `taskPrompt`（供手机端 `session.messageBody` / `race.messageBody` 复用）。 */
   readMessageToolBlobsSync(
     sessionId: string,
     messageId: string,
-  ): { diff?: { path: string; oldText?: string; newText?: string }; text?: string } | undefined {
+  ):
+    | {
+        diff?: { path: string; oldText?: string; newText?: string };
+        text?: string;
+        patch?: string;
+        input?: string;
+        taskPrompt?: string;
+      }
+    | undefined {
     if (!this.sessions.has(sessionId)) return undefined;
     return this.messageStore.readToolBlobsSync(sessionId, messageId);
   }
@@ -3520,6 +3623,19 @@ export class SessionManager implements SessionPort {
     return this.usageRuntimeCoordinator.sessionUsageCost(sessionId);
   }
 
+  /** 非驻留异步版单会话累计费用：冷会话全程走 `readMessagesColdAsync`，零同步读盘、不污染常驻集。 */
+  sessionUsageCostAsync(sessionId: string): Promise<SessionUsageCost> {
+    return this.usageAsyncCoordinator.sessionUsageCostAsync(sessionId);
+  }
+
+  /** 单回合预估费用异步入口：冷读定位目标 `turn_end`，零 `MessageStore.get()`。 */
+  sessionTurnUsageCostsAsync(
+    sessionId: string,
+    messageIds: ReadonlySet<string>,
+  ): Promise<TurnUsageCost[]> {
+    return this.usageAsyncCoordinator.sessionTurnUsageCostsAsync(sessionId, messageIds);
+  }
+
   /** 读取单会话当前累计用量与费用快照（不含赛马归并；用于派生会话终止回收前留档）。 */
   snapshotSessionUsage(sessionId: string): {
     usage: UsageInfo;
@@ -3555,6 +3671,11 @@ export class SessionManager implements SessionPort {
   /** 聚合各会话消息文件里的 turn_end 用量（含统一折算 USD 的费用估算）：requests 口径为 */
   usageStats(query: UsageStatsQuery): UsageStatsResult {
     return this.usageLedgerCoordinator.usageStats(query);
+  }
+
+  /** 异步全量用量统计：冷会话零 `statSync`/`readFileSync`，有界并发 + 8ms 时间片让出事件循环。 */
+  usageStatsAsync(query: UsageStatsQuery): Promise<UsageStatsResult> {
+    return this.usageAsyncCoordinator.usageStatsAsync(query);
   }
 
   /** 会话的**权威来源行**（幻影检查点行判据的比对基）：消息文件 `turn_end` ∪ 回退台账 ∪ 删除台账。 */
@@ -3602,6 +3723,7 @@ export class SessionManager implements SessionPort {
     this.eventRouter.disposeAllSessionResources();
     await this.runtimeLifecycle.disposeAll();
     this.sharedMcpRouter?.retireAllDirectSessions();
+    await this.changes.flushLedgers();
     await this.messageMetaIndex.dispose();
     this.turnInvariants.dispose();
     this.towerOps.clearAll();
@@ -4031,6 +4153,7 @@ export class SessionManager implements SessionPort {
       discardOpenPendingTurn: (sessionId: string) => sm.changes.discardOpenPendingTurn(sessionId),
       persistenceCoordinator: sm.persistenceCoordinator,
       usageLedgerCoordinator: sm.usageLedgerCoordinator,
+      usageAsyncCoordinator: sm.usageAsyncCoordinator,
       steerEcho: sm.steerEcho,
       queueCoordinator: sm.queueCoordinator,
       outbox: sm.outbox,

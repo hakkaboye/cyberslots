@@ -36,6 +36,8 @@ export interface StreamViewportProps {
   stick: Pick<StickToBottomApi, 'scrollRef' | 'contentRef' | 'atBottom' | 'onScroll' | 'scrollToBottom' | 'interrupt'> &
     Partial<Pick<StickToBottomApi, 'jumpToTop' | 'acknowledgePrependScroll'>>;
   hasRestoreRatio?: boolean;
+  /** 锚点滚动恢复目标消息 id（优先于 hasRestoreRatio，首帧仅挂局部锚点窗口）。 */
+  restoreAnchorId?: string;
   onScroll?: UIEventHandler<HTMLDivElement>;
   onBeforeJump?: () => void;
   scrollerStyle?: CSSProperties;
@@ -61,6 +63,7 @@ export function StreamViewport({
   messages,
   stick,
   hasRestoreRatio = false,
+  restoreAnchorId,
   onScroll,
   onBeforeJump,
   scrollerStyle,
@@ -82,16 +85,40 @@ export function StreamViewport({
   stickInterruptRef.current = stick.interrupt;
   const stickJumpRef = useRef(stick.jumpToTop);
   stickJumpRef.current = stick.jumpToTop;
-  const ensureMountedRef = useRef<(() => void) | null>(null);
+  const ensureMountedRef = useRef<((targetMessageId?: string) => void) | null>(null);
+  const jumpToTailRef = useRef<(() => boolean) | null>(null);
   const [mountedBatchVersion, setMountedBatchVersion] = useState(0);
+  const [hasHiddenSuffix, setHasHiddenSuffix] = useState(false);
+  const hasHiddenSuffixRef = useRef(false);
+  hasHiddenSuffixRef.current = hasHiddenSuffix;
   const stickAckRef = useRef(stick.acknowledgePrependScroll);
   stickAckRef.current = stick.acknowledgePrependScroll;
-  const handleEnsureMessageMounted = useCallback(() => {
-    ensureMountedRef.current?.();
+  const stickScrollToBottomRef = useRef(stick.scrollToBottom);
+  stickScrollToBottomRef.current = stick.scrollToBottom;
+  const handleEnsureMessageMounted = useCallback((targetMessageId?: string) => {
+    ensureMountedRef.current?.(targetMessageId);
   }, []);
+  const handleAfterWindowShift = useCallback((wasNotScrollable: boolean) => {
+    stickAckRef.current?.({ wasNotScrollable });
+  }, []);
+  const handleHiddenSuffixChange = useCallback((hidden: boolean) => {
+    hasHiddenSuffixRef.current = hidden;
+    setHasHiddenSuffix(hidden);
+  }, []);
+  const handleBackToBottom = useCallback(() => {
+    const teleported = jumpToTailRef.current?.() === true;
+    if (teleported) {
+      // 从搜索锚点窗口瞬移回尾部 40 项时同步置底，避免 smooth 跨过新建的 4800px 顶部占位触发 directIo 风暴并中途停滞。
+      const el = stick.scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }
+    stickScrollToBottomRef.current();
+  }, [stick.scrollRef]);
   const lastBatchVersionAtRef = useRef(Number.NEGATIVE_INFINITY);
   const trailingBatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
+    setHasHiddenSuffix(false);
+    hasHiddenSuffixRef.current = false;
     lastBatchVersionAtRef.current = Number.NEGATIVE_INFINITY;
     if (trailingBatchTimerRef.current !== null) {
       clearTimeout(trailingBatchTimerRef.current);
@@ -104,8 +131,9 @@ export function StreamViewport({
       }
     };
   }, [sessionId]);
-  const handleMountedBatch = useCallback((meta?: { done: boolean }) => {
+  const handleMountedBatch = useCallback((meta?: { done: boolean; kind?: 'prefix' | 'suffix' | 'recenter' | 'tail' }) => {
     const done = meta?.done === true;
+    const kind = meta?.kind ?? 'prefix';
     const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
     if (done) {
       if (trailingBatchTimerRef.current !== null) {
@@ -133,7 +161,10 @@ export function StreamViewport({
         }, Math.max(0, MOUNTED_BATCH_VERSION_THROTTLE_MS - elapsed));
       }
     }
-    stickAckRef.current?.({ snapToBottomIfFollowing: true });
+    // 仅常规前缀补挂且尾部贴底时允许 snapToBottomIfFollowing；锚点重定位与后缀补挂严禁拽底（防锁死在 4800px 底部占位）。
+    if (kind === 'prefix') {
+      stickAckRef.current?.({ snapToBottomIfFollowing: !hasHiddenSuffixRef.current });
+    }
   }, []);
   const fallbackBeforeJump = useCallback(() => stickInterruptRef.current(), []);
   // TurnRail / QuestionPin 均已在 jump() 顶部、onEnsureMessageMounted 之前调用 onBeforeJump={resolvedBeforeJump}，
@@ -182,11 +213,18 @@ export function StreamViewport({
       messages={messages}
       fetchTurnCosts={fetchTurnCosts}
       disableTranscriptHost={disableTranscriptHost}
-      progressiveMount={surface === 'main'}
+      progressiveMount={profile.progressiveMount.enabled}
+      perfSurface={surface === 'mission-zoom' ? 'mission-zoom' : undefined}
       atBottom={stick.atBottom}
       hasRestoreRatio={hasRestoreRatio}
+      restoreAnchorId={restoreAnchorId}
       ensureMountedRef={ensureMountedRef}
+      jumpToTailRef={jumpToTailRef}
       onMountedBatch={handleMountedBatch}
+      onHiddenSuffixChange={handleHiddenSuffixChange}
+      scrollRef={profile.progressiveMount.enabled && surface !== 'mission-card' ? stick.scrollRef : undefined}
+      contentRef={profile.progressiveMount.enabled && surface !== 'mission-card' ? stick.contentRef : undefined}
+      onAfterWindowShift={profile.progressiveMount.enabled && surface !== 'mission-card' ? handleAfterWindowShift : undefined}
       allowTurnChanges={allowTurnChanges}
     />
   ) : null;
@@ -242,7 +280,7 @@ export function StreamViewport({
           />
         )}
         {profile.backToBottom.enabled && (
-          <BackToBottom show={messages.length > 0 && !stick.atBottom} onClick={stick.scrollToBottom} />
+          <BackToBottom show={messages.length > 0 && (!stick.atBottom || hasHiddenSuffix)} onClick={handleBackToBottom} />
         )}
         {footerOverlay}
       </div>

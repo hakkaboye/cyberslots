@@ -59,9 +59,22 @@ function readBaseline(): EnvelopeBaseline {
   return parsed;
 }
 
+function sha256File(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+function isCiEnvTruthy(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const v = raw.trim().toLowerCase();
+  return v.length > 0 && v !== '0' && v !== 'false';
+}
+
 function acceptRegression(metrics: Metrics): Metric | undefined {
   const metric = process.env.CS_ENVELOPE_ACCEPT_METRIC as Metric | undefined;
   if (!metric) return undefined;
+  if (isCiEnvTruthy(process.env.GITHUB_ACTIONS) || isCiEnvTruthy(process.env.CI)) {
+    throw new Error('accept-regression is forbidden in CI / GITHUB_ACTIONS');
+  }
   if (!METRICS.includes(metric)) throw new Error(`unknown envelope metric ${metric}`);
   const reason = process.env.CS_ENVELOPE_ACCEPT_REASON?.trim();
   if (!reason) throw new Error('accept-regression requires a reason');
@@ -204,6 +217,7 @@ afterEach(() => {
 describe('global performance cost envelope', () => {
   it('keeps stable seam counters within the ratchet and preserves exact results', async () => {
     expect(existsSync(BASELINE_PATH)).toBe(true);
+    const baselineHashBefore = sha256File(BASELINE_PATH);
     const { metrics, correctnessHash } = await runCompositeLoad();
     const expectedHash = createHash('sha256').update(JSON.stringify({
       finalTexts: Array.from({ length: 16 }, () => Array.from({ length: 200 }, (_, frame) => `frame-${frame}`).join('')),
@@ -211,8 +225,38 @@ describe('global performance cost envelope', () => {
       ipcResult: { ok: true },
     })).digest('hex');
     expect(correctnessHash).toBe(expectedHash);
-    acceptRegression(metrics);
+    const accepted = acceptRegression(metrics);
+    if (!accepted) {
+      expect(sha256File(BASELINE_PATH)).toBe(baselineHashBefore);
+    }
     const baseline = readBaseline();
     for (const metric of METRICS) expect(metrics[metric], metric).toBeLessThanOrEqual(baseline.metrics[metric]);
+  });
+
+  it('refuses self-mutating baseline acceptance under GITHUB_ACTIONS or CI and leaves baseline hash unchanged', () => {
+    const beforeHash = sha256File(BASELINE_PATH);
+    const prevGha = process.env.GITHUB_ACTIONS;
+    const prevCi = process.env.CI;
+    try {
+      process.env.CS_ENVELOPE_ACCEPT_METRIC = 'projectorSetCalls';
+      process.env.CS_ENVELOPE_ACCEPT_REASON = 'ci-bypass-probe';
+      process.env.GITHUB_ACTIONS = 'true';
+      expect(() => acceptRegression({ ...INITIAL_BASELINE_FLOOR, projectorSetCalls: 99 })).toThrow(
+        /forbidden in CI/i,
+      );
+      expect(sha256File(BASELINE_PATH)).toBe(beforeHash);
+
+      delete process.env.GITHUB_ACTIONS;
+      process.env.CI = 'true';
+      expect(() => acceptRegression({ ...INITIAL_BASELINE_FLOOR, projectorSetCalls: 99 })).toThrow(
+        /forbidden in CI/i,
+      );
+      expect(sha256File(BASELINE_PATH)).toBe(beforeHash);
+    } finally {
+      if (prevGha === undefined) delete process.env.GITHUB_ACTIONS;
+      else process.env.GITHUB_ACTIONS = prevGha;
+      if (prevCi === undefined) delete process.env.CI;
+      else process.env.CI = prevCi;
+    }
   });
 });

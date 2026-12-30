@@ -122,8 +122,8 @@ import {
   assertPiProtocolVersion,
   piSpawnEnv,
   piCliIdentity,
-  probePiVersion,
-  resolvePiCli,
+  probePiVersionAsync,
+  resolvePiCliAsync,
   writePiMcpExtension,
   type PiMcpServerSpec,
 } from './resolvePi';
@@ -328,13 +328,20 @@ export class PiAdapter
   // ---------------------------------------------------------------- 生命周期
 
   async start(): Promise<{ engineSessionId: string }> {
+    if (this.disposed) {
+      throw new Error(L('Pi 适配器已释放', 'Pi adapter has been disposed'));
+    }
     if (this.started) return { engineSessionId: this.engineSessionId };
     this.resetReadOnlyToolFaceState();
     this.toolCards.clear({ keepSettled: true });
     this.kernel.applyIntent(decodePiSessionStatusFrame('starting'));
 
-    const probe = this.opts.probeVersion ?? probePiVersion;
-    const cliVersion = probe(this.opts.cliPath);
+    const cliVersion = this.opts.probeVersion
+      ? this.opts.probeVersion(this.opts.cliPath)
+      : await probePiVersionAsync(this.opts.cliPath);
+    if (this.disposed) {
+      throw new Error(L('Pi 适配器已释放', 'Pi adapter has been disposed'));
+    }
     assertPiProtocolVersion(cliVersion);
     if (this.readOnly) {
       this.readOnlyToolMode =
@@ -426,8 +433,12 @@ export class PiAdapter
     }
 
     this.activeArgs = [...args];
-    const resolveSpawn = this.opts.resolveSpawn ?? resolvePiCli;
-    const spec = resolveSpawn(args, this.opts.cliPath);
+    const spec = this.opts.resolveSpawn
+      ? this.opts.resolveSpawn(args, this.opts.cliPath)
+      : await resolvePiCliAsync(args, this.opts.cliPath);
+    if (this.disposed) {
+      throw new Error(L('Pi 适配器已释放', 'Pi adapter has been disposed'));
+    }
     // 与探针/快照共用同一 CLI 身份键：优先 resolver 产出的实际入口。
     this.cliIdentity = spec.entry ?? (piCliIdentity(this.opts.cliPath) || this.opts.cliPath?.trim() || spec.command);
     // 同步交接无 identity 读取的权威路径：本次启动就是「当前 CLI」，不必等

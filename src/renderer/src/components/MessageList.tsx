@@ -14,15 +14,15 @@
  *    进行态标签，指示器不再重复同一个词（避免两行 Thinking 挨着）。
  */
 
-import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
+import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
 import { Telescope, TerminalSquare } from 'lucide-react';
 import { isPinnableQuestion } from '@shared/questionPin';
 
-import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
+import type { TurnUsageCost, UnifiedMessage } from '@shared/types';
+import type { TurnMetrics } from '@shared/usageSummary';
 import { toolGroupSummary } from '@shared/turnFold';
-import { buildTurnPromptIds, filterTurnPromptIds } from '@shared/turnChanges';
-import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
+import { filterTurnPromptIds } from '@shared/turnChanges';
 import {
   resolveWorkedExpansionId,
   useStreamExpansion,
@@ -31,6 +31,37 @@ import {
 import { useChatStore } from '../store/chatStore';
 import { antigravityModelsForSession } from '../store/antigravityCatalogLoader';
 import { scrollParentOf, useLatchedNearViewport } from '../hooks/useLatchedNearViewport';
+import { hasActiveQuickZoom, noteQuickZoomRenderMetrics } from '../log/quickZoomPerf';
+import { hasActiveSearchNavigation, noteSearchMountMetrics } from '../log/searchNavPerf';
+import { perfNow } from '@shared/perfWindow';
+import {
+  createEmptyMessageListDerivedCache,
+  deriveMessageListClosedTurnState,
+  diffTurnCostRequests,
+  type MessageListDerivedCache,
+} from './messageListDerivedCache';
+import {
+  canEvictTailPinnedWindow,
+  computeAnchorWindow,
+  createInitialMountWindow,
+  isPlaceholderOutsideRoot,
+  nextMountStateAfterTailEvict,
+  PROGRESSIVE_BATCH_SIZE,
+  PROGRESSIVE_FAST_BATCH_SIZE,
+  PROGRESSIVE_IDLE_TIMEOUT_MS,
+  PROGRESSIVE_INITIAL_TAIL,
+  PROGRESSIVE_PRELOAD_MARGIN,
+  resolveEffectiveWindow,
+  stepPrefixWindow,
+  stepSuffixWindow,
+  type MountWindowState,
+} from './messageListMountWindow';
+import {
+  computeTailEvictProtectedMin,
+  getSelectionProtectedItemRange,
+  MeasuredHeightIndex,
+  renderItemHeightKey,
+} from './messageListHeightMap';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
 import { ACTIVITY_RAIL_AXIS_CLASS } from './RowIconSlot';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
@@ -47,8 +78,8 @@ import {
   UserBubbleStatusContext,
 } from './stream/MessageContexts';
 import { WorkedRow } from './stream/WorkedRow';
+import { WindowAnchorGuard } from './WindowAnchorGuard';
 import { BrandSpinner } from './brand';
-import { buildTurnConclusions } from './turnConclusion';
 import {
   collapseSnapshotRuns,
   shouldShowWorkingTail,
@@ -56,7 +87,6 @@ import {
   type GroupEntryOf,
   type RenderItemOf,
 } from '@shared/turnFold';
-import { collectPreSwitchErrorIds } from '@shared/engineSwitch';
 import { renderItemEqual, renderItemIds } from '@shared/streamItems';
 import {
   buildRenderItemsIncremental,
@@ -87,20 +117,6 @@ function renderItemHeadId(item: RenderItem): string | undefined {
   return renderItemIds(item)[0];
 }
 
-function turnMetricsEqual(a: TurnMetrics, b: TurnMetrics): boolean {
-  return (
-    a.calls === b.calls &&
-    a.estimatedCalls === b.estimatedCalls &&
-    a.llmMs === b.llmMs &&
-    a.toolCalls === b.toolCalls &&
-    a.toolMs === b.toolMs &&
-    a.wallMs === b.wallMs
-  );
-}
-
-const EMPTY_TURN_ENDS: UnifiedMessage[] = [];
-const EMPTY_TURN_COST_REQUESTS: TurnUsageCostRequest[] = [];
-const EMPTY_TURN_COST_STATE = { turnEnds: EMPTY_TURN_ENDS, requests: EMPTY_TURN_COST_REQUESTS };
 const EMPTY_TURN_COSTS: Record<string, TurnUsageCost> = Object.freeze({});
 
 function collectTurnEndIds(items: readonly RenderItem[], out: string[] = []): string[] {
@@ -110,16 +126,6 @@ function collectTurnEndIds(items: readonly RenderItem[], out: string[] = []): st
   }
   return out;
 }
-
-const PROGRESSIVE_INITIAL_TAIL = 40;
-const PROGRESSIVE_BATCH_SIZE = 12;
-/** 占位已直接露出在可视区内（如拖滚动条到顶 / 按 Home / 超短尾批不够一屏）时的加速批大小。 */
-const PROGRESSIVE_FAST_BATCH_SIZE = 32;
-/** 仅在离底上滑接近顶部占位时才按需前插：静止停在底部时不空跑后台批次，彻底消除分数高度
- *  前插引发的 scrollTop 整像素取整 ±0.5px/1px 持续抖动（实测 DPR=1.0/1.25）。 */
-const PROGRESSIVE_PRELOAD_MARGIN = '600px 0px';
-/** 仅在用户主动逼近占位触发懒加载时使用的 idle 截止窗口（ms），兼顾响应性与分帧让出。 */
-const PROGRESSIVE_IDLE_TIMEOUT_MS = 180;
 
 function findLastPinnableIndex(items: readonly RenderItem[]): number {
   for (let i = items.length - 1; i >= 0; i -= 1) {
@@ -144,10 +150,17 @@ function MessageList({
   fetchTurnCosts = true,
   disableTranscriptHost = false,
   progressiveMount = false,
+  perfSurface,
   atBottom = false,
   hasRestoreRatio = false,
+  restoreAnchorId,
   ensureMountedRef,
+  jumpToTailRef,
   onMountedBatch,
+  onHiddenSuffixChange,
+  scrollRef,
+  contentRef,
+  onAfterWindowShift,
   allowTurnChanges = false,
 }: {
   sessionId: string;
@@ -155,12 +168,24 @@ function MessageList({
   fetchTurnCosts?: boolean;
   disableTranscriptHost?: boolean;
   progressiveMount?: boolean;
+  /** 仅由 Quick Zoom 宿主显式透传，确保后台 2 轮实况卡与放大窗共用同一 sessionId 时互不串扰埋点。 */
+  perfSurface?: 'mission-zoom';
   /** 宿主当前是否贴底跟随：贴底态屏蔽离屏预载区触发（防止超短尾批在 1080p/1440p 首屏即落入预载区引发抖动）；
    *  仅当占位直接露出视口内或用户离底上滑时才启动前插。 */
   atBottom?: boolean;
   hasRestoreRatio?: boolean;
-  ensureMountedRef?: MutableRefObject<(() => void) | null>;
-  onMountedBatch?: (meta?: { done: boolean }) => void;
+  /** 锚点滚动恢复目标消息 id：首帧仅挂该锚点前后 41 项窗口，替代旧比例恢复的全量首屏挂载。 */
+  restoreAnchorId?: string;
+  ensureMountedRef?: MutableRefObject<((targetMessageId?: string) => void) | null>;
+  /** 处于搜索锚点局部窗口（尾部未挂全）时，点击「回到底部」一键切回尾部 40 项，避免逐批挂载数千条。返回是否发生瞬移。 */
+  jumpToTailRef?: MutableRefObject<(() => boolean) | null>;
+  onMountedBatch?: (meta?: { done: boolean; kind?: 'prefix' | 'suffix' | 'recenter' | 'tail' }) => void;
+  /** 通知宿主当前是否存在未挂载的尾部历史（锚点局部窗口态），用于保活「回到底部」按钮并抑制底部占位误触发贴底。 */
+  onHiddenSuffixChange?: (hidden: boolean) => void;
+  /** 宿主滚动容器与内容容器引用：供内嵌 WindowAnchorGuard 在同帧 DOM 提交前抓拍锚点并同步补偿顶部前插/回收位移。 */
+  scrollRef?: RefObject<HTMLDivElement>;
+  contentRef?: RefObject<HTMLDivElement>;
+  onAfterWindowShift?: (wasNotScrollable: boolean) => void;
   allowTurnChanges?: boolean;
 }): JSX.Element {
   // 订阅原始值字段而非 sessionMeta 整对象：sessions 列表克隆刷新时不击穿 MessageList / TurnStats memo。
@@ -203,76 +228,131 @@ function MessageList({
   const searchHighlight = useChatStore((s) => s.searchHighlight);
   const highlightId = searchHighlight?.sessionId === sessionId ? searchHighlight.messageId : undefined;
   const highlightNonce = searchHighlight?.sessionId === sessionId ? searchHighlight.nonce : undefined;
+  const trackMountPerf = highlightId != null || hasActiveSearchNavigation(sessionId);
+  const trackQuickZoomPerf = perfSurface === 'mission-zoom' && hasActiveQuickZoom(sessionId);
+  const renderStartedAt = trackMountPerf || trackQuickZoomPerf ? perfNow() : 0;
   // 主进程侧投递在途（cron/赛马等来源无 sending）：引擎启动/落库期同样算进行态。
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
   // 宿主回合**真实在途**（活动组流尾驻留的唯一宿主信号）：冷启动 starting、
   // 发送前 sending、投递期 dispatching 与 idle/closed/error 都不算 —— 否则历史
   // 缺 turn_end 的会话会被误判成仍在跑。
   const turnActive = status === 'running' || status === 'awaiting';
-  // 单条回答费用：仅当 turn_end 引用集合真变化时重建请求数组；
-  // 删掉 JSON.stringify 版本串，直接以稳定引用 turnCostRequests 作依赖，
-  // 且 ref 快照仅在提交后 useLayoutEffect 回写（满足契约 856 + 流式零 IPC / 零 stringify）。
-  const prevTurnCostRef = useRef<{
-    turnEnds: UnifiedMessage[];
-    requests: TurnUsageCostRequest[];
-  }>(EMPTY_TURN_COST_STATE);
-  const turnCostState = useMemo(() => {
-    if (!fetchTurnCosts) return EMPTY_TURN_COST_STATE;
-    const turnEnds: UnifiedMessage[] = [];
-    for (const m of messages) {
-      if (m.kind === 'turn_end') turnEnds.push(m);
-    }
-    const prev = prevTurnCostRef.current;
-    if (
-      prev.turnEnds.length === turnEnds.length &&
-      prev.turnEnds.every((m, idx) => m === turnEnds[idx])
-    ) {
-      return prev;
-    }
-    const requests: TurnUsageCostRequest[] = turnEnds.map((m) => {
-      const te = m as Extract<UnifiedMessage, { kind: 'turn_end' }>;
-      return {
-        messageId: te.id,
-        createdAt: te.createdAt,
-        usage: te.usage,
-        modelId: te.modelId,
-        resolvedModel: te.resolvedModel,
-      };
-    });
-    return { turnEnds, requests };
-  }, [messages, fetchTurnCosts]);
+  // 闭合回合派生表（费用请求 / 回合结论 / 单回合指标 / 切引擎前错误）共用流式尾增快路径缓存：
+  // 进行中回合 60Hz 尾部 delta 更新时零全表重扫、零对象分配，且 ref 回写放在提交后 useLayoutEffect（契约 856）。
+  const closedTurnCacheRef = useRef<MessageListDerivedCache>(createEmptyMessageListDerivedCache());
+  const closedTurnDerived = useMemo(
+    () =>
+      deriveMessageListClosedTurnState(
+        messages,
+        fetchTurnCosts,
+        closedTurnCacheRef.current,
+        allowTurnChanges,
+        sessionCreatedAt,
+      ),
+    [messages, fetchTurnCosts, allowTurnChanges, sessionCreatedAt],
+  );
   useLayoutEffect(() => {
-    prevTurnCostRef.current = turnCostState;
-  }, [turnCostState]);
-  const turnCostRequests = turnCostState.requests;
+    closedTurnCacheRef.current = closedTurnDerived;
+  }, [closedTurnDerived]);
+  const turnCostRequests = closedTurnDerived.turnCostState.requests;
+  const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
   const userPricing = useChatStore((s) => s.settings?.userPricing);
   const pricingExcluded = useChatStore((s) => s.settings?.pricingExcluded);
   const [turnCosts, setTurnCosts] = useState<Record<string, TurnUsageCost>>(EMPTY_TURN_COSTS);
+  const turnCostSigsRef = useRef<Map<string, string>>(new Map());
+  const turnCostGenRef = useRef<{
+    sessionId: string;
+    cnyRate: number;
+    userPricing: typeof userPricing;
+    pricingExcluded: typeof pricingExcluded;
+  } | null>(null);
+  const turnCostReqSeqRef = useRef(0);
+  const pendingReplaceAllTurnCostsRef = useRef(false);
   useEffect(() => {
     let alive = true;
+    const prevGen = turnCostGenRef.current;
+    const pricingChanged =
+      !prevGen ||
+      prevGen.sessionId !== sessionId ||
+      prevGen.cnyRate !== cnyRate ||
+      prevGen.userPricing !== userPricing ||
+      prevGen.pricingExcluded !== pricingExcluded;
+    if (pricingChanged) {
+      turnCostGenRef.current = { sessionId, cnyRate, userPricing, pricingExcluded };
+      turnCostSigsRef.current.clear();
+      pendingReplaceAllTurnCostsRef.current = true;
+      // 同步清空旧会话/旧汇率价格，防 IPC 被抢占或失败时旧价残留在新会话/新汇率下。
+      setTurnCosts((prev) => (Object.keys(prev).length === 0 ? prev : EMPTY_TURN_COSTS));
+    }
     if (!fetchTurnCosts || turnCostRequests.length === 0) {
+      turnCostReqSeqRef.current += 1;
+      turnCostSigsRef.current.clear();
+      pendingReplaceAllTurnCostsRef.current = false;
       setTurnCosts((prev) => (Object.keys(prev).length === 0 ? prev : EMPTY_TURN_COSTS));
       return () => {
         alive = false;
       };
     }
-    void window.cyberslots
-      .turnUsageCosts(sessionId, turnCostRequests)
-      .then((list) => {
-        if (!alive) return;
+    const { pending, pendingSigs, removedIds } = diffTurnCostRequests(turnCostRequests, turnCostSigsRef.current);
+    if (removedIds.length > 0) {
+      for (const id of removedIds) turnCostSigsRef.current.delete(id);
+      setTurnCosts((prev) => {
+        let changed = false;
         const next: Record<string, TurnUsageCost> = {};
-        for (const item of list) next[item.messageId] = item;
-        setTurnCosts(next);
+        for (const [k, v] of Object.entries(prev)) {
+          if (removedIds.includes(k)) {
+            changed = true;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? (Object.keys(next).length === 0 ? EMPTY_TURN_COSTS : next) : prev;
+      });
+    }
+    if (pending.length === 0) {
+      return () => {
+        alive = false;
+      };
+    }
+    const seq = (turnCostReqSeqRef.current += 1);
+    const replaceAll = pricingChanged || pendingReplaceAllTurnCostsRef.current;
+    void window.cyberslots
+      .turnUsageCosts(sessionId, pending)
+      .then((list) => {
+        if (!alive || seq !== turnCostReqSeqRef.current) return;
+        const curGen = turnCostGenRef.current;
+        if (
+          !curGen ||
+          curGen.sessionId !== sessionId ||
+          curGen.cnyRate !== cnyRate ||
+          curGen.userPricing !== userPricing ||
+          curGen.pricingExcluded !== pricingExcluded
+        ) {
+          return;
+        }
+        pendingReplaceAllTurnCostsRef.current = false;
+        const byId = new Map<string, TurnUsageCost>();
+        for (const item of list) byId.set(item.messageId, item);
+        for (const [msgId, sig] of pendingSigs) {
+          turnCostSigsRef.current.set(msgId, sig);
+        }
+        setTurnCosts((prev) => {
+          const next: Record<string, TurnUsageCost> = replaceAll ? {} : { ...prev };
+          for (const [msgId] of pendingSigs) {
+            const item = byId.get(msgId);
+            if (item) next[msgId] = item;
+            else delete next[msgId];
+          }
+          return Object.keys(next).length === 0 ? EMPTY_TURN_COSTS : next;
+        });
       })
       .catch(() => undefined);
     return () => {
       alive = false;
     };
-  }, [sessionId, turnCostRequests, userPricing, pricingExcluded, fetchTurnCosts]);
+  }, [sessionId, turnCostRequests, cnyRate, userPricing, pricingExcluded, fetchTurnCosts]);
 
-  // 流式热路径：buildStream / 回合折叠 / 结论提取 / 活动判定都是 O(n)
-  // 遍历，只在 messages 引用变化（尾替换/边界折叠）时重算；否则每次无关
-  // store 更新（usage/models/草稿等）都会整段重扫长历史。
+  // 流式热路径：buildStream 增量构树只在 messages 引用变化（尾替换/边界折叠）时重算。
   const taskRunSettled =
     status !== undefined &&
     status !== 'starting' &&
@@ -297,39 +377,16 @@ function MessageList({
     streamCacheRef.current = streamResult.nextCache;
   }, [streamResult]);
   const items = streamResult.items;
-  const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
-  const rawTurnPromptIds = useMemo(
-    () => (allowTurnChanges ? buildTurnPromptIds(messages, sessionCreatedAt) : undefined),
-    [allowTurnChanges, messages, sessionCreatedAt],
-  );
+  const turnConclusions = closedTurnDerived.turnConclusions;
+  const rawTurnPromptIds = closedTurnDerived.rawTurnPromptIds;
   const changedPromptIds = useTurnChangedPromptIds(sessionId, allowTurnChanges);
   const turnPromptIds = useMemo(() => {
     if (!rawTurnPromptIds || changedPromptIds.size === 0) return undefined;
     const filtered = filterTurnPromptIds(rawTurnPromptIds, changedPromptIds);
     return filtered.size > 0 ? filtered : undefined;
   }, [rawTurnPromptIds, changedPromptIds]);
-  const preSwitchErrorIds = useMemo(() => collectPreSwitchErrorIds(messages), [messages]);
-  // 单回合过程指标：逐 id 值相等复用旧对象引用，ref 回写移至提交后 useLayoutEffect（契约 856）。
-  const prevTurnMetricsRef = useRef<Map<string, TurnMetrics>>(new Map());
-  const turnMetrics = useMemo(() => {
-    const raw = summarizeTurnMetrics(messages);
-    const prev = prevTurnMetricsRef.current;
-    const stabilized = new Map<string, TurnMetrics>();
-    let allSame = raw.size === prev.size;
-    for (const [id, metrics] of raw) {
-      const old = prev.get(id);
-      if (old && turnMetricsEqual(old, metrics)) {
-        stabilized.set(id, old);
-      } else {
-        allSame = false;
-        stabilized.set(id, metrics);
-      }
-    }
-    return allSame ? prev : stabilized;
-  }, [messages]);
-  useLayoutEffect(() => {
-    prevTurnMetricsRef.current = turnMetrics;
-  }, [turnMetrics]);
+  const preSwitchErrorIds = closedTurnDerived.preSwitchErrorIds;
+  const turnMetrics = closedTurnDerived.turnMetrics;
   // 「详细过程（CLI 风格）」折叠默认值：按本会话当前引擎 × 桌面设置 × Ctrl+O 覆盖解析。
   const verboseTranscript = useChatStore((s) => s.settings?.verboseTranscript);
   const foldOverride = useChatStore((s) => s.foldProfileOverride[sessionId]);
@@ -392,11 +449,19 @@ function MessageList({
     [sessionId, status, archived, sending, dispatching, undoing],
   );
   const hydrated = useChatStore((s) => s.ui[sessionId]?.hydrated === true);
-  const highlightHit = useMemo(
+  const highlightIndex = useMemo(
     () =>
-      highlightId != null &&
-      items.some((it) => renderItemIds(it).includes(highlightId)),
+      highlightId == null
+        ? -1
+        : items.findIndex((it) => renderItemIds(it).includes(highlightId)),
     [highlightId, items],
+  );
+  const restoreAnchorIndex = useMemo(
+    () =>
+      restoreAnchorId == null
+        ? -1
+        : items.findIndex((it) => renderItemIds(it).includes(restoreAnchorId)),
+    [restoreAnchorId, items],
   );
   const lastPinnable = useMemo(
     () => (progressiveMount ? findLastPinnableIndex(items) : -1),
@@ -406,89 +471,271 @@ function MessageList({
     () => (progressiveMount ? computeInitialStart(items, lastPinnable) : 0),
     [progressiveMount, items, lastPinnable],
   );
-  const [mountState, setMountState] = useState<{
-    sessionId: string;
-    hydrated: boolean;
-    seeded: boolean;
-    start: number;
-  }>(() => ({
+  const [mountState, setMountState] = useState<MountWindowState>(() =>
+    createInitialMountWindow({
+      progressiveMount,
+      sessionId,
+      hydrated,
+      itemsLength: items.length,
+      targetStart,
+      hasRestoreRatio,
+      restoreAnchorIndex,
+      highlightIndex,
+    }),
+  );
+  const seeded = mountState.sessionId === sessionId ? mountState.seeded || items.length > 0 : items.length > 0;
+  const effectiveWindow = resolveEffectiveWindow({
+    progressiveMount,
     sessionId,
     hydrated,
-    seeded: items.length > 0,
-    start: !progressiveMount || hasRestoreRatio || highlightHit ? 0 : targetStart,
-  }));
-  const seeded = mountState.sessionId === sessionId ? mountState.seeded || items.length > 0 : items.length > 0;
-  const isMountReset =
-    mountState.sessionId !== sessionId ||
-    (!mountState.hydrated && hydrated) ||
-    (!mountState.seeded && hydrated && items.length > PROGRESSIVE_INITIAL_TAIL);
-  const effectiveStart = !progressiveMount
-    ? 0
-    : isMountReset
-      ? hasRestoreRatio || highlightHit
-        ? 0
-        : targetStart
-      : hasRestoreRatio || (highlightHit && mountState.start > 0)
-        ? 0
-        : mountState.start <= 0 || items.length <= PROGRESSIVE_INITIAL_TAIL
-          ? 0
-          : mountState.start >= items.length
-            ? targetStart
-            : lastPinnable >= 0
-              ? Math.min(mountState.start, lastPinnable)
-              : Math.min(mountState.start, items.length - 1);
+    itemsLength: items.length,
+    targetStart,
+    lastPinnable,
+    hasRestoreRatio,
+    restoreAnchorIndex,
+    highlightIndex,
+    mountState,
+  });
+  const effectiveStart = effectiveWindow.start;
+  const effectiveEnd = effectiveWindow.end;
+  const effectiveEndState: number | null = effectiveWindow.endPinned ? null : effectiveEnd;
+
+  const [windowEpoch, setWindowEpoch] = useState(0);
+  const heightIndexRef = useRef<{ sessionId: string; index: MeasuredHeightIndex }>({
+    sessionId,
+    index: new MeasuredHeightIndex(),
+  });
+  if (heightIndexRef.current.sessionId !== sessionId) {
+    heightIndexRef.current = { sessionId, index: new MeasuredHeightIndex() };
+  }
 
   useLayoutEffect(() => {
     setMountState((prev) => {
       const nextSeeded = prev.sessionId === sessionId ? prev.seeded || items.length > 0 : items.length > 0;
-      const reset =
-        prev.sessionId !== sessionId ||
-        (!prev.hydrated && hydrated) ||
-        (!prev.seeded && hydrated && items.length > PROGRESSIVE_INITIAL_TAIL);
-      if (reset) {
+      if (effectiveWindow.isMountReset || effectiveWindow.recentered) {
         return prev.sessionId === sessionId &&
           prev.hydrated === hydrated &&
           prev.seeded === nextSeeded &&
-          prev.start === effectiveStart
+          prev.start === effectiveStart &&
+          prev.end === effectiveEndState
           ? prev
-          : { sessionId, hydrated, seeded: nextSeeded, start: effectiveStart };
+          : { sessionId, hydrated, seeded: nextSeeded, start: effectiveStart, end: effectiveEndState };
       }
-      const nextStart = Math.min(prev.start, effectiveStart);
-      if (prev.hydrated === hydrated && prev.seeded === nextSeeded && prev.start === nextStart) return prev;
-      return { sessionId, hydrated, seeded: nextSeeded, start: nextStart };
+      if (
+        prev.sessionId === sessionId &&
+        prev.hydrated === hydrated &&
+        prev.seeded === nextSeeded &&
+        prev.start === effectiveStart &&
+        prev.end === effectiveEndState
+      ) {
+        return prev;
+      }
+      return { sessionId, hydrated, seeded: nextSeeded, start: effectiveStart, end: effectiveEndState };
     });
-  }, [sessionId, hydrated, seeded, items.length, effectiveStart]);
+    if (effectiveWindow.recentered) {
+      setWindowEpoch((e) => e + 1);
+    }
+  }, [
+    sessionId,
+    hydrated,
+    seeded,
+    items.length,
+    effectiveStart,
+    effectiveEndState,
+    effectiveWindow.isMountReset,
+    effectiveWindow.recentered,
+  ]);
 
   const onMountedBatchRef = useRef(onMountedBatch);
   onMountedBatchRef.current = onMountedBatch;
-  const lastCommittedStartRef = useRef<{ sessionId: string; start: number }>({ sessionId, start: effectiveStart });
+  const lastCommittedWindowRef = useRef<{ sessionId: string; start: number; end: number; endPinned: boolean }>({
+    sessionId,
+    start: effectiveStart,
+    end: effectiveEnd,
+    endPinned: effectiveWindow.endPinned,
+  });
 
   useLayoutEffect(() => {
-    const prev = lastCommittedStartRef.current;
-    lastCommittedStartRef.current = { sessionId, start: effectiveStart };
-    if (prev.sessionId === sessionId && effectiveStart < prev.start) {
-      onMountedBatchRef.current?.({ done: effectiveStart === 0 });
+    const prev = lastCommittedWindowRef.current;
+    lastCommittedWindowRef.current = {
+      sessionId,
+      start: effectiveStart,
+      end: effectiveEnd,
+      endPinned: effectiveWindow.endPinned,
+    };
+    if (!effectiveWindow.isMountReset && prev.sessionId === sessionId) {
+      const kind = effectiveWindow.recentered
+        ? 'recenter'
+        : effectiveStart < prev.start
+          ? 'prefix'
+          : !prev.endPinned && effectiveEnd > prev.end
+            ? 'suffix'
+            : undefined;
+      if (kind) {
+        const done =
+          kind === 'prefix'
+            ? effectiveStart === 0
+            : kind === 'suffix'
+              ? effectiveEnd >= items.length
+              : true;
+        onMountedBatchRef.current?.({
+          done,
+          kind,
+        });
+      }
     }
-  }, [sessionId, effectiveStart]);
+  }, [sessionId, effectiveStart, effectiveEnd, effectiveWindow.endPinned, effectiveWindow.isMountReset, effectiveWindow.recentered, items.length]);
 
+  useLayoutEffect(() => {
+    if (!trackMountPerf) return;
+    if (items.length === 0 && !hydrated) return;
+    noteSearchMountMetrics({
+      sessionId,
+      totalItems: items.length,
+      mountedItems: Math.max(0, effectiveEnd - effectiveStart),
+      windowStart: effectiveStart,
+      windowEnd: effectiveEnd,
+      anchored: effectiveWindow.anchored,
+      mountMs: perfNow() - renderStartedAt,
+      hasHighlight: highlightIndex >= 0,
+      hydrated,
+      highlightNonce,
+    });
+  }, [trackMountPerf, sessionId, hydrated, items.length, effectiveStart, effectiveEnd, effectiveWindow.anchored, highlightIndex, highlightNonce]);
+
+  useLayoutEffect(() => {
+    if (!trackQuickZoomPerf) return;
+    noteQuickZoomRenderMetrics({
+      sessionId,
+      totalItems: items.length,
+      mountedItems: Math.max(0, effectiveEnd - effectiveStart),
+      progressiveMount,
+      renderMs: perfNow() - renderStartedAt,
+      hydrated,
+    });
+  }, [trackQuickZoomPerf, sessionId, messages, items.length, effectiveStart, effectiveEnd, progressiveMount, hydrated]);
+
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  // 程序化跳转（TurnRail / QuestionPin / jumpToTail）重锚定窗口时：
+  // 1) 同帧跳过 WindowAnchorGuard 反向滚动补偿；
+  // 2) 短暂暂停首尾占位自动扩/回收（~600ms），避免平滑滚动途中 bottomDirect 触发顶部回收把目标回合卸载。
+  const manualRecenterRef = useRef(false);
+  const jumpSettlingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [jumpSettling, setJumpSettling] = useState(false);
+  const beginProgrammaticJumpSettle = useCallback(() => {
+    if (jumpSettlingTimerRef.current) clearTimeout(jumpSettlingTimerRef.current);
+    setJumpSettling(true);
+    jumpSettlingTimerRef.current = setTimeout(() => {
+      jumpSettlingTimerRef.current = null;
+      setJumpSettling(false);
+    }, 600);
+  }, []);
+  useEffect(() => {
+    setJumpSettling(false);
+    if (jumpSettlingTimerRef.current) {
+      clearTimeout(jumpSettlingTimerRef.current);
+      jumpSettlingTimerRef.current = null;
+    }
+    return () => {
+      if (jumpSettlingTimerRef.current) {
+        clearTimeout(jumpSettlingTimerRef.current);
+        jumpSettlingTimerRef.current = null;
+      }
+    };
+  }, [sessionId]);
+  useLayoutEffect(() => {
+    manualRecenterRef.current = false;
+  });
   useEffect(() => {
     if (!ensureMountedRef) return;
-    const ensure = (): void => {
+    const ensure = (targetMessageId?: string): void => {
+      manualRecenterRef.current = true;
+      let windowChanged = false;
       flushSync(() => {
-        setMountState((prev) =>
-          prev.start === 0 && prev.sessionId === sessionId && prev.hydrated === hydrated && prev.seeded
-            ? prev
-            : { sessionId, hydrated, seeded: true, start: 0 },
-        );
+        if (targetMessageId) {
+          const curItems = itemsRef.current;
+          const idx = curItems.findIndex((it) => renderItemIds(it).includes(targetMessageId));
+          if (idx >= 0) {
+            const win = computeAnchorWindow(curItems.length, idx, targetStartRef.current);
+            setMountState((prev) => {
+              const curEnd = prev.end === null ? curItems.length : prev.end;
+              if (prev.sessionId === sessionId && prev.hydrated === hydrated && idx >= prev.start && idx < curEnd) {
+                return prev;
+              }
+              windowChanged = true;
+              return { sessionId, hydrated, seeded: true, start: win.start, end: win.end };
+            });
+            setWindowEpoch((e) => e + 1);
+            if (windowChanged) {
+              setPlaceholderVisibility({ sessionId, hydrated, near: false, direct: false });
+              setBottomVisibility({ sessionId, hydrated, near: false, direct: false });
+            }
+            return;
+          }
+        }
+        setMountState((prev) => {
+          if (
+            prev.start === 0 &&
+            prev.end === null &&
+            prev.sessionId === sessionId &&
+            prev.hydrated === hydrated &&
+            prev.seeded
+          ) {
+            return prev;
+          }
+          windowChanged = true;
+          return { sessionId, hydrated, seeded: true, start: 0, end: null };
+        });
       });
+      if (windowChanged) beginProgrammaticJumpSettle();
     };
     ensureMountedRef.current = ensure;
     return () => {
       if (ensureMountedRef.current === ensure) ensureMountedRef.current = null;
     };
-  }, [ensureMountedRef, sessionId, hydrated]);
+  }, [ensureMountedRef, sessionId, hydrated, beginProgrammaticJumpSettle]);
+
+  const targetStartRef = useRef(targetStart);
+  targetStartRef.current = targetStart;
+  useEffect(() => {
+    if (!jumpToTailRef) return;
+    const jumpToTail = (): boolean => {
+      // 若尚有未消费的 searchHighlight，必须先清掉，否则 resolveEffectiveWindow 会把窗口重新拉回锚点。
+      if (useChatStore.getState().searchHighlight?.sessionId === sessionId) {
+        useChatStore.setState({ searchHighlight: null });
+      }
+      let teleported = false;
+      manualRecenterRef.current = true;
+      flushSync(() => {
+        setMountState((prev) => {
+          if (prev.sessionId !== sessionId || prev.end === null) return prev;
+          teleported = true;
+          return {
+            sessionId,
+            hydrated,
+            seeded: true,
+            start: targetStartRef.current,
+            end: null,
+          };
+        });
+        if (teleported) {
+          setWindowEpoch((e) => e + 1);
+          setPlaceholderVisibility({ sessionId, hydrated, near: false, direct: false });
+          setBottomVisibility({ sessionId, hydrated, near: false, direct: false });
+        }
+      });
+      if (teleported) beginProgrammaticJumpSettle();
+      return teleported;
+    };
+    jumpToTailRef.current = jumpToTail;
+    return () => {
+      if (jumpToTailRef.current === jumpToTail) jumpToTailRef.current = null;
+    };
+  }, [jumpToTailRef, sessionId, hydrated, beginProgrammaticJumpSettle]);
 
   const placeholderRef = useRef<HTMLDivElement | null>(null);
+  const bottomPlaceholderRef = useRef<HTMLDivElement | null>(null);
   const hasIO = typeof IntersectionObserver !== 'undefined';
   const [placeholderVisibility, setPlaceholderVisibility] = useState<{
     sessionId: string;
@@ -496,6 +743,13 @@ function MessageList({
     near: boolean;
     direct: boolean;
   }>({ sessionId, hydrated, near: false, direct: false });
+  const [bottomVisibility, setBottomVisibility] = useState<{
+    sessionId: string;
+    hydrated: boolean;
+    near: boolean;
+    direct: boolean;
+  }>({ sessionId, hydrated, near: false, direct: false });
+  const highlightLocating = highlightId != null && highlightIndex >= 0;
   const placeholderNear = !hasIO
     ? true
     : placeholderVisibility.sessionId === sessionId &&
@@ -506,8 +760,27 @@ function MessageList({
     placeholderVisibility.sessionId === sessionId &&
     placeholderVisibility.hydrated === hydrated &&
     placeholderVisibility.direct;
-  const shouldLoadPrefix = !hasIO ? true : placeholderDirect || (placeholderNear && !atBottom);
   const hasHiddenPrefix = effectiveStart > 0;
+  const hasHiddenSuffix = effectiveEnd < items.length;
+  const onHiddenSuffixChangeRef = useRef(onHiddenSuffixChange);
+  onHiddenSuffixChangeRef.current = onHiddenSuffixChange;
+  useLayoutEffect(() => {
+    onHiddenSuffixChangeRef.current?.(hasHiddenSuffix);
+  }, [hasHiddenSuffix]);
+  const pausePlaceholders = highlightLocating || jumpSettling;
+  const shouldLoadPrefix =
+    !pausePlaceholders && (!hasIO ? true : placeholderDirect || (placeholderNear && (!atBottom || hasHiddenSuffix)));
+  const bottomNear = !hasIO
+    ? true
+    : bottomVisibility.sessionId === sessionId &&
+      bottomVisibility.hydrated === hydrated &&
+      bottomVisibility.near;
+  const bottomDirect =
+    hasIO &&
+    bottomVisibility.sessionId === sessionId &&
+    bottomVisibility.hydrated === hydrated &&
+    bottomVisibility.direct;
+  const shouldLoadSuffix = !pausePlaceholders && hasHiddenSuffix && (!hasIO ? true : bottomDirect || bottomNear);
 
   useEffect(() => {
     // 切换会话 / 水合状态 / 前缀显隐变化时无条件清零旧可见性，防快速 A→B→A 切回时旧 direct:true 残留误触发首帧 rAF 补挂。
@@ -558,7 +831,55 @@ function MessageList({
       nearIo.disconnect();
       directIo.disconnect();
     };
-  }, [progressiveMount, sessionId, hydrated, hasHiddenPrefix, hasIO]);
+  }, [progressiveMount, sessionId, hydrated, hasHiddenPrefix, hasIO, windowEpoch]);
+
+  useEffect(() => {
+    setBottomVisibility((prev) =>
+      !prev.near && !prev.direct && prev.sessionId === sessionId && prev.hydrated === hydrated
+        ? prev
+        : { sessionId, hydrated, near: false, direct: false },
+    );
+    if (!progressiveMount || !hasHiddenSuffix || !hasIO) return;
+    const el = bottomPlaceholderRef.current;
+    if (!el) return;
+    const root = scrollParentOf(el);
+    const nearIo = new IntersectionObserver(
+      (entries) => {
+        const latest = entries[entries.length - 1];
+        if (!latest) return;
+        const nextNear = latest.isIntersecting;
+        setBottomVisibility((prev) => {
+          const base =
+            prev.sessionId === sessionId && prev.hydrated === hydrated
+              ? prev
+              : { sessionId, hydrated, near: false, direct: false };
+          return base.near === nextNear ? prev : { ...base, near: nextNear };
+        });
+      },
+      { root, rootMargin: PROGRESSIVE_PRELOAD_MARGIN },
+    );
+    const directIo = new IntersectionObserver(
+      (entries) => {
+        const latest = entries[entries.length - 1];
+        if (!latest) return;
+        const nextDirect = latest.isIntersecting && (latest.boundingClientRect?.height ?? 0) > 0;
+        setBottomVisibility((prev) => {
+          const base =
+            prev.sessionId === sessionId && prev.hydrated === hydrated
+              ? prev
+              : { sessionId, hydrated, near: false, direct: false };
+          return base.direct === nextDirect ? prev : { ...base, direct: nextDirect };
+        });
+      },
+      { root, rootMargin: '0px' },
+    );
+    nearIo.observe(el);
+    directIo.observe(el);
+    return () => {
+      nearIo.disconnect();
+      directIo.disconnect();
+    };
+  }, [progressiveMount, sessionId, hydrated, hasHiddenSuffix, hasIO, windowEpoch]);
 
   useEffect(() => {
     if (!progressiveMount || effectiveStart <= 0 || !shouldLoadPrefix) return;
@@ -570,34 +891,23 @@ function MessageList({
     const batchSize = placeholderDirect ? PROGRESSIVE_FAST_BATCH_SIZE : PROGRESSIVE_BATCH_SIZE;
 
     const step = (): void => {
-      if (placeholderDirect) {
-        const el = placeholderRef.current;
-        if (el) {
-          const elRect = el.getBoundingClientRect();
-          if (elRect.height > 0) {
-            const root = scrollParentOf(el);
-            const rootRect = root ? root.getBoundingClientRect() : null;
-            const rootTop = rootRect ? rootRect.top : 0;
-            const rootBottom = rootRect ? rootRect.bottom : window.innerHeight;
-            const hasRootLayout = rootRect ? rootRect.height > 0 : rootBottom > 0;
-            // 严格分离 + 1px 亚像素余量：Blink IntersectionObserver（threshold:[0]）按 InclusiveIntersect 判定，
-            // 边沿相切（elRect.bottom === rootTop）及 1.25x/1.5x DPI 亚像素取整仍报 isIntersecting:true；
-            // 仅当占位严格远离 root 外框 >1px（数学上保证同帧 Step 15 directIo 必送达 false）才让出防多挂一批 32 项。
-            const DIRECT_OVERSHOOT_EPS_PX = 1;
-            if (
-              hasRootLayout &&
-              (elRect.bottom < rootTop - DIRECT_OVERSHOOT_EPS_PX || elRect.top > rootBottom + DIRECT_OVERSHOOT_EPS_PX)
-            ) {
-              return;
-            }
-          }
-        }
-      }
+      const el = placeholderRef.current;
+      const scroller = el ? scrollParentOf(el) : null;
+      if (placeholderDirect && el && isPlaceholderOutsideRoot(el, scroller)) return;
+      const selRange = getSelectionProtectedItemRange(scroller, effectiveStart, effectiveEnd - effectiveStart);
+      const protectedMax = Math.max(selRange?.max ?? -1, highlightIndex);
       startTransition(() => {
         setMountState((prev) => {
           if (prev.sessionId !== sessionId || prev.hydrated !== hydrated) return prev;
-          const nextStart = Math.max(0, Math.min(prev.start, effectiveStart) - batchSize);
-          return nextStart === prev.start ? prev : { ...prev, start: nextStart };
+          const nextWin = stepPrefixWindow(
+            Math.min(prev.start, effectiveStart),
+            prev.end,
+            items.length,
+            batchSize,
+            { protectedMax, keepTail: atBottom },
+          );
+          if (nextWin.start === prev.start && nextWin.end === prev.end) return prev;
+          return { ...prev, start: nextWin.start, end: nextWin.end };
         });
       });
     };
@@ -619,28 +929,159 @@ function MessageList({
       }
       if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
     };
-  }, [progressiveMount, sessionId, hydrated, effectiveStart, shouldLoadPrefix, placeholderDirect]);
+  }, [progressiveMount, sessionId, hydrated, effectiveStart, effectiveEnd, items.length, atBottom, highlightIndex, shouldLoadPrefix, placeholderDirect]);
 
-  const visibleItems = effectiveStart > 0 ? items.slice(effectiveStart) : items;
+  useEffect(() => {
+    if (!progressiveMount || !shouldLoadSuffix || effectiveEnd >= items.length) return;
+    let idleHandle: number | undefined;
+    let rafHandle: number | undefined;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    const hasIdle = typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function';
+    const hasRaf = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function';
+    const batchSize = bottomDirect ? PROGRESSIVE_FAST_BATCH_SIZE : PROGRESSIVE_BATCH_SIZE;
 
-  // 零新增 DOM 包裹层（保护 prependScrollAnchor 直接子项、RaceLane/StreamViewport gap 与 offsetTop 基准）。
-  return (
-    <SessionMetaContext.Provider value={metaCtxValue}>
-      <EngineLabelsContext.Provider value={labelsCtxValue}>
-        <SessionEffortContext.Provider value={effortCtxValue}>
-          <UserBubbleStatusContext.Provider value={bubbleStatusCtxValue}>
-            <StreamSessionIdContext.Provider value={sessionId}>
-            <SessionCwdContext.Provider value={sessionCwd}>
-            <StreamFoldContext.Provider value={fold}>
-              {effectiveStart > 0 && (
-                <div
-                  ref={placeholderRef}
-                  data-progressive-placeholder=""
-                  aria-hidden="true"
-                  style={{ height: Math.min(effectiveStart * 64, 4800), overflowAnchor: 'none' }}
-                />
-              )}
-              {visibleItems.map((it) =>
+    const step = (): void => {
+      const el = bottomPlaceholderRef.current;
+      const scroller = el ? scrollParentOf(el) : null;
+      if (bottomDirect && el && isPlaceholderOutsideRoot(el, scroller)) return;
+      const selRange = getSelectionProtectedItemRange(scroller, effectiveStart, effectiveEnd - effectiveStart);
+      const protectedMin =
+        selRange && highlightIndex >= 0
+          ? Math.min(selRange.min, highlightIndex)
+          : selRange
+            ? selRange.min
+            : highlightIndex >= 0
+              ? highlightIndex
+              : undefined;
+      startTransition(() => {
+        setMountState((prev) => {
+          if (prev.sessionId !== sessionId || prev.hydrated !== hydrated || prev.end === null) return prev;
+          const nextWin = stepSuffixWindow(
+            prev.start,
+            Math.max(prev.end, effectiveEnd),
+            items.length,
+            batchSize,
+            { protectedMin },
+          );
+          if (nextWin.start === prev.start && nextWin.end === prev.end) return prev;
+          return { ...prev, start: nextWin.start, end: nextWin.end };
+        });
+      });
+    };
+
+    if (bottomDirect && hasRaf) {
+      rafHandle = window.requestAnimationFrame(step);
+    } else if (hasIdle) {
+      idleHandle = window.requestIdleCallback(step, { timeout: PROGRESSIVE_IDLE_TIMEOUT_MS });
+    } else {
+      fallbackTimer = setTimeout(step, 16);
+    }
+
+    return () => {
+      if (rafHandle !== undefined && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafHandle);
+      }
+      if (idleHandle !== undefined && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleHandle);
+      }
+      if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
+    };
+  }, [progressiveMount, sessionId, hydrated, effectiveStart, effectiveEnd, items.length, highlightIndex, shouldLoadSuffix, bottomDirect]);
+
+  // 尾挂态实时追加有界顶部回收：当常规直播/多轮流式输出使尾挂区间超过 PROGRESSIVE_EVICT_TRIGGER (112) 时，
+  // 推进 start 向 items.length - PROGRESSIVE_MAX_MOUNTED (96) 回收，受选区/高亮与非贴底视口首项保护，
+  // 并由同帧 WindowAnchorGuard 补偿 scrollTop。
+  useEffect(() => {
+    if (
+      !canEvictTailPinnedWindow({
+        progressiveMount,
+        hydrated,
+        jumpSettling,
+        shouldLoadPrefix,
+        endPinned: effectiveWindow.endPinned,
+        itemsLength: items.length,
+        effectiveStart,
+      })
+    ) {
+      return;
+    }
+    const protectedMin = computeTailEvictProtectedMin({
+      scroller: scrollRef?.current ?? null,
+      content: contentRef?.current ?? null,
+      effectiveStart,
+      effectiveEnd,
+      atBottom,
+      highlightIndex,
+    });
+    startTransition(() => {
+      setMountState((prev) =>
+        nextMountStateAfterTailEvict(prev, {
+          sessionId,
+          hydrated,
+          effectiveStart,
+          itemsLength: items.length,
+          protectedMin,
+        }),
+      );
+    });
+  }, [
+    progressiveMount,
+    hydrated,
+    jumpSettling,
+    shouldLoadPrefix,
+    effectiveWindow.endPinned,
+    effectiveStart,
+    effectiveEnd,
+    items.length,
+    atBottom,
+    highlightIndex,
+    sessionId,
+    scrollRef,
+    contentRef,
+  ]);
+
+  const visibleItems =
+    effectiveStart > 0 || effectiveEnd < items.length ? items.slice(effectiveStart, effectiveEnd) : items;
+
+  // 每次可见窗口提交后记录顶层已挂项真实高度（零额外 DOM 节点，带滞回避免震荡）。
+  useLayoutEffect(() => {
+    if (!progressiveMount || visibleItems.length === 0) return;
+    const anchor = placeholderRef.current ?? bottomPlaceholderRef.current;
+    const parent = anchor?.parentElement;
+    if (!parent) return;
+    const heightIndex = heightIndexRef.current.index;
+    let itemCursor = 0;
+    const children = parent.children;
+    for (let i = 0; i < children.length && itemCursor < visibleItems.length; i += 1) {
+      const child = children[i] as HTMLElement;
+      if (!child.hasAttribute('data-msg-id') && !child.hasAttribute('data-worked-group') && !child.hasAttribute('data-tool-group')) {
+        continue;
+      }
+      const h = child.offsetHeight;
+      if (h > 0) {
+        heightIndex.record(renderItemHeightKey(visibleItems[itemCursor]!), h);
+      }
+      itemCursor += 1;
+    }
+  }, [progressiveMount, sessionId, effectiveStart, effectiveEnd, visibleItems]);
+
+  const topPlaceholderHeight =
+    effectiveStart > 0 ? heightIndexRef.current.index.estimateRangePx(items, 0, effectiveStart) : 0;
+  const bottomPlaceholderHeight =
+    hasHiddenSuffix ? heightIndexRef.current.index.estimateRangePx(items, effectiveEnd, items.length) : 0;
+
+  // 零新增 DOM 包裹层（WindowAnchorGuard 直接返回 children，保护 prependScrollAnchor 直接子项与 offsetTop 基准）。
+  const listContent = (
+    <>
+      {effectiveStart > 0 && (
+        <div
+          ref={placeholderRef}
+          data-progressive-placeholder="top"
+          aria-hidden="true"
+          style={{ height: topPlaceholderHeight, overflowAnchor: 'none' }}
+        />
+      )}
+      {visibleItems.map((it) =>
                 it.type === 'msg' ? (
                   <div key={it.msg.id} data-msg-id={it.msg.id}>
                     <MessageItem
@@ -695,8 +1136,43 @@ function MessageList({
                   </div>
                 ),
               )}
+              {hasHiddenSuffix && (
+                <div
+                  ref={bottomPlaceholderRef}
+                  data-progressive-placeholder="bottom"
+                  aria-hidden="true"
+                  style={{ height: bottomPlaceholderHeight, overflowAnchor: 'none' }}
+                />
+              )}
               {(status === 'running' || status === 'awaiting' || sending || dispatching) && shouldShowWorkingTail(messages, { turnActive }) && <ActivityIndicator />}
               {!disableTranscriptHost && <ExecTranscriptModalHost sessionId={sessionId} messages={messages} />}
+    </>
+  );
+
+  return (
+    <SessionMetaContext.Provider value={metaCtxValue}>
+      <EngineLabelsContext.Provider value={labelsCtxValue}>
+        <SessionEffortContext.Provider value={effortCtxValue}>
+          <UserBubbleStatusContext.Provider value={bubbleStatusCtxValue}>
+            <StreamSessionIdContext.Provider value={sessionId}>
+            <SessionCwdContext.Provider value={sessionCwd}>
+            <StreamFoldContext.Provider value={fold}>
+              {progressiveMount && scrollRef && contentRef ? (
+                <WindowAnchorGuard
+                  enabled={progressiveMount}
+                  sessionId={sessionId}
+                  windowStart={effectiveStart}
+                  skipCompensation={effectiveWindow.isMountReset || effectiveWindow.recentered || manualRecenterRef.current}
+                  atBottom={atBottom}
+                  scrollRef={scrollRef}
+                  contentRef={contentRef}
+                  onAfterShift={onAfterWindowShift}
+                >
+                  {listContent}
+                </WindowAnchorGuard>
+              ) : (
+                listContent
+              )}
             </StreamFoldContext.Provider>
             </SessionCwdContext.Provider>
             </StreamSessionIdContext.Provider>

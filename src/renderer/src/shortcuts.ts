@@ -12,7 +12,7 @@
  * 新增全局快捷键请注册在这里，不要再散落写 window keydown。
  */
 
-import type { UnifiedMessage } from '@shared/types';
+import { isSidecarBlobRef, type UnifiedMessage } from '@shared/types';
 import { matchWebReloadShortcut } from '@shared/webBrowser';
 import { isMacPlatform } from './web/shortcutFormat';
 import { useChatStore } from './store/chatStore';
@@ -166,6 +166,8 @@ const answerDecision = (d: Decision, optionId?: string): void => {
 const answerByIndex = (n: number): boolean => {
   const d = pendingDecision();
   if (!d) return false;
+  // 待审批/提问仍携带分页延迟占位 bodyRef（正文或选项正在水合）时 fail-closed：消费按键但不答复引擎。
+  if (isSidecarBlobRef(d.bodyRef)) return true;
   const sid = useChatStore.getState().activeSessionId;
   if (sid && isPlanWorktreeIsolateBusy(sid)) return true;
   const options =

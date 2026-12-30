@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
-import { dshPresetLabel } from '@shared/dshPresets';
+import { dshPresetLabel, filterDshPresetsForContext, resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { effortLabel } from '@shared/format';
 import { engineLabel, type EngineId as SharedEngineId } from '@shared/types';
 import { normalizeLinkedOverride } from '@shared/engineTargetDefaults';
@@ -87,7 +87,10 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
 
   const activeCatalog = activeTarget?.engine;
   const presetOptions = useMemo(
-    () => (activeCatalog && engineSupportsAgentPreset(activeCatalog) ? (catalog[activeCatalog]?.presets ?? []) : []),
+    () =>
+      activeCatalog && engineSupportsAgentPreset(activeCatalog)
+        ? filterDshPresetsForContext(catalog[activeCatalog]?.presets, false)
+        : [],
     [activeCatalog, catalog],
   );
   const targetModel = useMemo(
@@ -108,11 +111,19 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
     [activeCatalog, activeTarget, catalog, engineDefaults, locale],
   );
   const resolved = targetModel?.resolved;
-  const activePresetLabel = resolved?.effectiveAgentPreset
+  const activePresetId =
+    activeCatalog && engineSupportsAgentPreset(activeCatalog)
+      ? resolveEffectiveDshPreset(presetOptions, activeTarget?.agentPreset || engineDefaults?.[activeCatalog]?.agentPreset)
+      : undefined;
+  const activeDefaultPresetId =
+    activeCatalog && engineSupportsAgentPreset(activeCatalog)
+      ? resolveEffectiveDshPreset(presetOptions, engineDefaults?.[activeCatalog]?.agentPreset)
+      : undefined;
+  const activePresetLabel = activePresetId
     ? dshPresetLabel(
-        presetOptions.find((preset) => preset.id === resolved.effectiveAgentPreset) ?? {
-          id: resolved.effectiveAgentPreset,
-          label: resolved.effectiveAgentPreset,
+        presetOptions.find((preset) => preset.id === activePresetId) ?? {
+          id: activePresetId,
+          label: activePresetId,
         },
         locale,
       )
@@ -284,12 +295,12 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
         open={open && selector === 'preset' && !!activeEngineId}
         onClose={() => setSelector(null)}
         title={t('agentPreset')}
-        value={resolved?.effectiveAgentPreset ?? ''}
+        value={activePresetId ?? ''}
         options={presetOptions.map((preset) => ({ value: preset.id, label: dshPresetLabel(preset, locale) }))}
         onChange={(agentPreset) => {
           if (!activeEngineId) return;
           controller.updateTarget(activeEngineId, {
-            agentPreset: agentPreset && agentPreset !== resolved?.defaultAgentPreset ? agentPreset : undefined,
+            agentPreset: agentPreset && agentPreset !== activeDefaultPresetId ? agentPreset : undefined,
           });
         }}
         searchable={false}

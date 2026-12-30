@@ -37,8 +37,9 @@ function ensureSafeLogFieldsRegistered(): void {
     if (typeof register === 'function') {
       const channels = Object.values(IPC);
       const ipcActivities = channels.map((ch) => `ipc:${ch}`);
+      const ipcSyncActivities = channels.map((ch) => `ipc-sync:${ch}`);
       register('channel', channels);
-      register('kind', ipcActivities);
+      register('kind', [...ipcActivities, ...ipcSyncActivities]);
       register('last', ipcActivities);
     }
   } catch {
@@ -57,6 +58,27 @@ function recordIpcActivity(channel: string): void {
     if (typeof note === 'function') note(`ipc:${channel}`);
   } catch {
     // 替身未导出 noteMainActivity 时安全跳过。
+  }
+}
+
+function beginIpcInFlight(channel: string): () => void {
+  if (!perfLoggingEnabled()) return () => undefined;
+  try {
+    const begin = perfMonitorModule.beginMainInFlight;
+    if (typeof begin === 'function') return begin(`ipc:${channel}`);
+  } catch {
+    // 替身未导出 beginMainInFlight 时安全跳过。
+  }
+  return () => undefined;
+}
+
+function recordIpcSyncSpan(channel: string, ms: number): void {
+  if (!perfLoggingEnabled()) return;
+  try {
+    const rec = perfMonitorModule.recordMainSyncSpan;
+    if (typeof rec === 'function') rec(`ipc-sync:${channel}`, ms);
+  } catch {
+    // 替身未导出 recordMainSyncSpan 时安全跳过。
   }
 }
 import {
@@ -286,12 +308,22 @@ export function handleIpc(
   ipcMain.handle(channel, async (e, ...args) => {
     beginHarnessIpc();
     recordIpcActivity(channel);
+    const endInFlight = beginIpcInFlight(channel);
     try {
       assertHarnessIpcAllowed(channel, args);
       const result = await ipcPerformance.measure(
         channel,
         args,
-        async () => fn(e, ...args),
+        async () => {
+          const syncStart = perfNow();
+          let ret: unknown;
+          try {
+            ret = fn(e, ...args);
+          } finally {
+            recordIpcSyncSpan(channel, perfNow() - syncStart);
+          }
+          return await ret;
+        },
         summarize === summarizeIpcArgs ? undefined : summarize,
       );
       trackHarnessIpcResult(channel, result, args);
@@ -321,6 +353,7 @@ export function handleIpc(
       log.error(scope, 'handler failed', { channel, args: summarize === summarizeIpcArgs ? summarizeIpcArgs(args, channel) : summarize(args) }, err);
       throw err;
     } finally {
+      endInFlight();
       endHarnessIpc();
     }
   });

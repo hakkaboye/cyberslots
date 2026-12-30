@@ -10,6 +10,7 @@
  * - 条目清空后整条移除，不落空对象（同 settings.ts sanitizeEngineDefaults 口径）。
  */
 
+import { sanitizeDshPresetForContext } from './dshPresets';
 import { ENGINE_LABELS, type AppSettings, type EngineDefaults, type EngineId, type PartialEngineMap } from './types';
 
 const UNSAFE_REGISTRY_CHARS_RE = /[\s"'`\\<>|;&$^!\u0000-\u001f\u007f]/;
@@ -100,7 +101,16 @@ export function mergeEngineDefaultsPatch(
       // 存值统一 trim：与 settings.ts 的 sanitizeEngineDefaults 同口径。
       // 不 trim 会让 ' minimal ' 这类带空白值原样落盘并直达引擎调用
       //（dsh 的 session/create 收到它 → agent-preset/not-found → 白降级重建）。
-      if (typeof v === 'string') entry[field] = v.trim().slice(0, max);
+      if (typeof v === 'string') {
+        const trimmed = v.trim().slice(0, max);
+        if (field === 'agentPreset') {
+          const clean = sanitizeDshPresetForContext(trimmed, false);
+          if (clean) entry.agentPreset = clean;
+          else delete entry.agentPreset;
+        } else {
+          entry[field] = trimmed;
+        }
+      }
     }
     // keep 检查必须覆盖全部字段：只配 agentPreset（不配模型/深度）的条目
     // 若漏在这里会被整条删除 → 用户「设了不生效」且无任何报错。

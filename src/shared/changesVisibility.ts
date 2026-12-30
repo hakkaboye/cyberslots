@@ -16,6 +16,43 @@ export const CHANGES_SETTLE_DELAYS_MS: readonly number[] = [900, 1800];
  *  非 Git 仓库 / 0 commit 空仓 / 嵌套子仓 / 无法探测时省略 undefined）。 */
 export type ChangeGitState = 'uncommitted' | 'staged' | 'partial' | 'committed' | 'ignored';
 
+/**
+ * `session.changesList` 读取模式：
+ *  - `cached`：常规面板刷新，优先复用在飞单飞与 5s 根缓存，ShadowGit 锁忙时允许快返最近好快照并异步收敛；
+ *  - `revalidate`：外部变更信号（回前台 / 终端关闭 / `changesInvalidated`）被动重验，穿透短缓存但在 ShadowGit 写锁忙时仍可快返并由释放通知收敛；
+ *  - `safetyGate`：写操作安全闸（回退/接受/提交计划/手动强刷/`webAcceptStore`），严格等锁现查，绝不返回陈旧快照。
+ */
+export type ChangesListMode = 'cached' | 'revalidate' | 'safetyGate';
+
+export interface ChangesListOptions {
+  /** 向后兼容旧调用方：`fresh: true` 等价 `mode: 'safetyGate'`。 */
+  readonly fresh?: boolean;
+  readonly mode?: ChangesListMode;
+}
+
+const CHANGES_MODE_PRIORITY: Record<ChangesListMode, number> = {
+  cached: 0,
+  revalidate: 1,
+  safetyGate: 2,
+};
+
+/** 归一化 `changesList` 读取模式（显式 `mode` 优先；旧 `fresh: true` 严格映射 `'safetyGate'`）。 */
+export function resolveChangesListMode(opts?: ChangesListOptions): ChangesListMode {
+  if (opts?.mode === 'cached' || opts?.mode === 'revalidate' || opts?.mode === 'safetyGate') {
+    return opts.mode;
+  }
+  return opts?.fresh === true ? 'safetyGate' : 'cached';
+}
+
+/** 合并并发排队刷新请求模式（优先级：`safetyGate > revalidate > cached`）。 */
+export function mergeChangesListMode(
+  current: ChangesListMode | null | undefined,
+  incoming: ChangesListMode,
+): ChangesListMode {
+  if (!current) return incoming;
+  return CHANGES_MODE_PRIORITY[incoming] > CHANGES_MODE_PRIORITY[current] ? incoming : current;
+}
+
 /** 变更条目最小结构（两端协议类型的共有字段子集）。 */
 export interface ChangeEntryLike {
   path: string;

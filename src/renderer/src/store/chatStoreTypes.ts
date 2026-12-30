@@ -1,9 +1,13 @@
 import type { AntigravityAccountSlotId, AntigravityCatalogModelView } from '@shared/antigravity';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import type { GitPushRepoResult } from '@shared/gitShip';
+import type { PlanVisibilitySnapshot } from '@shared/planVisibility';
 import type {
   AntigravityCatalogSnapshot,
   CronRailActResult,
+  MessageHistoryIndex,
+  MessagePageRequest,
+  MessagePageResult,
   OpenerAvailability,
   PiCatalogSnapshot,
   SessionCreateRequest,
@@ -367,6 +371,8 @@ export interface ChatState {
   snoozedDecisions: Record<string, string[]>;
   /** 会话 → 被手动关闭的待办签名（仅条目内容快照）；内容真正更新后自动恢复显示。localStorage 持久。 */
   planDismissed: Record<string, string | undefined>;
+  /** 会话 → 轻量待办投影（`{ latestPlan, currentTurnId }`），避免 TopRails / PlanWidget 每帧倒扫全史。 */
+  planVisibilityBySession: Record<string, PlanVisibilitySnapshot<UnifiedMessage> | undefined>;
   /** 会话 → 被手动关闭的变更栏签名（清单内容快照）；清单真正更新后自动恢复显示。localStorage 持久。 */
   dismissedChanges: Record<string, string | undefined>;
   /** 会话 → 被手动关闭的影子 git 判拒行条签名（判拒快照）；判拒真变化后自动恢复显示。localStorage 持久。 */
@@ -658,6 +664,10 @@ export interface ChatState {
    *  返回切换后的档位（调用方用于 toast）。 */
   toggleFoldProfile(sessionId: string): FoldProfile;
   hydrateSession(id: string, opts?: { force?: boolean }): void;
+  /** 热冷统一分页加载（单页严格 ≤512 KiB；配合 `useSessionPageStore` 维护分页窗口与 `storeRev` 对账）。 */
+  hydrateSessionPage(id: string, req?: MessagePageRequest): Promise<MessagePageResult | null>;
+  /** 加载全史轻索引（回合目录 / 待办计划 / 切引擎前错误 / 赛马锚点，冷会话零常驻污染）。 */
+  loadHistoryIndex(id: string): Promise<MessageHistoryIndex | null>;
   /** 单例防抖预热指定会话（独立 missionWarmUpTimer + WARM_UP_DELAY，不与 selectSession 互相踩踏）。 */
   warmUpSessionDebounced(sessionId: string): void;
   /** 取消总控台挂起的防抖预热（收起输入栏 / 关闭 Quick Zoom / 导航离开时调用）。 */

@@ -74,6 +74,10 @@ export interface TurnScanHost {
   isGitInvisible(root: string, abs: string): boolean;
   /** 保护刚拍完、尚未落盘入台账的新快照树 hash，防并发 GC 误回收（契约 615）。 */
   pinSnapshotHash?(root: string, hash: string | null): () => void;
+  /** 按根单飞异步预加载同根兄弟会话台账，确保后续 `pathIndexFor(root)` 零同步读盘。 */
+  ensureSiblingsLoadedForRoot?(root: string): Promise<void>;
+  /** 等待指定会话异步台账落盘完毕。 */
+  flushLedger?(sessionId?: string): Promise<void>;
 }
 
 type VerifyVerdict =
@@ -479,6 +483,7 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
             after: after.slice(0, 8),
           });
         } else {
+        if (changed.length > 0) await host.ensureSiblingsLoadedForRoot?.(root);
         const shellNamed = pending.shellNamed ?? new Set<string>();
         const mine: string[] = [];
         const suspects: string[] = [];
@@ -897,5 +902,6 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
         /* 异常路径尽力落盘已变更台账，不掩盖原始异常 */
       }
     }
+    await host.flushLedger?.(sessionId);
   }
 }

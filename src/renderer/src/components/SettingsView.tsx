@@ -15,7 +15,7 @@ import { MCP_TOOL_SUPPORT } from '@shared/types';
 import type { SettingsWritePatch } from '@shared/remote';
 import { ACP_MANIFEST, engineManifest, engineSystemPromptInjection, isCustomAcpEngine, type EngineModelCatalogSource, type SystemPromptInjectionKind } from '@shared/engines';
 import { canonicalizeEngineModelId, engineUsesDshCatalog } from '@shared/engineModelCatalog';
-import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
+import { dshPresetDisplay, dshPresetLabel, filterDshPresetsForContext } from '@shared/dshPresets';
 import { useChatStore } from '../store/chatStore';
 import { selectEnabledCustomAcpProfiles, useCustomAcpStore } from '../store/customAcpStore';
 import { useEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
@@ -1660,9 +1660,14 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   });
   const canonicalModelId = canonicalizeEngineModelId(engine, def.modelId ?? '', modelItems.map((item) => item.value));
   const efforts = effortOptions(engine, canonicalModelId);
-  // 未配置时的「实际会用什么」：取 dsh 清单里 isDefault 标记项（实测 = standard）。
+  // 未配置时的「实际会用什么」：剔除仅限 chat 会话的预设后再取 isDefault 项（实测 = standard）。
   // 胶囊直接把它作为选中项，故不再需要「跟随默认」这种含糊文案。
-  const dshDefaultPreset = dshCatalog?.presets?.find((p) => p.isDefault) ?? dshCatalog?.presets?.[0];
+  const defaultPresetCandidates = filterDshPresetsForContext(dshCatalog?.presets, false);
+  const dshDefaultPreset = defaultPresetCandidates.find((p) => p.isDefault) ?? defaultPresetCandidates[0];
+  const selectedPresetId =
+    def.agentPreset && defaultPresetCandidates.some((p) => p.id === def.agentPreset)
+      ? def.agentPreset
+      : (dshDefaultPreset?.id ?? '');
   const patch = (p: Partial<{ modelId: string; effort: string; systemPrompt: string; agentPreset: string }>): void => {
     // 只提交本引擎条目（SettingsStore.set 按引擎合并）：避免用本地快照的整表
     // 覆盖另一端（手机端 RPC settings.update）刚改的其它引擎默认值。
@@ -1727,19 +1732,19 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
             模式是「会话身份」且档位少，胶囊能一眼看全并可直点。 */}
         {engineSupportsAgentPreset(engine) && (
           <>
-            {(dshCatalog?.presets?.length ?? 0) > 0 && (
+            {defaultPresetCandidates.length > 0 && (
               <div className="flex items-start gap-2">
                 <span className="w-24 shrink-0 pt-1.5 text-[12px] text-ink-soft">{t('agentPreset')}</span>
                 <div className="min-w-0 flex-1">
                   <Segmented
-                    value={def.agentPreset ?? dshDefaultPreset?.id ?? ''}
-                    options={(dshCatalog?.presets ?? []).map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
+                    value={selectedPresetId}
+                    options={defaultPresetCandidates.map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
                     onChange={(id) => patch({ agentPreset: id })}
                   />
                   {/* 选中项的一句话描述：dsh 内置四档在 roster 里没有 name/description，
                       不显示这行用户就只看到「ptc / cordis」两个词。 */}
                   {(() => {
-                    const sel = (dshCatalog?.presets ?? []).find((p) => p.id === (def.agentPreset ?? dshDefaultPreset?.id ?? ''));
+                    const sel = defaultPresetCandidates.find((p) => p.id === selectedPresetId);
                     const desc = sel ? dshPresetDisplay(sel, lang).description : undefined;
                     return desc ? <p className="mt-1.5 text-[11px] leading-4 text-ink-faint">{desc}</p> : null;
                   })()}

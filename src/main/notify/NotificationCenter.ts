@@ -19,6 +19,8 @@ import { IPC } from '@shared/ipc';
 import { app } from 'electron';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
+import { perfNow } from '@shared/perfWindow';
+import { recordMainSyncSpan } from '../system/mainActivity';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
 import { NotifyPopupWindow } from './NotifyPopupWindow';
 
@@ -242,10 +244,13 @@ export class NotificationCenter {
   }
 
   private persist(): void {
+    const t0 = perfNow();
     try {
       writeJsonAtomicSync(this.file(), this.items);
     } catch (err) {
       reportPersistError(SCOPE, this.file(), err);
+    } finally {
+      recordMainSyncSpan('notify:persist-sync', perfNow() - t0);
     }
   }
 

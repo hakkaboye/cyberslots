@@ -4,7 +4,16 @@ vi.mock('electron', () => ({ app: { getAppMetrics: vi.fn(() => []) } }));
 
 import { trackAppChildPid, untrackAppChildPid } from '../platform/processOwnership';
 import { recordLatestDiagnosisSummary, resetLatestDiagnosisSummaryForTest } from './mainActivity';
-import { MainPerfMonitor, noteMainActivity, resetMainActivity, type EventLoopReading, type MainPerfSample } from './perfMonitor';
+import {
+  beginMainInFlight,
+  MainPerfMonitor,
+  noteMainActivity,
+  recordMainSyncSpan,
+  resetMainActivity,
+  resetMainInFlightForTest,
+  type EventLoopReading,
+  type MainPerfSample,
+} from './perfMonitor';
 
 const sample = (overrides: Partial<MainPerfSample> = {}): MainPerfSample => ({
   heapUsedMb: 100,
@@ -38,12 +47,14 @@ const setup = (
 describe('MainPerfMonitor', () => {
   beforeEach(() => {
     resetMainActivity();
+    resetMainInFlightForTest();
     resetLatestDiagnosisSummaryForTest();
   });
 
   afterEach(() => {
     untrackAppChildPid(77001);
     untrackAppChildPid(77002);
+    resetMainInFlightForTest();
     resetLatestDiagnosisSummaryForTest();
   });
   it('writes one aggregate info window per five minutes, not one per sample', () => {
@@ -261,5 +272,36 @@ describe('MainPerfMonitor', () => {
     expect(logger.info).toHaveBeenCalledTimes(3);
     const thirdWindow = logger.info.mock.calls[2]?.[2] as Record<string, unknown>;
     expect(thirdWindow.lastDiagChild).toBeUndefined();
+  });
+
+  it('attaches inFlight operations and slowSync spans on severe event loop stalls (>= 500ms)', () => {
+    let wallClock = 10_000;
+    const { monitor, logger } = setup([sample()], { p95Ms: 80, maxMs: 1200, elu: 0.9 }, { wallNow: () => wallClock });
+    const endFlight = beginMainInFlight('ipc:session:changes-list', 6_500);
+    recordMainSyncSpan('store:sync-load', 420.5, 9_500);
+    noteMainActivity('store:sync-load', 9_500);
+
+    monitor.sampleOnce(0);
+    expect(logger.warn).toHaveBeenCalledWith(
+      'perf.main',
+      'event loop stall',
+      expect.objectContaining({
+        maxLagMs: 1200,
+        inFlight: [{ kind: 'ipc:session:changes-list', count: 1, oldestMs: 3500 }],
+        slowSync: [{ kind: 'store:sync-load', ms: 420.5, at: 9_500 }],
+      }),
+    );
+
+    // Next stall window should not repeat consumed slowSync, and once inFlight ends it is omitted;
+    // also tolerates sub-100ms setInterval jitter (29,950ms) so consecutive 30s stalls aren't dropped.
+    endFlight();
+    logger.warn.mockClear();
+    wallClock += 29_950;
+    monitor.sampleOnce(29_950);
+    expect(logger.warn).toHaveBeenCalledWith('perf.main', 'event loop stall', {
+      maxLagMs: 1200,
+      p95LagMs: 80,
+      elu: 0.9,
+    });
   });
 });

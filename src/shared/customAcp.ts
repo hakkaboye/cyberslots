@@ -8,6 +8,7 @@
 
 import { BUILT_IN_ENGINE_IDS, ENGINE_IDS, isCustomAcpEngine, type BuiltInEngineId } from './engines';
 import { ENGINE_LABELS, type EngineId } from './domain/engine';
+import { hasCustomAcpPresetGlyph } from './customAcpGlyphs';
 
 export type CustomAcpProfileId = string;
 
@@ -44,7 +45,8 @@ export const CUSTOM_ACP_COLOR_TOKENS = [
 export type CustomAcpColorToken = (typeof CUSTOM_ACP_COLOR_TOKENS)[number];
 
 export interface CustomAcpProfileIcon {
-  kind: 'monogram' | 'fallback';
+  kind: 'preset' | 'monogram' | 'fallback';
+  presetId?: string;
   text?: string;
   colorToken?: CustomAcpColorToken;
 }
@@ -316,6 +318,22 @@ export function defaultMonogramText(label: string): string {
   return alnum ? alnum[0]!.toUpperCase() : 'A';
 }
 
+/** 按 profileId 自动选择默认图标：命中内置品牌字形时优先用 `'preset'`（同时保留 `text` 兼容旧版降级回退）。 */
+export function defaultCustomAcpIconForProfile(
+  profileId: string,
+  label: string,
+  colorToken?: CustomAcpColorToken,
+): CustomAcpProfileIcon {
+  const resolvedToken = isValidCustomAcpColorToken(colorToken)
+    ? colorToken
+    : defaultColorTokenForProfileId(profileId);
+  const text = defaultMonogramText(label);
+  if (hasCustomAcpPresetGlyph(profileId)) {
+    return { kind: 'preset', presetId: profileId, text, colorToken: resolvedToken };
+  }
+  return { kind: 'monogram', text, colorToken: resolvedToken };
+}
+
 export function normalizeCustomAcpIcon(
   icon: CustomAcpProfileIcon | undefined,
   profileId: string,
@@ -324,11 +342,25 @@ export function normalizeCustomAcpIcon(
   const colorToken = isValidCustomAcpColorToken(icon?.colorToken)
     ? icon.colorToken
     : defaultColorTokenForProfileId(profileId);
-  if (icon?.kind === 'fallback') {
+  if (!icon) {
+    return defaultCustomAcpIconForProfile(profileId, label, colorToken);
+  }
+  if (icon.kind === 'fallback') {
     return { kind: 'fallback', colorToken };
   }
-  const rawText = typeof icon?.text === 'string' ? icon.text.trim() : '';
+  const rawText = typeof icon.text === 'string' ? icon.text.trim() : '';
   const chars = [...rawText].slice(0, 2).join('');
+  if (icon.kind === 'preset') {
+    const presetId = typeof icon.presetId === 'string' && icon.presetId.trim() ? icon.presetId.trim() : profileId;
+    if (hasCustomAcpPresetGlyph(presetId)) {
+      return {
+        kind: 'preset',
+        presetId,
+        text: chars || defaultMonogramText(label),
+        colorToken,
+      };
+    }
+  }
   return {
     kind: 'monogram',
     text: chars || defaultMonogramText(label),

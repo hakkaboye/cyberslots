@@ -743,6 +743,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const transcript = effective.transcript;
   const tail = effective.overlayAhead ? undefined : (taskView?.progress?.tail ?? body?.progress?.tail);
   const summary = effective.overlayAhead ? body?.detail : (msg.detail ?? body?.detail);
+  const effectiveTaskPrompt = taskView?.taskPrompt ?? body?.taskPrompt;
   const laneWfFetch = useWorkflowTranscriptFetcher();
   const [selectedMemberId, setSelectedMemberId] = useState<string | undefined>(undefined);
   const {
@@ -776,7 +777,8 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     background: taskView?.background,
     bgTracking: effective.bgTracking,
     bgFallbackSettled: fallbackSettled,
-    taskPrompt: taskView?.taskPrompt,
+    taskPrompt: effectiveTaskPrompt,
+    taskPromptDeferred: taskView?.taskPromptDeferred,
     taskPromptMissing: taskView?.taskPromptMissing,
     summary,
     durationMs: effective.durationMs,
@@ -846,12 +848,13 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     (staleByOverlay ||
       (!effective.overlayAhead &&
         ((!!msg.detailDeferred && summary === undefined) ||
+          (!!taskView?.taskPromptDeferred && !effectiveTaskPrompt) ||
           (!!taskView?.eventsDeferred && events.length === 0) ||
           (!!taskView?.tailDeferred && !tail?.length) ||
           (!!taskView?.transcriptDeferred && effective.rawTranscriptLen === 0))));
   const autoFetchKeyRef = useRef<string | null>(null);
   const deferredFetchKey = deferredMissing
-    ? `${msg.id}:${sub?.runEpoch ?? ''}:${sub?.wave ?? effective.wave ?? ''}:${staleByOverlay ? 'ov' : 'df'}:${!!msg.detailDeferred}:${!!taskView?.eventsDeferred}:${!!taskView?.tailDeferred}:${!!taskView?.transcriptDeferred}`
+    ? `${msg.id}:${sub?.runEpoch ?? ''}:${sub?.wave ?? effective.wave ?? ''}:${staleByOverlay ? 'ov' : 'df'}:${!!msg.detailDeferred}:${!!taskView?.taskPromptDeferred}:${!!taskView?.eventsDeferred}:${!!taskView?.tailDeferred}:${!!taskView?.transcriptDeferred}`
     : null;
   useEffect(() => {
     if (!deferredMissing) setBodyError(false);
@@ -1135,7 +1138,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentStatsUnavailable')}</p>
         )}
         {/* 引擎未下发任务书：中性占位（与桌面同键同文案）。 */}
-        {taskView?.taskPromptMissing && !taskView?.taskPrompt && (
+        {taskView?.taskPromptMissing && !effectiveTaskPrompt && !taskView?.taskPromptDeferred && (
           <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentTaskPromptMissing')}</p>
         )}
         {/* 过程区（stats + 转录）：**本区唯一入口线在此**，底色也在此 —— stats 与转录
@@ -1145,7 +1148,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             转录的卡走下方旧面板，此处不含 `stats`，否则同一份用量会渲染两遍。
             无结果摘要段时补齐 pb-2.5 底部留白，消除转录视口直贴卡片底边缘（有摘要时
             由 SubagentResultSummary 自身的 py-2.5 承担，不重复叠加）。 */}
-        {transcript.length > 0 || taskView?.taskPrompt ? (
+        {transcript.length > 0 || effectiveTaskPrompt ? (
           <div
             className={`border-t border-line/60 bg-bg-canvas/30 ${
               transcript.length > 0 && showResult && summary && !briefOnly ? '' : 'pb-2.5'
@@ -1156,7 +1159,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                 <SubagentStats stats={expandedStats} />
               </div>
             )}
-            <SubagentTranscript entries={transcript} closed={!active} taskId={msg.id} taskPrompt={taskView?.taskPrompt} taskPromptTruncated={taskView?.taskPromptTruncated} statsPresent={statsPresent} />
+            <SubagentTranscript entries={transcript} closed={!active} taskId={msg.id} taskPrompt={effectiveTaskPrompt} taskPromptTruncated={taskView?.taskPromptTruncated} statsPresent={statsPresent} />
             {/* 无转录时摘要由下方旧进度区展示，避免重复；任务书同文本的卡（isBriefOnly）
                 由流首的任务书气泡呈现，不再在末尾重复一遍。 */}
             {transcript.length > 0 && showResult && summary && !briefOnly && (
@@ -1236,7 +1239,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           selected: selectedMemberId,
           title: msg.title,
           fallbackTitle: t('subagentTask'),
-          cardTaskPrompt: taskView?.taskPrompt,
+          cardTaskPrompt: effectiveTaskPrompt,
           cardTaskPromptTruncated: taskView?.taskPromptTruncated,
           summary,
           receipt: effective.receipt,

@@ -79,12 +79,16 @@ export function useMessageBody(msg: ToolCallMsg): {
     ((Boolean(msg.detailDeferred) && msg.detail === undefined && effectiveBody?.detail === undefined) ||
       (Boolean(msg.commandDeferred) && msg.command === undefined && effectiveBody?.command === undefined) ||
       (Boolean(msg.patchDeferred) && msg.patch === undefined && effectiveBody?.patch === undefined) ||
+      (Boolean(msg.inputDeferred) && effectiveBody?.input === undefined) ||
       (Boolean(msg.diffDeferred) &&
         msg.diff?.oldText == null &&
         msg.diff?.newText == null &&
         effectiveBody?.diff?.oldText == null &&
         effectiveBody?.diff?.newText == null) ||
       missingSkillMd ||
+      (Boolean(msg.task?.taskPromptDeferred) &&
+        !msg.task?.taskPrompt &&
+        !effectiveBody?.taskPrompt) ||
       (Boolean(msg.task?.eventsDeferred) &&
         !msg.task?.progress?.events?.length &&
         !effectiveBody?.progress?.events?.length) ||
@@ -95,7 +99,7 @@ export function useMessageBody(msg: ToolCallMsg): {
         !msg.task?.progress?.transcript?.length &&
         !effectiveBody?.progress?.transcript?.length));
   const hasSkillMdDeferred = Boolean(msg.skillProposals?.items.some((item) => item.skillMdDeferred));
-  const deferredSig = `${msgWave}:${msg.status}:${!!msg.detailDeferred}:${!!msg.commandDeferred}:${!!msg.patchDeferred}:${!!msg.diffDeferred}:${hasSkillMdDeferred}:${!!msg.task?.eventsDeferred}:${!!msg.task?.tailDeferred}:${!!msg.task?.transcriptDeferred}`;
+  const deferredSig = `${msgWave}:${msg.status}:${!!msg.detailDeferred}:${!!msg.commandDeferred}:${!!msg.patchDeferred}:${!!msg.inputDeferred}:${!!msg.diffDeferred}:${hasSkillMdDeferred}:${!!msg.task?.taskPromptDeferred}:${!!msg.task?.eventsDeferred}:${!!msg.task?.tailDeferred}:${!!msg.task?.transcriptDeferred}`;
   const staleByDeferred = bodyMissingDeferred && retriedDeferredSig !== deferredSig;
   const epochAhead =
     !staleOverlay &&

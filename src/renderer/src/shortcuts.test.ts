@@ -1087,3 +1087,90 @@ describe('快捷键 F5 / Ctrl+R / Cmd+R · 内置浏览器刷新', () => {
     }
   });
 });
+
+describe('Round-3 P0 回归 · 快捷键数字审批对延迟 bodyRef 交互卡 fail-closed', () => {
+  it('待答 ask_user/permission 携带 bodyRef 时按 1 拦截默认动作但不答复引擎；水合清掉 bodyRef 后按 1 正常应答', () => {
+    const prevChat = useChatStore.getState();
+    const prevRace = useRaceStore.getState();
+    const prevCyberslots = window.cyberslots;
+    const answerSpy = vi.fn(async () => undefined);
+    window.cyberslots = {
+      ...(prevCyberslots ?? {}),
+      sessionAnswerPermission: answerSpy,
+    } as typeof window.cyberslots;
+
+    const sid = 's-deferred-perm-key';
+    resetLayerStore();
+    useRaceStore.setState({ activeRaceId: null, setupOpen: false, tuneOpen: false });
+    useChatStore.setState({
+      sessions: [meta(sid)],
+      activeSessionId: sid,
+      shellView: null,
+      sidebarSearchOpen: false,
+      snoozedDecisions: {},
+      ui: {
+        [sid]: {
+          messages: [
+            {
+              id: 'ask-deferred-1',
+              kind: 'ask_user',
+              turnId: 1,
+              createdAt: 100,
+              requestId: 'req-def-1',
+              question: '',
+              options: [{ optionId: 'opt-stale', name: 'Placeholder', kind: 'allow_once' }],
+              bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 32_000 },
+            },
+          ],
+          hydrated: true,
+          modes: { current: 'default', available: ['default'], planMode: false },
+        },
+      } as never,
+    });
+
+    const uninstall = installGlobalShortcuts();
+    try {
+      const k1Blocked = new KeyboardEvent('keydown', { key: '1', bubbles: true, cancelable: true });
+      window.dispatchEvent(k1Blocked);
+      expect(k1Blocked.defaultPrevented).toBe(true);
+      expect(answerSpy).not.toHaveBeenCalled();
+
+      // 模拟 PermissionSheet 水合写回权威选项并清掉 bodyRef
+      useChatStore.setState({
+        ui: {
+          [sid]: {
+            messages: [
+              {
+                id: 'ask-deferred-1',
+                kind: 'ask_user',
+                turnId: 1,
+                createdAt: 100,
+                requestId: 'req-def-1',
+                question: 'Real question?',
+                options: [{ optionId: 'opt-real-1', name: 'Real option 1', kind: 'allow_once' }],
+              },
+            ],
+            hydrated: true,
+            modes: { current: 'default', available: ['default'], planMode: false },
+          },
+        } as never,
+      });
+
+      const k1Ready = new KeyboardEvent('keydown', { key: '1', bubbles: true, cancelable: true });
+      window.dispatchEvent(k1Ready);
+      expect(k1Ready.defaultPrevented).toBe(true);
+      expect(answerSpy).toHaveBeenCalledTimes(1);
+      expect(answerSpy).toHaveBeenCalledWith({
+        sessionId: sid,
+        requestId: 'req-def-1',
+        optionId: 'opt-real-1',
+        note: undefined,
+      });
+    } finally {
+      uninstall();
+      window.cyberslots = prevCyberslots;
+      useChatStore.setState(prevChat);
+      useRaceStore.setState(prevRace);
+    }
+  });
+});

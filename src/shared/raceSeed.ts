@@ -407,8 +407,10 @@ export function classifySeedToolCallWrite(m: SeedSourceMessage): { writes: boole
     m.content?.changeKind ||
     m.patch ||
     m.content?.patch ||
+    Boolean((m.content as { patchRef?: unknown } | undefined)?.patchRef) ||
     m.diff ||
     m.content?.diff ||
+    Boolean((m.content as { diffRef?: unknown } | undefined)?.diffRef) ||
     m.patchDeferred === true ||
     m.diffDeferred === true
   ) {

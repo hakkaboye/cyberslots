@@ -1,5 +1,6 @@
 import { lazy, Suspense, useRef, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { ClipboardList, RefreshCw, Target, Zap } from 'lucide-react';
+import { filterDshPresetsForContext } from '@shared/dshPresets';
 import { cleanGoalObjective } from '@shared/goal';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { collectTurnOutline, MIN_TURNS } from '@shared/turnOutline';
@@ -521,7 +522,7 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
                   engines={engines}
                   currentEngine={session.engine}
                   currentPreset={session.agentPreset}
-                  dshPresets={dshPresets}
+                  dshPresets={filterDshPresetsForContext(dshPresets, session.chatMode === 'chat')}
                   disabled={forkingEngine !== null || engineSwitchPlanning !== null}
                   onSwitch={onRequestEngineSwitch}
                 />

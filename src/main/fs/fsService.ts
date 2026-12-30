@@ -22,7 +22,9 @@ import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { parsePorcelainV1Z } from '../util/gitPathspec';
-import { gitReadExact } from '../worktree/gitRunner';
+import { checkoutGitSnapshotService } from '../worktree/checkoutGitSnapshotService';
+import { gitReadExact, LIT } from '../worktree/gitRunner';
+import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
 import { isPathWithin } from '../util/pathFlavor';
 import { assertFsEditAllowed, realpathResolved } from './guard';
 
@@ -611,6 +613,7 @@ function gitStatusCacheKey(root: string): string {
 
 /** 写操作后主动失效对应工作区根的 git status 短缓存与在途旧请求（不传 root 则清空全表）。 */
 export function invalidateGitStatusCache(root?: string): void {
+  checkoutGitSnapshotService.invalidate(root, 'checkout');
   if (!root) {
     gitStatusCache.clear();
     for (const entry of gitStatusInFlight.values()) entry.stale = true;
@@ -690,25 +693,155 @@ export async function findNestedRepos(root: string): Promise<string[]> {
   return out;
 }
 
-/** 单仓库版 status + ignored：并行跑两条 porcelain（减半串行等待），不做嵌套发现。 */
-async function gitStatusInRepo(root: string): Promise<GitStatusWithIgnored> {
-  const [status, ignored] = await Promise.all([
-    gitStatus(root),
-    gitReadExact(
-      root,
-      ['status', '--porcelain', '-z', '-unormal', '--ignored=matching', '--no-renames'],
-      GIT_STATUS_TIMEOUT_MS,
-      {},
-      4 * 1024 * 1024,
-    )
-      .then((stdout) => parsePorcelainIgnored(root, stdout))
-      .catch(() => [] as string[]),
-  ]);
+/** 单仓库版 status + ignored：复用 CheckoutGitSnapshotService 共享 `-unormal` 快照，仅对非嵌套仓的未跟踪目录局部展开 `-uall`，并按 `ignoreSig` 缓存 `--ignored=matching`。 */
+async function gitStatusInRepo(
+  root: string,
+  opts?: { fresh?: boolean; nestedDirs?: ReadonlySet<string> },
+): Promise<GitStatusWithIgnored> {
+  const snapRes = await checkoutGitSnapshotService.getCheckoutSnapshot(root, { fresh: opts?.fresh });
+  if (snapRes.kind !== 'ok') {
+    return { status: {}, ignored: [] };
+  }
+  const { snapshot } = snapRes;
+  const top = snapshot.identity.canonicalTop;
+  // 若入参 root 本身即仓库根（含 macOS /var → /private/var 软链别名），保留调用方 root 拼键以对齐 FileTree 节点路径；
+  // 若 root 为仓库内子目录，则仅映射该子目录前缀内的路径并剥离 relPrefix，防止子目录路径双拼。
+  const baseRoot = resolve(root);
+  const rootCanon = canonicalWorkspaceRoot(root);
+  const isSubdirWorkspace = workspacePathKey(rootCanon) !== snapshot.identity.checkoutKey;
+  const relPrefixRaw = isSubdirWorkspace ? relative(top, rootCanon).replace(/\\/g, '/') : '';
+  const relPrefix =
+    isSubdirWorkspace &&
+    relPrefixRaw &&
+    relPrefixRaw !== '.' &&
+    !relPrefixRaw.startsWith('..')
+      ? relPrefixRaw.replace(/\/+$/, '')
+      : '';
+  const relPrefixSlash = relPrefix ? `${relPrefix}/` : '';
+  const ci = snapshot.caseInsensitive;
+  const relPrefixCmp = ci ? relPrefix.toLowerCase() : relPrefix;
+  const relPrefixSlashCmp = ci ? relPrefixSlash.toLowerCase() : relPrefixSlash;
+
+  const mapRepoRelToAbs = (repoRel: string): string | null => {
+    const clean = repoRel.replace(/\/+$/, '');
+    if (!relPrefix) return resolve(baseRoot, clean);
+    const cleanCmp = ci ? clean.toLowerCase() : clean;
+    if (cleanCmp === relPrefixCmp) return baseRoot;
+    if (cleanCmp.startsWith(relPrefixSlashCmp)) {
+      return resolve(baseRoot, clean.slice(relPrefixSlash.length));
+    }
+    return null;
+  };
+
+  const status: Record<string, string> = {};
+  const untrackedDirs: Array<{ gitPathspec: string; absDir: string; isRootAncestor: boolean }> = [];
+  for (const rec of snapshot.records) {
+    const code = rec.xy.trim();
+    if (!code) continue;
+    if (rec.xy === '??' && rec.path.endsWith('/')) {
+      const dirRel = rec.path.slice(0, -1);
+      const dirRelCmp = ci ? dirRel.toLowerCase() : dirRel;
+      if (relPrefix && (relPrefixCmp === dirRelCmp || relPrefixCmp.startsWith(`${dirRelCmp}/`))) {
+        untrackedDirs.push({ gitPathspec: relPrefix, absDir: baseRoot, isRootAncestor: true });
+        continue;
+      }
+      const absDir = mapRepoRelToAbs(dirRel);
+      if (!absDir) continue;
+      if (opts?.nestedDirs?.has(absDir)) continue;
+      untrackedDirs.push({ gitPathspec: dirRel, absDir, isRootAncestor: false });
+      continue;
+    }
+    const absPath = mapRepoRelToAbs(rec.path);
+    if (!absPath) continue;
+    const short = code[0] === ' ' ? code[1]! : code[0]!;
+    status[absPath] = short === '?' ? 'U' : short;
+  }
+
+  const expandPromise =
+    untrackedDirs.length === 0
+      ? Promise.resolve()
+      : Promise.all(
+          untrackedDirs.map(async ({ gitPathspec, absDir, isRootAncestor }) => {
+            if (!isRootAncestor) {
+              // 嵌套仓库跳过展开（由外层 nested 发现逻辑独立扫描，避免双算）。
+              const hasNestedGit = await stat(join(absDir, '.git')).then(() => true, () => false);
+              if (hasNestedGit) return;
+            }
+            try {
+              const subOut = await gitReadExact(
+                top,
+                ['status', '--porcelain', '-z', '-uall', '--no-renames', '--', gitPathspec],
+                GIT_STATUS_TIMEOUT_MS,
+                LIT,
+                4 * 1024 * 1024,
+              );
+              for (const subRec of parsePorcelainV1Z(subOut)) {
+                const subCode = subRec.xy.trim();
+                if (!subCode) continue;
+                const subAbs = mapRepoRelToAbs(subRec.path);
+                if (!subAbs) continue;
+                const short = subCode[0] === ' ' ? subCode[1]! : subCode[0]!;
+                status[subAbs] = short === '?' ? 'U' : short;
+              }
+            } catch {
+              status[absDir] = 'U';
+            }
+          }),
+        ).then(() => undefined);
+
+  const mapIgnoredList = (relIgnored: readonly string[]): string[] => {
+    const out: string[] = [];
+    for (const rel of relIgnored) {
+      const clean = rel.replace(/\/+$/, '');
+      const cleanCmp = ci ? clean.toLowerCase() : clean;
+      if (relPrefix && (relPrefixCmp === cleanCmp || relPrefixCmp.startsWith(`${cleanCmp}/`))) {
+        out.push(baseRoot);
+        continue;
+      }
+      const abs = mapRepoRelToAbs(rel);
+      if (abs) out.push(abs);
+    }
+    return out;
+  };
+
+  const ignoredPromise = (async (): Promise<string[]> => {
+    const { checkoutKey } = snapshot.identity;
+    if (!opts?.fresh && snapshot.ignoreSig) {
+      const cached = checkoutGitSnapshotService.getCachedFsIgnored(checkoutKey, snapshot.ignoreSig);
+      if (cached !== undefined) {
+        return mapIgnoredList(cached);
+      }
+    }
+    try {
+      const stdout = await gitReadExact(
+        top,
+        ['status', '--porcelain', '-z', '-unormal', '--ignored=matching', '--no-renames'],
+        GIT_STATUS_TIMEOUT_MS,
+        {},
+        4 * 1024 * 1024,
+      );
+      const relIgnored: string[] = [];
+      for (const rec of parsePorcelainV1Z(stdout)) {
+        if (rec.xy === '!!') relIgnored.push(rec.path);
+      }
+      if (snapshot.ignoreSig) {
+        checkoutGitSnapshotService.setCachedFsIgnored(checkoutKey, snapshot.ignoreSig, relIgnored);
+      }
+      return mapIgnoredList(relIgnored);
+    } catch {
+      return [];
+    }
+  })();
+
+  const [, ignored] = await Promise.all([expandPromise, ignoredPromise]);
   return { status, ignored };
 }
 
-async function runGitStatusWithIgnoredUncached(root: string): Promise<GitStatusWithIgnored> {
-  const [self, nested] = await Promise.all([gitStatusInRepo(root), findNestedRepos(root)]);
+async function runGitStatusWithIgnoredUncached(
+  root: string,
+  opts?: { fresh?: boolean },
+): Promise<GitStatusWithIgnored> {
+  const [self, nested] = await Promise.all([gitStatusInRepo(root, opts), findNestedRepos(root)]);
   if (nested.length === 0) return self;
   const status = { ...self.status };
   const ignored = [...self.ignored];
@@ -718,7 +851,7 @@ async function runGitStatusWithIgnoredUncached(root: string): Promise<GitStatusW
   const workers = Array.from({ length: Math.min(NESTED_REPO_CONCURRENCY, nested.length) }, async () => {
     while (cursor < nested.length) {
       const idx = cursor++;
-      subs[idx] = await gitStatusInRepo(nested[idx]!);
+      subs[idx] = await gitStatusInRepo(nested[idx]!, opts);
     }
   });
   await Promise.all(workers);
@@ -747,7 +880,7 @@ export async function gitStatusWithIgnored(root: string, opts?: { fresh?: boolea
     stale: false,
     promise: Promise.resolve({ status: {}, ignored: [] }),
   };
-  entry.promise = runGitStatusWithIgnoredUncached(root)
+  entry.promise = runGitStatusWithIgnoredUncached(root, opts)
     .then((data) => {
       if (!entry.stale && gitStatusInFlight.get(key) === entry) {
         gitStatusCache.set(key, { at: Date.now(), data });
@@ -770,16 +903,6 @@ function parsePorcelainStatus(root: string, stdout: string): Record<string, stri
     if (!code) continue;
     const short = code[0] === ' ' ? code[1]! : code[0]!;
     out[resolve(root, rec.path)] = short === '?' ? 'U' : short;
-  }
-  return out;
-}
-
-/** Porcelain `-z` 字节流 → `!!` 条目的绝对路径列表（其余状态条目丢弃）。 */
-function parsePorcelainIgnored(root: string, stdout: string): string[] {
-  const out: string[] = [];
-  for (const rec of parsePorcelainV1Z(stdout)) {
-    if (rec.xy !== '!!') continue;
-    out.push(resolve(root, rec.path));
   }
   return out;
 }

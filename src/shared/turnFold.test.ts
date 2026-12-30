@@ -3093,6 +3093,14 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
       expect(isTransparentPlanMsg(planMsg(-1))).toBe(true);
       expect(isTransparentPlanMsg(planMsg(1, { sessionLevel: true }))).toBe(true);
       expect(isTransparentPlanMsg(planMsg(1, { entries: [] }))).toBe(true);
+      // 分页超预算延迟占位的 plan（entries=[] 但带 bodyRef）绝不是空计划，buildStream 必须保留给 MessageItem 按需水合。
+      const deferredPlan = {
+        ...planMsg(1, { id: 'p-deferred', entries: [] }),
+        bodyRef: { kind: 'sidecar-blob' as const, ref: '__inline__', bytes: 18_000, count: 80 },
+      };
+      expect(isTransparentPlanMsg(deferredPlan)).toBe(false);
+      const streamWithDeferredPlan = buildStream([user(1), deferredPlan]);
+      expect(streamWithDeferredPlan.some((it) => it.type === 'msg' && it.msg.id === 'p-deferred')).toBe(true);
       expect(isTransparentPlanMsg(planMsg(1))).toBe(false);
       expect(isTransparentPlanMsg({ kind: 'text', id: 'pd', turnId: 1, text: '## 计划', planDoc: true })).toBe(false);
 

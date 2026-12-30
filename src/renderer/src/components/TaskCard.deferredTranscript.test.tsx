@@ -232,6 +232,29 @@ describe('TaskCard & ExecTranscriptModalHost · 外置转录按需拉取', () =>
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(host.textContent).toContain('DEFERRED_STEP_ONE');
 
+    // Round-6 P1 回归：同 transcriptCount 的 '__inline__' 新对象引用（如 transcriptAppend 改写尾条目）必须重新拉取，不得复用旧缓存
+    fetchMock.mockResolvedValueOnce([
+      ...SAMPLE_ENTRIES.slice(0, 1),
+      { seq: 2, kind: 'text', text: 'UPDATED_SAME_COUNT_STEP_TWO', ts: 25 },
+    ]);
+    const inlineUpdatedSameCount: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...inlineDeferredMsg,
+      content: {
+        ...inlineDeferredMsg.content,
+        progress: {
+          line: 'done-v2',
+          transcriptRef: '__inline__',
+          transcriptCount: 2,
+        },
+      },
+    };
+    act(() => {
+      root.render(<TaskCard msg={inlineUpdatedSameCount} sessionId="s1" />);
+    });
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(host.textContent).toContain('UPDATED_SAME_COUNT_STEP_TWO');
+
     // Wave 2 复醒带回内联 transcript：立即切换到最新内联转录
     const wave2Msg: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
       ...hashedMsg,

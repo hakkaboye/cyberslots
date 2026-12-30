@@ -19,7 +19,7 @@ import { Check, ChevronRight, Filter, Languages, Moon, Plus, Settings } from 'lu
 import type { AppLanguage, AppSettings, EngineId } from '@shared/types';
 import { ACP_MANIFEST } from '@shared/engines';
 import type { WorktreeInspectResult } from '@shared/ipc';
-import { dshPresetLabel } from '@shared/dshPresets';
+import { dshPresetLabel, filterDshPresetsForContext } from '@shared/dshPresets';
 
 import { DEFAULT_FILTER, useChatStore, type SidebarFilter } from '../../store/chatStore';
 import { selectEnabledCustomAcpProfiles, useCustomAcpStore } from '../../store/customAcpStore';
@@ -66,6 +66,7 @@ export function EnginePick({
   iconSize,
   multiRootBadge,
   worktreeTarget,
+  allowChatPreset = false,
   onOpenChange,
 }: {
   title?: string;
@@ -74,6 +75,8 @@ export function EnginePick({
   iconSize: number;
   multiRootBadge?: boolean;
   worktreeTarget?: { cwd?: string; workspaceId?: string };
+  /** 仅纯聊天（Chats）快捷创建允许展示 DSH chat-only preset；项目/工作区默认 false。 */
+  allowChatPreset?: boolean;
   /** 菜单开合通知父级组头（打开期锁定组头高亮与触发按钮可见）。 */
   onOpenChange?: (open: boolean) => void;
 }): JSX.Element {
@@ -95,7 +98,9 @@ export function EnginePick({
   // 默认兜底）。它与主进程的回退链同源，故子菜单徽标就标在它上面。
   const dshConfiguredDefault = useChatStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset ?? '');
   // 只有 dsh 真在可选引擎表里时才起子菜单（否则每次渲染都白算一遍）。
-  const dshPresets = engineOrder.includes('dsh') ? (dshCatalog?.presets ?? []) : [];
+  const dshPresets = engineOrder.includes('dsh')
+    ? filterDshPresetsForContext(dshCatalog?.presets, allowChatPreset)
+    : [];
   const dshDefaultPresetId = dshPresets.some((p) => p.id === dshConfiguredDefault)
     ? dshConfiguredDefault
     // 配置值已失效/不在清单：主进程按 agent-preset/not-found 降级重建（= 引擎默认），

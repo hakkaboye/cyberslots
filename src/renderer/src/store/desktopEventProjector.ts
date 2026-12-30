@@ -65,6 +65,7 @@ import { isMainOwnedQueueEvent } from './outboxBridge';
 import {
   applySessionDispatchAborted,
   coalesceEngineEventEnvelopes,
+  scheduleDeferredTailRefresh,
   scheduleMissingAnchorHydration,
   triggerFoldResyncIfNeeded,
 } from './pendingMessages';
@@ -73,6 +74,13 @@ import { kimiCatalogFromRuntimeUpdate, mergeKimiCatalogFromRuntimePatch, syncKim
 import { captureInteractionRequestTime, reconcileInteractionSessions } from './interactionStateStore';
 import { useWebAcceptStore } from './webAcceptStore';
 import { extractSessionCardSummary, findPendingRequest, summarizePlanEntries, type SessionPlanProgress } from './sessionCardSummary';
+import type { SyncPlanVisibilityOptions } from './chatStorePlanVisibility';
+import {
+  isHistoricalPagedSessionWindow,
+  isPagedSessionWindow,
+  reconcilePagedTurnEnd,
+  useSessionPageStore,
+} from './chatStorePageState';
 import type { ChatGetFn, ChatSetFn, SessionUiState } from './chatStoreTypes';
 
 export type DesktopSetFn = ChatSetFn;
@@ -83,7 +91,12 @@ export type DesktopGetFn = ChatGetFn;
  * 保持单向依赖，杜绝 `check-deps` 环。
  */
 export interface DesktopProjectorHost {
-  mutateUi: (set: DesktopSetFn, sessionId: string, fn: (ui: SessionUiState) => SessionUiState) => void;
+  mutateUi: (
+    set: DesktopSetFn,
+    sessionId: string,
+    fn: (ui: SessionUiState) => SessionUiState,
+    planOpts?: SyncPlanVisibilityOptions,
+  ) => void;
   mutateUiBatch?: (
     set: DesktopSetFn,
     updates: ReadonlyMap<string, (ui: SessionUiState) => SessionUiState>,
@@ -438,6 +451,7 @@ function handleTurnEnded(
   sessionId: string,
   event: Extract<EngineEvent, { type: 'turn.ended' }>,
   digest: string | undefined,
+  revMeta?: { storeRev?: number; totalCount?: number; tailId?: string | null },
 ): void {
   const latestTurn = host.activityLatestTurn.get(sessionId);
   if (latestTurn === undefined || event.turnId >= latestTurn) {
@@ -520,7 +534,18 @@ function handleTurnEnded(
         : { cardSummary: undefined }),
     };
   });
-  if (digest && get().ui[sessionId]?.hydrated && messagesDigest(get().ui[sessionId]!.messages) !== digest) {
+  const uiForReconcile = get().ui[sessionId];
+  const pagedVerdict = uiForReconcile?.hydrated
+    ? reconcilePagedTurnEnd(sessionId, uiForReconcile.messages, revMeta ?? {})
+    : 'not-paged';
+  if (pagedVerdict === 'refresh-tail') {
+    void get().hydrateSessionPage(sessionId, { direction: 'tail' }).catch(() => undefined);
+  } else if (
+    pagedVerdict === 'not-paged' &&
+    digest &&
+    uiForReconcile?.hydrated &&
+    messagesDigest(uiForReconcile.messages) !== digest
+  ) {
     projectorPerfTracker.noteRehydrate('digestMismatch');
     rlog.warn('chat', 'message view digest mismatch; rehydrate', { sessionId });
     get().hydrateSession(sessionId, { force: true });
@@ -884,7 +909,14 @@ function processDesktopEnvelope(
   host: DesktopProjectorHost,
   envelope: EngineEventEnvelope,
 ): void {
-  const { sessionId, event, ops, digest, resync, runtimePatch } = envelope;
+  const { sessionId, event, ops, digest, resync, runtimePatch, storeRev, totalCount, tailId } = envelope;
+  // turn.ended 由 reconcilePagedTurnEnd 先比对旧 storeRev/totalCount/tailId 再更新元信息；其余事件直接推进。
+  if (
+    event.type !== 'turn.ended' &&
+    (storeRev !== undefined || totalCount !== undefined || tailId !== undefined)
+  ) {
+    useSessionPageStore.getState().noteEnvelopeMeta(sessionId, { storeRev, totalCount, tailId });
+  }
 
   if (resync) {
     host.mutateUi(set, sessionId, (ui) => touchActivity(ui, Date.now()));
@@ -919,11 +951,17 @@ function processDesktopEnvelope(
     let next: SessionUiState = touchActivity(ui, now);
     if (ops?.length) {
       const applied = applyOpsWithFileToolTick(next.messages, ops, (op) => {
-        if (next.hydrated) {
-          projectorPerfTracker.noteRehydrate('missingAnchor');
+        if (!next.hydrated || isHistoricalPagedSessionWindow(sessionId)) return;
+        projectorPerfTracker.noteRehydrate('missingAnchor');
+        if (isPagedSessionWindow(sessionId)) {
+          void get().hydrateSessionPage(sessionId, { direction: 'tail' }).catch(() => undefined);
+        } else {
           scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
         }
       });
+      if (applied.hitDeferredAppendText && next.hydrated && !isHistoricalPagedSessionWindow(sessionId)) {
+        scheduleDeferredTailRefresh(get, sessionId);
+      }
       fileToolChanged = applied.fileToolChanged;
       next = {
         ...next,
@@ -950,7 +988,7 @@ function processDesktopEnvelope(
       }
     }
     return next;
-  });
+  }, ops?.length ? { ops } : undefined);
 
   syncKimiRuntimeCatalog(set, latestKimiCatalog);
   if (fileToolChanged) bumpFileToolTick(sessionId);
@@ -1054,9 +1092,12 @@ function processDesktopEnvelope(
     case 'tower.members':
       return;
     case 'session.noteAppended':
-      host.mutateUi(set, sessionId, (ui) =>
-        ui.messages.some((m) => m.id === event.message.id) ? ui : { ...ui, messages: [...ui.messages, event.message] },
-      );
+      // 查看更早历史页（hasAfter === true）时严禁把尾部新 note 直接拼到旧窗口，防止制造中间空洞。
+      if (!isHistoricalPagedSessionWindow(sessionId)) {
+        host.mutateUi(set, sessionId, (ui) =>
+          ui.messages.some((m) => m.id === event.message.id) ? ui : { ...ui, messages: [...ui.messages, event.message] },
+        );
+      }
       appendLiveTailNote(sessionId, event.message);
       return;
     case 'session.dispatchAborted':
@@ -1134,7 +1175,7 @@ function processDesktopEnvelope(
       handleRetryEvent(set, get, sessionId, event);
       return;
     case 'turn.ended':
-      handleTurnEnded(set, get, host, sessionId, event, digest);
+      handleTurnEnded(set, get, host, sessionId, event, digest, { storeRev, totalCount, tailId });
       return;
     case 'error':
       host.noteActivity(set, get, sessionId, event);

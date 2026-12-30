@@ -10,13 +10,14 @@
 
 import { two } from '@shared/dates';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
-import type { UnifiedMessage } from '@shared/types';
+import { isSidecarBlobRef, type UnifiedMessage } from '@shared/types';
 
 export type PlanImplementBlockReason =
   | 'none'
   | 'running'
   | 'pending-approval'
-  | 'choose-approval-option';
+  | 'choose-approval-option'
+  | 'loading-plan';
 
 export interface PlanImplementState {
   /** 可直接代理批准的挂起计划审批卡（仅 awaiting 且唯一未答卡正是本计划的 planReview 卡、且恰有一个 allow_once 选项）。 */
@@ -33,7 +34,12 @@ export function resolvePlanImplementState(input: {
   dispatching: boolean;
   messages: readonly UnifiedMessage[] | undefined;
   planText: string;
+  /** 目标计划文档仍处于分页 bodyRef 延迟占位态（未水合全文前严禁直接实施或代理批准）。 */
+  planDeferred?: boolean;
 }): PlanImplementState {
+  if (input.planDeferred) {
+    return { proxyRequestId: undefined, proxyOptionId: undefined, blockReason: 'loading-plan' };
+  }
   if (input.status === 'running' || input.sending || input.dispatching) {
     return { proxyRequestId: undefined, proxyOptionId: undefined, blockReason: 'running' };
   }
@@ -51,7 +57,14 @@ export function resolvePlanImplementState(input: {
       // opencode plan_exit 无普通审批卡，靠本按钮答 Yes 解铃。
       return { proxyRequestId: undefined, proxyOptionId: undefined, blockReason: 'none' };
     }
-    if (openCount === 1 && only?.kind === 'permission' && isPlanReviewSurface(only) && only.body === input.planText) {
+    if (
+      openCount === 1 &&
+      only?.kind === 'permission' &&
+      !isSidecarBlobRef(only.bodyRef) &&
+      isPlanReviewSurface(only) &&
+      Boolean(input.planText) &&
+      only.body === input.planText
+    ) {
       const allowOnceOpts = only.options.filter((o) => o.kind === 'allow_once');
       if (allowOnceOpts.length === 1) {
         return {
@@ -99,7 +112,8 @@ export function resolvePlanImplementTipKey(input: {
   worktreeBusy: boolean;
   blockReason: PlanImplementBlockReason;
   implementing: boolean;
-}): 'worktreeIsolatePlanBusy' | 'planResolvePendingFirst' | 'planChooseApprovalOptionFirst' | 'running' | undefined {
+}): 'worktreeIsolatePlanBusy' | 'planResolvePendingFirst' | 'planChooseApprovalOptionFirst' | 'running' | 'loading' | undefined {
+  if (input.blockReason === 'loading-plan') return 'loading';
   if (input.worktreeBusy) return 'worktreeIsolatePlanBusy';
   if (input.blockReason === 'pending-approval') return 'planResolvePendingFirst';
   if (input.blockReason === 'choose-approval-option') return 'planChooseApprovalOptionFirst';

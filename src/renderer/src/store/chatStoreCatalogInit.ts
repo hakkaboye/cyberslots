@@ -752,10 +752,15 @@ export function createChatCatalogInitActions(
         const ui = get().ui[sessionId];
         if (!ui?.hydrated) return;
         if (!ui.messages.some((m) => m.kind === 'text' && m.id === messageId && !m.planImplemented)) return;
-        mutateUi(set, sessionId, (u) => ({
-          ...u,
-          messages: u.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
-        }));
+        mutateUi(
+          set,
+          sessionId,
+          (u) => ({
+            ...u,
+            messages: u.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
+          }),
+          { preserveProjection: true },
+        );
       });
       // 变更台账可见变化（含赛马/XAgent/后台子代理归并）→ 走既有单一入口 refreshSessionChanges 重拉。
       sessionChangesInvalidatedUnsubscribe?.();

@@ -5,7 +5,7 @@ import { isAbsolute, join, relative } from 'node:path';
 import { stat, writeFile } from 'node:fs/promises';
 import { app } from 'electron';
 import type { SearchHit } from '@shared/ipc';
-import type { SessionMeta, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
+import type { ChatSelection, SessionMeta, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
 import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
@@ -26,9 +26,8 @@ import { USER_IMAGE_RETURN_MAX_BYTES } from './attachmentStore';
 import { inlineImageDataUrlAsync, inlineImageMime } from '../engine/attachments';
 import { toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { resolveRemoteCatalogScope } from './remoteCatalogFallbacks';
-import { readMessageStampForRemote } from './sessionRuntimeMirror';
 import { ColdReadAbortedError, defaultColdReadScheduler } from './coldReadScheduler';
-import { SCOPE, requireRemoteSessionOrSidechat, requireRemoteSessionOrSidechatAllowArchived, str, throwAsRemoteError, type RpcCtx, type RpcDeps, msgLang, messageBodyOf } from './rpcShared';
+import { SCOPE, requireRemoteSessionOrSidechat, requireRemoteSessionOrSidechatAllowArchived, str, throwAsRemoteError, type RpcCtx, type RpcDeps, msgLang, messageBodyOf, readMessagesForRemote, readStampAsyncForRemote } from './rpcShared';
 
 /** 运行时目录/思考档位补水合判定已统一收口到 EngineManifest（hydratesRemoteCatalog / hydratesThinkingFallback）。 */
 
@@ -150,30 +149,6 @@ function isTailSatisfiedForDigest(
   }
   // idle / closed（done）：必须命中非空 text 或遇到 user 边界，绝不被尾部的 tool_call 提前截断。
   return sawUser || reversed.some((m) => m.kind === 'text' && m.text.trim().length > 0);
-}
-
-async function readMessagesForRemote(
-  sessions: RpcDeps['sessions'],
-  sessionId: string,
-  priority: 'foreground' | 'background' = 'foreground',
-  signal?: AbortSignal,
-): Promise<{ messages: UnifiedMessage[]; degraded: boolean }> {
-  if (typeof sessions.readMessagesColdAsync === 'function') {
-    const res = await defaultColdReadScheduler.schedule(
-      priority,
-      () => sessions.readMessagesColdAsync!(sessionId),
-      { signal },
-    );
-    return { messages: res.messages, degraded: Boolean(res.degraded) };
-  }
-  return { messages: sessions.getMessages(sessionId), degraded: false };
-}
-
-async function readStampAsyncForRemote(sessions: RpcDeps['sessions'], meta: SessionMeta): Promise<string> {
-  if (typeof sessions.readMessagesStampAsync === 'function') {
-    return (await sessions.readMessagesStampAsync(meta.id)) ?? `${meta.updatedAt}`;
-  }
-  return readMessageStampForRemote(sessions, meta.id) ?? `${meta.updatedAt}`;
 }
 
 function usageFromTokens(usedTokens: number | null, contextWindow?: number): { used: number; size: number } | null {
@@ -533,7 +508,10 @@ export async function sessionGetTurnOutline(
  *  投影对终态超阈值的 detail/command/子代理过程流只带 `*Deferred` 标记（见
  *  settingsProjection 的 REMOTE_BODY_INLINE_MAX）—— 大正文不随帧，展开时取回。
  *  **恒回全文、永不截断**（数据层去截断原则不变），handler 内不做 defer 判断（幂等）。 */
-export function sessionMessageBody(host: RpcSessionReadHost, params: Record<string, unknown>): RemoteMessageBody {
+export function sessionMessageBody(
+  host: RpcSessionReadHost,
+  params: Record<string, unknown>,
+): RemoteMessageBody | Promise<RemoteMessageBody> {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
   return messageBodyOf(host.deps, meta.id, params.messageId);
 }
@@ -554,12 +532,21 @@ export async function sessionSelectionSnapshot(host: RpcSessionReadHost, params:
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
   const messageId = str(params.messageId, 'messageId', 128);
   const selectionId = str(params.selectionId, 'selectionId', 128);
-  const selections = messageId.startsWith('queue:')
-    ? host.deps.sessions.outboxList?.(meta.id)?.find((q) => q.id === messageId.slice(6))?.selections
-    : host.deps.sessions
-        .getMessages(meta.id)
-        .find((m): m is Extract<UnifiedMessage, { kind: 'user' }> => m.kind === 'user' && m.id === messageId)
-        ?.selections;
+  let selections: ChatSelection[] | undefined;
+  if (messageId.startsWith('queue:')) {
+    selections = host.deps.sessions.outboxList?.(meta.id)?.find((q) => q.id === messageId.slice(6))?.selections;
+  } else if (typeof host.deps.sessions.readMessageBody === 'function') {
+    const bodyRes = await host.deps.sessions.readMessageBody(meta.id, messageId);
+    selections = bodyRes?.kind === 'user' ? bodyRes.body.selections : undefined;
+  } else {
+    const userMsg = host.deps.sessions
+      .getMessages(meta.id)
+      .find((m): m is Extract<UnifiedMessage, { kind: 'user' }> => m.kind === 'user' && m.id === messageId);
+    selections = userMsg?.selections;
+    if (!selections?.length && userMsg?.selectionsRef) {
+      selections = host.deps.sessions.readUserSelectionsSync?.(meta.id, userMsg);
+    }
+  }
   const sel = selections?.find((s) => s.id === selectionId);
   if (!sel) throw new RemoteError(4000, 'selection_not_found');
   let screenshotDataUrl: string | undefined;
@@ -575,8 +562,8 @@ export async function sessionSelectionSnapshot(host: RpcSessionReadHost, params:
   return { selection: sel, ...(screenshotDataUrl ? { screenshotDataUrl } : {}) };
 }
 
-/** session.exportData — 获取会话导出数据（含完整消息序列化结果与建议文件名）。 */
-export function sessionExportData(host: RpcSessionReadHost, params: Record<string, unknown>): {
+/** session.exportData — 获取会话导出数据（全格式无损水合转录与扩展侧车，含建议文件名）。 */
+export async function sessionExportData(host: RpcSessionReadHost, params: Record<string, unknown>): Promise<{
   content: string;
   fileName: string;
   size: number;
@@ -584,15 +571,17 @@ export function sessionExportData(host: RpcSessionReadHost, params: Record<strin
   defaultHostDir: string;
   messageCount: number;
   totalTurns: number;
-} {
+}> {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
   const formatRaw = typeof params.format === 'string' ? params.format : 'markdown';
   const format: 'markdown' | 'json' | 'text' =
     formatRaw === 'json' ? 'json' : formatRaw === 'text' ? 'text' : 'markdown';
   const messages =
-    format === 'json' && typeof host.deps.sessions.getHydratedMessagesSync === 'function'
-      ? host.deps.sessions.getHydratedMessagesSync(meta.id)
-      : host.deps.sessions.getMessages(meta.id);
+    typeof host.deps.sessions.getHydratedMessagesAsync === 'function'
+      ? await host.deps.sessions.getHydratedMessagesAsync(meta.id)
+      : typeof host.deps.sessions.getHydratedMessagesSync === 'function'
+        ? host.deps.sessions.getHydratedMessagesSync(meta.id)
+        : host.deps.sessions.getMessages(meta.id);
   const includeThinking = params.includeThinking !== false;
   const includeTools = params.includeTools !== false;
 

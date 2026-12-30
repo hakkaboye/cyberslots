@@ -2,8 +2,18 @@
  * messageStoreStats — MessageStore 常驻观测、冷加载告警与内存压力脏队列 helper（从 messageStore.ts 外拆）。
  */
 
-import { PERF_BUDGETS, PERF_SLOW_OPS_PER_WINDOW, PERF_THROTTLE_MS } from '@shared/perfBudgets';
+import { stat } from 'node:fs/promises';
+import {
+  PERF_BUDGETS,
+  PERF_SLOW_OPS_PER_WINDOW,
+  PERF_THROTTLE_MS,
+  perfLoggingEnabled,
+} from '@shared/perfBudgets';
+import { perfNow } from '@shared/perfWindow';
+import type { UnifiedMessage } from '@shared/types';
 import { log } from '../log/logger';
+import { noteMainActivity, recordMainSyncSpan } from '../system/mainActivity';
+import { latestMtimeFromStats } from './messageStoreRecovery';
 
 export const RESIDENT_STATS_INFO_INTERVAL_MS = 5 * 60_000;
 export const RESIDENT_STATS_WARN_INTERVAL_MS = 60_000;
@@ -42,9 +52,10 @@ export function recordColdLoadAndWarn(
     bytes: number;
     now: number;
     sidecarOffloaded: boolean;
+    sync?: boolean;
   },
 ): void {
-  const { sessionId, ms, bytes, now, sidecarOffloaded } = opts;
+  const { sessionId, ms, bytes, now, sidecarOffloaded, sync } = opts;
   win.totalColdLoads += 1;
   win.totalColdLoadBytes += bytes;
   win.maxColdLoadMs = Math.max(win.maxColdLoadMs, ms);
@@ -63,9 +74,58 @@ export function recordColdLoadAndWarn(
       ms: Math.round(ms * 10) / 10,
       bytes,
       sidecarOffloaded,
-      asyncOnly: true,
+      asyncOnly: !sync,
+      ...(sync ? { sync: true } : {}),
     });
   }
+}
+
+/** 统一冷加载耗时归因与同步卡顿打点（无盘面空会话不计入）。 */
+export function noteStoreColdLoad(
+  win: ResidentStatsWindow,
+  opts: {
+    sessionId: string;
+    startedAt: number;
+    bytes: number;
+    degraded?: boolean;
+    messages: readonly UnifiedMessage[];
+    isSidecarOffloaded: (msg: UnifiedMessage) => boolean;
+    sync?: boolean;
+  },
+): void {
+  if (!perfLoggingEnabled()) return;
+  if (opts.bytes <= 0 && opts.degraded !== true) return;
+  const now = perfNow();
+  const elapsedMs = Math.max(0, now - opts.startedAt);
+  if (opts.sync) {
+    noteMainActivity('store:sync-load');
+    recordMainSyncSpan('store:sync-load', elapsedMs);
+  }
+  recordColdLoadAndWarn(win, {
+    sessionId: opts.sessionId,
+    ms: elapsedMs,
+    bytes: Math.max(0, opts.bytes),
+    now,
+    sidecarOffloaded: opts.messages.some(opts.isSidecarOffloaded),
+    sync: opts.sync,
+  });
+}
+
+/** 异步返回快照与非空 journal 的最新磁盘 mtime（与 `diskLatestMtimeMs` 同口径，零同步 fs、零驻留加载）。 */
+export async function readLatestMtimeMsAsync(
+  snapFile: string,
+  jrnFile: string,
+): Promise<number | undefined> {
+  const readStat = async (file: string): Promise<{ mtimeMs: number; size: number } | null | undefined> => {
+    try {
+      const s = await stat(file);
+      return { mtimeMs: s.mtimeMs, size: s.size };
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined;
+    }
+  };
+  const [snap, jrn] = await Promise.all([readStat(snapFile), readStat(jrnFile)]);
+  return latestMtimeFromStats(snap, jrn);
 }
 
 export function maybeFlushResidentStatsLog(

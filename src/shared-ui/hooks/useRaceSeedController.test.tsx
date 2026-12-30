@@ -86,4 +86,97 @@ describe('useRaceSeedController', () => {
     // Closing resets seedOpened for next open
     await render(false, []);
   });
+
+  it('uses prebuiltItems when supplied and preserves user edits/toggles across refreshes', async () => {
+    let api!: Api;
+    const render = (
+      open: boolean,
+      sourceMessages: SeedSourceMessage[],
+      prebuiltItems?: Parameters<typeof useRaceSeedController>[0]['prebuiltItems'],
+    ) =>
+      act(async () => {
+        root.render(
+          <Harness
+            open={open}
+            sourceMessages={sourceMessages}
+            prebuiltItems={prebuiltItems}
+            lang="zh"
+            prompt=""
+            onReady={(a) => (api = a)}
+          />,
+        );
+      });
+
+    const fullBatch = [
+      { id: 'u1', text: '早期需求一', kind: 'normal' as const, checked: true, assistantText: '早期分析', fileCount: 1, includeAssistant: true },
+      { id: 'u2', text: '近期需求二', kind: 'normal' as const, checked: true, assistantText: '近期分析', fileCount: 2, includeAssistant: true },
+    ];
+    await render(true, msg('2', '近期需求二'), fullBatch);
+    expect(api.seedItems.map((it) => it.id)).toEqual(['u1', 'u2']);
+
+    await act(async () => {
+      api.onEditSeedItem('u1', '手改后的早期需求一');
+      api.onToggleSeedItem('u2');
+    });
+
+    // 服务端刷新追加第 3 轮时，保留第 1 轮编辑与第 2 轮取消勾选
+    const refreshedBatch = [
+      ...fullBatch,
+      { id: 'u3', text: '新增需求三', kind: 'normal' as const, checked: true },
+    ];
+    await render(true, msg('2', '近期需求二'), refreshedBatch);
+    expect(api.seedItems.map((it) => it.id)).toEqual(['u1', 'u2', 'u3']);
+    expect(api.seedItems[0]!.text).toBe('手改后的早期需求一');
+    expect(api.seedItems[1]!.checked).toBe(false);
+    expect(api.seedItems[2]!.checked).toBe(true);
+  });
+
+  it('staged-auto modes isolate only write-tool turns by default and keep pure discussion turns', async () => {
+    let api!: Api;
+    const render = (workflowMode: Parameters<typeof useRaceSeedController>[0]['workflowMode']) =>
+      act(async () => {
+        root.render(
+          <Harness
+            open
+            sourceMessages={[]}
+            prebuiltItems={[
+              {
+                id: 'disc-1',
+                text: '方案 A 和方案 B 怎么选',
+                kind: 'normal',
+                checked: true,
+                assistantText: '对比分析正文',
+                includeAssistant: true,
+              },
+              {
+                id: 'impl-2',
+                text: '按方案 A 落盘',
+                kind: 'normal',
+                checked: true,
+                assistantText: '已写入 src/pref.ts',
+                hasWriteTools: true,
+                writeFileCount: 1,
+                includeAssistant: true,
+              },
+            ]}
+            lang="zh"
+            prompt=""
+            workflowMode={workflowMode}
+            onReady={(a) => (api = a)}
+          />,
+        );
+      });
+
+    await render('build_audit');
+    expect(api.seedItems[0]!.includeAssistant).toBe(true);
+    expect(api.seedItems[0]!.assistantIsolationSource).toBeUndefined();
+    expect(api.seedItems[1]!.includeAssistant).toBe(false);
+    expect(api.seedItems[1]!.assistantIsolationSource).toBe('default');
+
+    // 切回 full 恢复系统默认隔离的写盘轮
+    await render('full');
+    expect(api.seedItems[0]!.includeAssistant).toBe(true);
+    expect(api.seedItems[1]!.includeAssistant).toBe(true);
+    expect(api.seedItems[1]!.assistantIsolationSource).toBeUndefined();
+  });
 });

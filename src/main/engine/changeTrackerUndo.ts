@@ -85,6 +85,10 @@ export interface UndoHost {
   pinSnapshotHash?(root: string, hash: string | null): () => void;
   /** 登记工作区级活跃快照/回退操作租约（同步生效、finally 释放），消除 snapshot 微任务跳与多文件恢复窗口内的删仓抢跑。 */
   beginActiveOp?(root: string): () => void;
+  /** 按根单飞异步预加载同根兄弟会话台账，确保后续 `pathIndexFor(root)` 零同步读盘。 */
+  ensureSiblingsLoadedForRoot?(root: string): Promise<void>;
+  /** 等待指定会话（或全部会话）异步台账落盘完毕。 */
+  flushLedger?(sessionId?: string): Promise<void>;
 }
 
 function acquireActiveOp(host: UndoHost, root: string): () => void {
@@ -365,6 +369,7 @@ export async function runRevert(
   try {
   host.bumpLifecycleGen?.(sessionId);
   await host.awaitRebind(sessionId);
+  await host.ensureSiblingsLoadedForRoot?.(root);
   host.clearDiffCaches();
   host.ensureLoaded(sessionId);
   host.ensureCanonicalPaths(sessionId, root);
@@ -621,6 +626,7 @@ export async function runRevert(
     host.clearDiffCaches();
     releaseSafetyPin();
     releaseActiveOp();
+    await host.flushLedger?.(sessionId);
   }
 }
 
@@ -788,6 +794,7 @@ export async function runUndoPreview(
   messageId: string,
 ): Promise<UndoPreview | null> {
   await host.awaitRebind(sessionId);
+  await host.ensureSiblingsLoadedForRoot?.(root);
   host.ensureLoaded(sessionId);
   host.ensureCanonicalPaths(sessionId, root);
   const s = host.state(sessionId);
@@ -890,6 +897,7 @@ export async function runUndoRevert(
   try {
   host.bumpLifecycleGen?.(sessionId);
   await host.awaitRebind(sessionId);
+  await host.ensureSiblingsLoadedForRoot?.(root);
   host.clearDiffCaches();
   host.ensureLoaded(sessionId);
   host.ensureCanonicalPaths(sessionId, root);
@@ -1080,6 +1088,7 @@ export async function runUndoRevert(
     host.clearDiffCaches();
     releaseSafetyPin();
     releaseActiveOp();
+    await host.flushLedger?.(sessionId);
   }
 }
 
@@ -1090,6 +1099,7 @@ export async function runUndoLastRevert(host: UndoHost, sessionId: string, root:
   try {
   host.bumpLifecycleGen?.(sessionId);
   await host.awaitRebind(sessionId);
+  await host.ensureSiblingsLoadedForRoot?.(root);
   host.clearDiffCaches();
   host.ensureLoaded(sessionId);
   host.ensureCanonicalPaths(sessionId, root);
@@ -1162,6 +1172,7 @@ export async function runUndoLastRevert(host: UndoHost, sessionId: string, root:
     host.clearDiffCaches();
     releaseSafetyPin();
     releaseActiveOp();
+    await host.flushLedger?.(sessionId);
   }
 }
 
@@ -1336,6 +1347,7 @@ export async function runRevertSessionsToBaseline(
   let releaseSafetyPin: () => void = () => undefined;
   try {
   for (const sid of uniqueIds) host.bumpLifecycleGen?.(sid);
+  await host.ensureSiblingsLoadedForRoot?.(root);
   const touchedSids: string[] = [];
   for (const sid of uniqueIds) {
     await host.awaitRebind(sid);
@@ -1490,5 +1502,6 @@ export async function runRevertSessionsToBaseline(
   } finally {
     releaseSafetyPin();
     releaseActiveOp();
+    await host.flushLedger?.();
   }
 }

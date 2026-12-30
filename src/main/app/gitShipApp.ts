@@ -103,7 +103,7 @@ export class GitShipAppService {
     const roots = this.deps.sessions.effectiveWorkspaceRoots(meta);
     const entry: StatusFlightEntry = {
       gen,
-      promise: probeSessionGitStatus(roots, meta.cwd, meta.worktree)
+      promise: probeSessionGitStatus(roots, meta.cwd, meta.worktree, { fresh })
         .then((data) => {
           if ((this.statusGen.get(sessionId) ?? 0) === gen) {
             this.statusCache.set(sessionId, { at: Date.now(), data });
@@ -127,7 +127,7 @@ export class GitShipAppService {
     }
     const roots = this.deps.sessions.effectiveWorkspaceRoots(meta);
     const [{ status, porcelainByCheckout }, changes] = await Promise.all([
-      probeSessionGitStatusWithPorcelain(roots, meta.cwd, meta.worktree),
+      probeSessionGitStatusWithPorcelain(roots, meta.cwd, meta.worktree, { fresh: true }),
       this.deps.sessions.changesForPlan(sessionId),
     ]);
 
@@ -377,7 +377,7 @@ export class GitShipAppService {
     const meta = this.deps.sessions.metaOf(req.sessionId);
     if (!meta) throw new Error('session not found');
     const roots = this.deps.sessions.effectiveWorkspaceRoots(meta);
-    const status = await probeSessionGitStatus(roots, meta.cwd, meta.worktree);
+    const status = await probeSessionGitStatus(roots, meta.cwd, meta.worktree, { fresh: true });
     const whitelist = new Map(status.repos.map((r) => [r.checkoutKey, r]));
 
     return this.deps.sessions.runGitWrite(req.sessionId, 'commit', async () => {
@@ -461,7 +461,7 @@ export class GitShipAppService {
     const meta = this.deps.sessions.metaOf(req.sessionId);
     if (!meta) throw new Error('session not found');
     const roots = this.deps.sessions.effectiveWorkspaceRoots(meta);
-    const status = await probeSessionGitStatus(roots, meta.cwd, meta.worktree);
+    const status = await probeSessionGitStatus(roots, meta.cwd, meta.worktree, { fresh: true });
     const whitelist = new Map(status.repos.map((r) => [r.checkoutKey, r]));
 
     const results: GitPushRepoResult[] = [];

@@ -65,6 +65,7 @@ export interface HistoricalChangeSink {
     candidates?: readonly string[],
     stats?: HistoricalRecoveryStats,
   ): string[];
+  flushLedgers?(sessionId?: string): Promise<void>;
 }
 
 export interface BufferClaimHost {
@@ -1169,6 +1170,7 @@ export async function recoverHistoricalChangeEvidence(
       if (shellPathMatches(scopeNamed, entry.rel, root)) handled.add(entry.key);
     }
   }
+  await sink.flushLedgers?.(sessionId);
   return { candidates: candidateCount, ...stats };
 }
 

@@ -1,63 +1,63 @@
 [
   {
-    "text": "<text:length=3>",
+    "text": "<text:length=2>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=93>",
+    "text": "<text:length=71>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=1>",
+    "text": "<text:length=25>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=8>",
+    "text": "<text:length=16>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=452>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=140>",
+    "text": "<text:length=188>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=64>",
+    "text": "<text:length=10>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=41>",
+    "text": "<text:length=171>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=56>",
+    "text": "<text:length=10>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=13>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=137>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=76>",
+    "text": "<text:length=158>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 15203
+    "used": 15291
   },
   {
     "backgroundPending": false,
@@ -66,12 +66,12 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 1,
-      "cachedInputTokens": 2432,
-      "contextUsed": 15203,
-      "inputTokens": 15064,
-      "outputTokens": 139,
-      "totalTokens": 15203,
-      "untimedOutputTokens": 139
+      "cachedInputTokens": 11264,
+      "contextUsed": 15291,
+      "inputTokens": 15067,
+      "outputTokens": 224,
+      "totalTokens": 15291,
+      "untimedOutputTokens": 224
     }
   }
 ]

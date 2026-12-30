@@ -27,6 +27,7 @@ import type {
   UnifiedMessage,
 } from '@shared/types';
 import { isCustomAcpEngine } from '@shared/engines';
+import { sanitizeDshPresetForContext } from '@shared/dshPresets';
 import { planModeSupported } from '@shared/types';
 import { capabilityOf } from '@shared/engineCapabilities';
 import type {
@@ -56,6 +57,7 @@ import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverForEngine } from '../compactionHistory';
 import { forkIdentityForMeta } from '../historySeed';
 import type { MessageStore } from '../messageStore';
+import { hydrateUserSelectionsFromStore } from '../messageBodySidecar';
 import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
@@ -75,7 +77,11 @@ import {
   assertSharedWorktreeIdle,
   runWithWorktreeBusySet,
 } from './sessionAccessGuard';
-import { createChangesListFlightGate } from './changesListFlightGate';
+import {
+  createChangesListFlightGate,
+  resolveChangesListFlightSpec,
+  type ChangesListFlightSpec,
+} from './changesListFlightGate';
 import { awaitIdleHostHistoricalRecovery, runGuardedHistoricalRecovery } from './historicalRecoveryGate';
 import { applyMarkReadMetaPatch, type MarkReadOptions, type MarkReadPatch } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
@@ -104,6 +110,7 @@ export interface LifecycleOpsHost {
         | 'getHydratedSync'
         | 'getHydratedAsync'
         | 'hydrateMessagesSync'
+        | 'hydrateUserSelectionsAsync'
         | 'isResident'
         | 'hasUnsettledDiskWrites'
         | 'diskFullStamp'
@@ -429,9 +436,11 @@ export class SessionLifecycleOpsCoordinator {
       }
     }
     const modelId = req.modelId ?? settings.engineDefaults?.[req.engine]?.modelId ?? '';
-    const agentPreset = this.host.supportsAgentPreset(req.engine)
+    const allowChatPreset = !cwd && !workspace && req.derivedKind !== 'xagent' && !req.raceId;
+    const rawAgentPreset = this.host.supportsAgentPreset(req.engine)
       ? (req.agentPreset || settings.engineDefaults?.[req.engine]?.agentPreset || undefined)
       : undefined;
+    const agentPreset = sanitizeDshPresetForContext(rawAgentPreset, allowChatPreset);
     const sessionCwd = effectiveCwd || this.host.makeScratchDir(id);
     const providerParentMeta = req.parentSessionId
       ? this.host.sessions.get(req.parentSessionId)?.meta
@@ -780,27 +789,32 @@ export class SessionLifecycleOpsCoordinator {
     }
   }
 
-  async changesList(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionChangeEntry[]> {
+  async changesList(
+    sessionId: string,
+    opts?: import('@shared/changesVisibility').ChangesListOptions,
+  ): Promise<SessionChangeEntry[]> {
     const s = this.host.sessions.get(sessionId);
     if (!s) return [];
     const flightKey = `${sessionId}\0${pathKeyOf(s.meta.cwd)}`;
-    if (opts?.fresh) {
+    const spec = resolveChangesListFlightSpec(opts);
+    if (spec.gateFresh) {
       const clearScoped = this.host.changes.clearDiffCachesForSession;
       return this.changesListGate.run(
         flightKey,
-        () => this.computeChangesList(s, true, Boolean(clearScoped)),
+        () => this.computeChangesList(s, spec, Boolean(clearScoped)),
         {
           fresh: true,
+          safetyGate: spec.classifyFresh,
           prepareFresh: clearScoped ? () => clearScoped.call(this.host.changes, sessionId, s.meta.cwd) : undefined,
         },
       );
     }
-    return this.changesListGate.run(flightKey, () => this.computeChangesList(s, false, false));
+    return this.changesListGate.run(flightKey, () => this.computeChangesList(s, spec, false));
   }
 
   private async computeChangesList(
     s: LiveSession,
-    fresh = false,
+    spec: ChangesListFlightSpec,
     skipListFreshClear = false,
   ): Promise<SessionChangeEntry[]> {
     const sessionId = s.meta.id;
@@ -813,7 +827,8 @@ export class SessionLifecycleOpsCoordinator {
       s.meta.worktree?.entries.some((entry) => entry.managed && entry.path === s.meta.cwd) === true;
     const entries = await this.host.changes.listMerged(sessionId, s.meta.cwd, {
       includeSuspects,
-      ...(fresh && !skipListFreshClear ? { fresh: true } : {}),
+      mode: spec.mode,
+      ...(spec.gateFresh && !skipListFreshClear ? { fresh: true } : {}),
     });
     if (entries.length === 0 || !this.host.worktree.classifySessionChanges) return entries;
     const roots = this.host.effectiveWorkspaceRoots(s.meta);
@@ -828,7 +843,7 @@ export class SessionLifecycleOpsCoordinator {
         ...(baselineGitHead !== undefined ? { baselineGitHead } : {}),
         ...(baselineGitHeads && baselineGitHeads.size > 0 ? { baselineGitHeads } : {}),
         baselineGitRoot: s.meta.cwd,
-        ...(fresh ? { fresh: true } : {}),
+        ...(spec.classifyFresh ? { fresh: true } : { snapshotFresh: spec.gateFresh }),
       });
       if (states.size === 0) return entries;
       return entries.map((entry) => {
@@ -1307,10 +1322,16 @@ export class SessionLifecycleOpsCoordinator {
       });
 
       completed = true;
+      const hydratedSelections = await hydrateUserSelectionsFromStore(
+        this.host.messageStore,
+        join(this.host.userDataDir, 'messages'),
+        sessionId,
+        target,
+      );
       return {
         text: target.text,
         attachments: target.attachments,
-        selections: target.selections,
+        selections: hydratedSelections,
         sentAsGoal: target.sentAsGoal,
         xagentDispatch: target.xagentDispatch,
         ...(target.sessionLinks?.length ? { sessionLinks: target.sessionLinks } : {}),

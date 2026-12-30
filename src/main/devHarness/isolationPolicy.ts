@@ -434,9 +434,12 @@ const HARNESS_ALLOWED_IPC = new Set<string>([
   IPC.sessionClose,
   IPC.sessionRename,
   IPC.sessionMessagesGet,
+  IPC.sessionMessagesPage,
+  IPC.sessionHistoryIndex,
   IPC.sessionMessagesTail,
   IPC.sessionMessageTranscript,
   IPC.sessionMessageToolBlobs,
+  IPC.sessionMessageBodyGet,
   IPC.sessionWorkflowTranscript,
   IPC.sessionBackgroundTasks,
   IPC.sessionSetActive,
@@ -458,6 +461,8 @@ const HARNESS_ALLOWED_IPC = new Set<string>([
   IPC.appZoomGet,
   IPC.appUpdateGet,
   IPC.appUpdateState,
+  IPC.starPromptGet,
+  IPC.starPromptState,
   IPC.appLoginItemGet,
   IPC.appContextMenuGet,
   IPC.compatAuditGet,
@@ -761,15 +766,27 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     return;
   }
   if (channel === IPC.sessionRaceResultPatch) {
-    const req = args[0] as { sessionId?: unknown; raceId?: unknown } | undefined;
-    if (!req || typeof req !== 'object' || Array.isArray(req)) deny(channel, 'missing race result patch request');
-    requireOwnedSessionId(channel, typeof req.sessionId === 'string' ? req.sessionId : undefined);
+    const req = requireRecordArg(channel, args[0], 'missing race result patch request');
+    requireOwnedSessionId(channel, strArg(req.sessionId));
     requireOwnedRaceId(channel, req.raceId);
     return;
   }
+  if (channel === IPC.raceHandoffToHost) {
+    const req = requireRecordArg(channel, args[0], 'missing race handoff request');
+    requireOwnedRaceId(channel, req.raceId);
+    return;
+  }
+  if (channel === IPC.raceDistillStart) {
+    const req = requireRecordArg(channel, args[0], 'missing race distill request');
+    requireOwnedSessionRoots(channel, strArg(req.hostSessionId));
+    return;
+  }
+  if (channel === IPC.raceDistillCancel || channel === IPC.raceDistillGet) {
+    requireOwnedSessionId(channel, strArg(args[0]));
+    return;
+  }
   if (channel === IPC.raceCreate) {
-    const req = args[0] as Record<string, unknown> | undefined;
-    if (!req || typeof req !== 'object' || Array.isArray(req)) deny(channel, 'missing race create request');
+    const req = requireRecordArg(channel, args[0], 'missing race create request');
     const hasCwd = typeof req.cwd === 'string' && req.cwd.length > 0;
     const hasParent = typeof req.parentSessionId === 'string' && req.parentSessionId.length > 0;
     if (req.cwd !== undefined && req.cwd !== '') requireSandboxPath(channel, req.cwd);

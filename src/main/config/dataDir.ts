@@ -16,6 +16,7 @@
  * 目标目录不存在时启动阶段自动创建；创建失败回退默认目录并记日志。
  */
 
+import { createHash } from 'node:crypto';
 import { app, shell } from 'electron';
 import { type Dirent, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { cp, lstat, readdir, readlink, stat, statfs, symlink, unlink, writeFile } from 'node:fs/promises';
@@ -37,6 +38,7 @@ import {
 import {
   rebaseCronTasks,
   rebaseMessages,
+  rebaseSelectionItems,
   rebaseOutbox,
   rebasePiSessionHeaderCwd,
   rebaseRaces,
@@ -813,20 +815,79 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
       log.warn('settings', 'path rebase file skipped', { file }, err);
     }
   };
-  // messages/*.json（跳过自描述 *.undo-bak.json 备份，避免把 { version, removed: [...] } 当消息数组改写）。
+  // messages/*.json（跳过 *.undo-bak.json 与 *.idx.json 伴生冷索引）；
+  // 改写 <sessionId>.json 时同步清理陈旧 <sessionId>.idx.json，并同步改写外置 selectionsRef 侧车文件。
   const msgsDir = join(target, 'messages');
   try {
     for (const name of readdirSync(msgsDir)) {
-      if (!name.endsWith('.json') || name.endsWith('.undo-bak.json')) continue;
-      rewrite(join(msgsDir, name), (p) => {
+      if (!name.endsWith('.json') || name.endsWith('.undo-bak.json') || name.endsWith('.idx.json')) continue;
+      const snapFile = join(msgsDir, name);
+      const sessionId = name.slice(0, -'.json'.length);
+      const sidecarDir = join(msgsDir, `${sessionId}.transcripts`);
+      const rebaseSelectionsSidecars = <T extends { kind?: string; selectionsRef?: { ref?: string; bytes?: number } }>(
+        list: T[],
+      ): { changed: boolean; msgs: T[] } => {
+        if (!existsSync(sidecarDir)) return { changed: false, msgs: list };
+        let sidecarUpdated: T[] | undefined;
+        let sidecarChanged = false;
+        for (let i = 0; i < list.length; i += 1) {
+          const m = list[i];
+          if (!m || m.kind !== 'user' || !m.selectionsRef?.ref) continue;
+          const ref = m.selectionsRef.ref;
+          if (!/^[0-9a-f]{32}\.json$/.test(ref)) continue;
+          const sidecarFile = join(sidecarDir, ref);
+          if (!existsSync(sidecarFile)) continue;
+          try {
+            const parsedSel = JSON.parse(readFileSync(sidecarFile, 'utf8')) as unknown;
+            if (!Array.isArray(parsedSel)) continue;
+            const rebasedSel = rebaseSelectionItems(parsedSel, oldRoot, target, rebaseOptions);
+            if (!rebasedSel.changed) continue;
+            const payload = JSON.stringify(rebasedSel.items);
+            const payloadBytes = Buffer.byteLength(payload, 'utf8');
+            const nextRef = `${createHash('sha256').update(payload).digest('hex').slice(0, 32)}.json`;
+            writeFileAtomicSync(join(sidecarDir, nextRef), payload);
+            sidecarUpdated ??= list.slice();
+            sidecarUpdated[i] = {
+              ...m,
+              selectionsRef: { ...m.selectionsRef, ref: nextRef, bytes: payloadBytes },
+            };
+            sidecarChanged = true;
+          } catch (err) {
+            log.warn('settings', 'path rebase selections sidecar skipped', { sidecarFile }, err);
+          }
+        }
+        return { changed: sidecarChanged, msgs: sidecarUpdated ?? list };
+      };
+      let rewroteSnapshot = false;
+      rewrite(snapFile, (p) => {
         const r = rebaseMessages(p, oldRoot, target, rebaseOptions);
-        return { changed: r.changed, value: r.msgs };
+        let changed = r.changed;
+        let outMsgs = r.msgs;
+        if (Array.isArray(outMsgs)) {
+          const sc = rebaseSelectionsSidecars(outMsgs);
+          if (sc.changed) {
+            outMsgs = sc.msgs;
+            changed = true;
+          }
+        }
+        if (changed) rewroteSnapshot = true;
+        return { changed, value: outMsgs };
       });
+      if (rewroteSnapshot) {
+        const idxFile = join(msgsDir, `${sessionId}.idx.json`);
+        try {
+          if (existsSync(idxFile)) unlinkSync(idxFile);
+        } catch {
+          /* ignore */
+        }
+      }
     }
     // 增量 journal（*.journal.jsonl）：一行一个 op，op.msg 与快照同构 ——
-    // 逐行改写，坏行原样保留（重放侧本就容忍残行）。
+    // 逐行改写（含 op.msg.selectionsRef 侧车路径重绑），坏行原样保留（重放侧本就容忍残行）。
     for (const name of readdirSync(msgsDir)) {
       if (!name.endsWith('.journal.jsonl')) continue;
+      const sessionId = name.slice(0, -'.journal.jsonl'.length);
+      const sidecarDir = join(msgsDir, `${sessionId}.transcripts`);
       const file = join(msgsDir, name);
       try {
         const lines = readFileSync(file, 'utf8').split('\n');
@@ -838,15 +899,53 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
             const op = JSON.parse(t) as { op?: string; msg?: unknown };
             if (op.op !== 'put' || !op.msg) return line;
             const r = rebaseMessages([op.msg], oldRoot, target, rebaseOptions);
-            if (!r.changed) return line;
+            let nextMsg = r.msgs[0] as { kind?: string; selectionsRef?: { ref?: string; bytes?: number } } | undefined;
+            let opChanged = r.changed;
+            if (
+              nextMsg &&
+              nextMsg.kind === 'user' &&
+              nextMsg.selectionsRef?.ref &&
+              /^[0-9a-f]{32}\.json$/.test(nextMsg.selectionsRef.ref) &&
+              existsSync(sidecarDir)
+            ) {
+              const sidecarFile = join(sidecarDir, nextMsg.selectionsRef.ref);
+              if (existsSync(sidecarFile)) {
+                try {
+                  const parsedSel = JSON.parse(readFileSync(sidecarFile, 'utf8')) as unknown;
+                  if (Array.isArray(parsedSel)) {
+                    const rebasedSel = rebaseSelectionItems(parsedSel, oldRoot, target, rebaseOptions);
+                    if (rebasedSel.changed) {
+                      const payload = JSON.stringify(rebasedSel.items);
+                      const payloadBytes = Buffer.byteLength(payload, 'utf8');
+                      const nextRef = `${createHash('sha256').update(payload).digest('hex').slice(0, 32)}.json`;
+                      writeFileAtomicSync(join(sidecarDir, nextRef), payload);
+                      nextMsg = {
+                        ...nextMsg,
+                        selectionsRef: { ...nextMsg.selectionsRef, ref: nextRef, bytes: payloadBytes },
+                      };
+                      opChanged = true;
+                    }
+                  }
+                } catch (err) {
+                  log.warn('settings', 'path rebase journal selections sidecar skipped', { sidecarFile }, err);
+                }
+              }
+            }
+            if (!opChanged) return line;
             changed = true;
-            return JSON.stringify({ ...op, msg: r.msgs[0] });
+            return JSON.stringify({ ...op, msg: nextMsg });
           } catch {
             return line;
           }
         });
         if (changed) {
           writeFileAtomicSync(file, out.join('\n'));
+          const idxFile = join(msgsDir, `${sessionId}.idx.json`);
+          try {
+            if (existsSync(idxFile)) unlinkSync(idxFile);
+          } catch {
+            /* ignore */
+          }
           count += 1;
         }
       } catch (err) {
