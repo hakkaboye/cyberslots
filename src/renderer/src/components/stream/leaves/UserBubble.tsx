@@ -641,49 +641,52 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
     const initialMsg = { ...msg, text: effectiveText, selections: effectiveSelections };
     const initialPlain = buildQuestionCopyPlainText(initialMsg, lang);
     if (!initialPlain && !images.length && !hasDeferredSelections && !hasDeferredText) return;
-    const needHydrateSelections = hasDeferredSelections && !effectiveSelections?.length;
+    const needHydrateSelections =
+      hasDeferredSelections && matchedBody?.selections === undefined && effectiveSelections === undefined;
     const needHydrateText = hasDeferredText && matchedBody?.text === undefined;
     void (async () => {
       let copyTextValue = effectiveText;
       let copySelectionsValue = effectiveSelections;
       if (needHydrateSelections || needHydrateText) {
-        const fetched = await loadDeferredBody();
+        let fetched: { text?: string; selections?: ChatSelection[] } | null = null;
+        try {
+          fetched = await loadDeferredBody();
+        } catch {
+          fetched = null;
+        }
         if (
           !fetched ||
           (needHydrateText && typeof fetched.text !== 'string') ||
-          (needHydrateSelections && !fetched.selections?.length)
+          (needHydrateSelections && !Array.isArray(fetched.selections))
         ) {
           showToast({ message: t('readFailed'), kind: 'warn' });
           return;
         }
         if (fetched.text !== undefined) copyTextValue = fetched.text;
-        if (fetched.selections) copySelectionsValue = fetched.selections;
+        if (fetched.selections !== undefined) copySelectionsValue = fetched.selections;
       }
       const plainFallback = buildQuestionCopyPlainText(
         { ...msg, text: copyTextValue, selections: copySelectionsValue },
         lang,
       );
       if (!plainFallback && !images.length) return;
-      // 剪贴板一次写入多表示：text/plain = 序列化正文（外部应用兼容）；
-      // text/html = 应用内可还原容器（图片内嵌 + 胶囊 + 选区快照）；
-      // 单图时再附原生位图表示，外部应用（微信/Word 等）可直接粘出图片。
-      // 富路径失败由 copyRich 内部退回纯文本。
-      const html = await buildQuestionCopyHtml(copyTextValue, msg.attachments, copySelectionsValue, t, msg.sessionLinks);
-      // 取位图失败（附件在 attach 后被删、IPC 抖动）不该拖垮整条复制：
-      // 兜住它，让 text/plain + text/html 照常写进去。
-      const imageDataUrl =
-        images.length === 1
-          ? ((await window.cyberslots.attachmentDataUrl(images[0]!).catch(() => null)) ?? undefined)
-          : undefined;
-      await copyRich({ text: plainFallback, html, imageDataUrl: imageDataUrl || undefined });
-    })().catch(() => {
-      // 最后一道网：仅非延迟缺失态才退回纯文本复制；延迟字段未水合成功绝不悄悄复制残缺提问。
-      if (needHydrateSelections || needHydrateText) {
-        showToast({ message: t('readFailed'), kind: 'warn' });
-        return;
+      try {
+        // 剪贴板一次写入多表示：text/plain = 序列化正文（外部应用兼容）；
+        // text/html = 应用内可还原容器（图片内嵌 + 胶囊 + 选区快照）；
+        // 单图时再附原生位图表示，外部应用（微信/Word 等）可直接粘出图片。
+        // 富路径失败退回已水合的纯文本表示，绝不丢弃完整正文。
+        const html = await buildQuestionCopyHtml(copyTextValue, msg.attachments, copySelectionsValue, t, msg.sessionLinks);
+        // 取位图失败（附件在 attach 后被删、IPC 抖动）不该拖垮整条复制：
+        // 兜住它，让 text/plain + text/html 照常写进去。
+        const imageDataUrl =
+          images.length === 1
+            ? ((await window.cyberslots.attachmentDataUrl(images[0]!).catch(() => null)) ?? undefined)
+            : undefined;
+        await copyRich({ text: plainFallback, html, imageDataUrl: imageDataUrl || undefined });
+      } catch {
+        if (plainFallback) void copyRich({ text: plainFallback });
       }
-      if (initialPlain) void copyRich({ text: initialPlain });
-    });
+    })();
   };
   // readOnly（子代理任务书合成气泡 `st-prompt`）：不走 copyQuestion —— 合成消息无附件，
   // 也不必构建富文本 / 选区 HTML，纯文本写入即可（仍共用同一个 useCopyFeedback 反馈）。

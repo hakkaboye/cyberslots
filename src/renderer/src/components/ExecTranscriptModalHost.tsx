@@ -311,6 +311,19 @@ export default function ExecTranscriptModalHost({
   }, [taskBlobIdentity, sessionId, msgId, taskBlobHasInline ? msg : undefined]);
 
   const isTerminalTaskMsg = Boolean(msg && !isToolCallActive(msg));
+  // 同步记录最新渲染目标：拦截在途响应抢在下一个被动 effect cleanup 前写回旧 deferredLoadedRef。
+  const latestDeferredTargetRef = useRef({
+    identity: taskDeferredIdentity,
+    ref: taskDeferredRef,
+    msgRef: msg,
+    retryNonce: deferredRetryNonce,
+  });
+  latestDeferredTargetRef.current = {
+    identity: taskDeferredIdentity,
+    ref: taskDeferredRef,
+    msgRef: msg,
+    retryNonce: deferredRetryNonce,
+  };
   // task 卡外置转录按需读取：仅在打开 ⤢ 大窗且需要回退读取侧车时拉取，关窗立即释放。
   useEffect(() => {
     if (!shouldFetchDeferred || !taskDeferredRef || !msgId) {
@@ -345,17 +358,33 @@ export default function ExecTranscriptModalHost({
       return;
     }
     let cancelled = false;
-    setDeferredLive({
-      identity: taskDeferredIdentity,
-      ref: taskDeferredRef,
-      msgRef: targetMsg,
-      terminal: isTerminalTaskMsg,
-      status: 'loading',
-      entries: [],
-    });
+    // 一旦决定发起新一轮拉取，立即失效既有已加载元信息，防在途 __inline__ 修订 B 期间到达的 hash C 误复用旧终态 A。
+    deferredLoadedRef.current = null;
+    // 同 identity 重拉时保留旧 entries 避免空白闪烁与滚动复位。
+    setDeferredLive((prev) =>
+      prev && prev.identity === taskDeferredIdentity && prev.status === 'loaded' && prev.entries.length > 0
+        ? { ...prev, ref: taskDeferredRef, msgRef: targetMsg, terminal: isTerminalTaskMsg }
+        : {
+            identity: taskDeferredIdentity,
+            ref: taskDeferredRef,
+            msgRef: targetMsg,
+            terminal: isTerminalTaskMsg,
+            status: 'loading',
+            entries: [],
+          },
+    );
     void fetchFn(sessionId, msgId)
       .then((entries) => {
         if (cancelled) return;
+        const latest = latestDeferredTargetRef.current;
+        if (
+          latest.identity !== taskDeferredIdentity ||
+          latest.ref !== taskDeferredRef ||
+          latest.msgRef !== targetMsg ||
+          latest.retryNonce !== deferredRetryNonce
+        ) {
+          return;
+        }
         if (entries && entries.length > 0) {
           deferredLoadedRef.current = {
             identity: taskDeferredIdentity,

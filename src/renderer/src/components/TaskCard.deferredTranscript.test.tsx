@@ -352,4 +352,76 @@ describe('TaskCard & ExecTranscriptModalHost · 外置转录按需拉取', () =>
     await flush();
     expect(document.body.textContent).toContain('执行过程');
   });
+
+  it('Round-7 P1：在途 __inline__ 修订 B 期间到达 hash C 时禁止误复用旧终态 A，且重拉期间保留旧条目防闪烁', async () => {
+    let resolveB!: (v: SubagentTranscriptEntry[] | null) => void;
+    let resolveC!: (v: SubagentTranscriptEntry[] | null) => void;
+    const fetchMock = vi
+      .fn<(sid: string, msgId: string) => Promise<SubagentTranscriptEntry[] | null>>()
+      .mockResolvedValueOnce([{ seq: 1, kind: 'text', text: 'REV_A_ENTRIES', ts: 1 }])
+      .mockImplementationOnce(
+        () => new Promise<SubagentTranscriptEntry[] | null>((r) => { resolveB = r; }),
+      )
+      .mockImplementationOnce(
+        () => new Promise<SubagentTranscriptEntry[] | null>((r) => { resolveC = r; }),
+      );
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      sessionMessageTranscript: fetchMock,
+    };
+
+    const msgA: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...deferredTaskMsg('msg-r7-handoff'),
+      content: { progress: { line: 'done', transcriptRef: '__inline__', transcriptCount: 1 } },
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    act(() => {
+      root.render(<TaskCard msg={msgA} sessionId="s1" />);
+    });
+    await act(async () => {
+      host.querySelector('button')!.click();
+    });
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain('REV_A_ENTRIES');
+
+    // 修订 B（新引用、同 identity、仍为 __inline__）：发起重拉但先不返回；旧条目应保留避免闪烁
+    const msgB: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...msgA,
+      content: { progress: { line: 'done-b', transcriptRef: '__inline__', transcriptCount: 1 } },
+    };
+    act(() => {
+      root.render(<TaskCard msg={msgB} sessionId="s1" />);
+    });
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain('REV_A_ENTRIES');
+
+    // B 尚未返回时 hash C 到达：A 的 loadedMetaRef 已失效，必须重新发起第 3 次拉取
+    const msgC: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...msgA,
+      content: {
+        progress: {
+          line: 'done-c',
+          transcriptRef: 'abcdef0123456789abcdef0123456789.json',
+          transcriptCount: 1,
+        },
+      },
+    };
+    act(() => {
+      root.render(<TaskCard msg={msgC} sessionId="s1" />);
+    });
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      resolveB([{ seq: 1, kind: 'text', text: 'STALE_B_ENTRIES', ts: 2 }]);
+      resolveC([{ seq: 1, kind: 'text', text: 'FINAL_C_ENTRIES', ts: 3 }]);
+    });
+    await flush();
+    expect(host.textContent).toContain('FINAL_C_ENTRIES');
+    expect(host.textContent).not.toContain('STALE_B_ENTRIES');
+  });
 });

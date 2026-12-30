@@ -75,6 +75,19 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
     retryNonce: number;
   } | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  // 同步记录最新渲染目标：拦截在途响应抢在下一个被动 effect cleanup 前写回旧 loadedMetaRef。
+  const latestTargetRef = useRef({
+    identity: deferredIdentity,
+    ref: transcriptRef,
+    msgRef: msg,
+    retryNonce,
+  });
+  latestTargetRef.current = {
+    identity: deferredIdentity,
+    ref: transcriptRef,
+    msgRef: msg,
+    retryNonce,
+  };
 
   // 展开终态外置转录卡时按需经 IPC 取回全文（零截断）；收起完成动画后释放引用避免常驻堆膨胀。
   // 哨兵 '__inline__' 严格绑定 msg 对象引用（防同 transcriptCount 下 transcriptAppend 复用旧缓存）；
@@ -113,17 +126,33 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
       return;
     }
     let cancelled = false;
-    setDeferredState({
-      identity: deferredIdentity,
-      ref: transcriptRef,
-      msgRef: targetMsg,
-      terminal: isTerminalCard,
-      status: 'loading',
-      entries: [],
-    });
+    // 一旦决定发起新一轮拉取，立即失效既有已加载元信息，防在途 __inline__ 修订 B 期间到达的 hash C 误复用旧终态 A。
+    loadedMetaRef.current = null;
+    // 同 identity 重拉时保留旧 entries 避免空白闪烁与滚动复位。
+    setDeferredState((prev) =>
+      prev && prev.identity === deferredIdentity && prev.status === 'loaded' && prev.entries.length > 0
+        ? { ...prev, ref: transcriptRef, msgRef: targetMsg, terminal: isTerminalCard }
+        : {
+            identity: deferredIdentity,
+            ref: transcriptRef,
+            msgRef: targetMsg,
+            terminal: isTerminalCard,
+            status: 'loading',
+            entries: [],
+          },
+    );
     void fetchFn(sessionId, msg.id)
       .then((entries) => {
         if (cancelled) return;
+        const latest = latestTargetRef.current;
+        if (
+          latest.identity !== deferredIdentity ||
+          latest.ref !== transcriptRef ||
+          latest.msgRef !== targetMsg ||
+          latest.retryNonce !== retryNonce
+        ) {
+          return;
+        }
         if (entries && entries.length > 0) {
           loadedMetaRef.current = {
             identity: deferredIdentity,
