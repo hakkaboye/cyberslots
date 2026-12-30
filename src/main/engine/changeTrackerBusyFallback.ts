@@ -90,12 +90,34 @@ export class LastGoodDiffCache {
     const notifyKey = `${repoKey}\0${sessionId}`;
     if (this.pendingUnlockNotifies.has(notifyKey)) return;
     this.pendingUnlockNotifies.add(notifyKey);
-    void shadow
-      .whenRepoUnlocked(repoKey)
+    // 有界兜底超时（30s）：若持锁方子进程挂死导致 whenRepoUnlocked 永不 settle，仍触发一次重探；
+    // 超时分支不释放 notifyKey（避免挂死锁下每 30s 泄漏 idleWaiters）；
+    // 锁真实释放后清理 notifyKey 并触发收敛通知（若 30s 探针曾提前触发，解锁时再补推一次新态）。
+    let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+      timer = undefined;
+      onUnlocked(sessionId);
+    }, 30_000);
+    timer.unref?.();
+    // 必须保留 shadow 方法绑定（严禁解构丢失 this），并用 try/catch 防同步抛错永久占用 notifyKey（Round-10 P0）。
+    let unlockedPromise: Promise<unknown>;
+    try {
+      unlockedPromise = Promise.resolve(shadow.whenRepoUnlocked(repoKey));
+    } catch {
+      unlockedPromise = Promise.resolve();
+    }
+    void unlockedPromise
       .catch(() => undefined)
       .finally(() => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
         this.pendingUnlockNotifies.delete(notifyKey);
-        onUnlocked(sessionId);
+        try {
+          onUnlocked(sessionId);
+        } catch {
+          /* non-fatal */
+        }
       });
   }
 

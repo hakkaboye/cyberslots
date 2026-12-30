@@ -76,7 +76,11 @@ export async function loadListDiffState<
     stat = new Map<string, TDetailed>();
   }
   const diffUnavailable = usedBusyFallback
-    ? false
+    ? opts.touchedSize > 0 &&
+      (!opts.baselineHash ||
+        ((opts.scope === undefined || opts.scope.length > 0) &&
+          (opts.shadow.getRefusalReason(opts.root) !== null ||
+            opts.shadow.hadRecentDiffFailure?.(opts.root) === true)))
     : await resolveListDiffUnavailable(
         opts.shadow,
         opts.root,
