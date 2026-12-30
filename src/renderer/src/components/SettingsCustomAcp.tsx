@@ -26,6 +26,7 @@ import {
 
 import {
   CUSTOM_ACP_COLOR_TOKENS,
+  defaultCustomAcpIconForProfile,
   defaultMonogramText,
   type AdminCustomAcpProfile,
   type CustomAcpColorToken,
@@ -34,6 +35,7 @@ import {
   type CustomAcpProfileStatus,
   type DiscoveredCustomAcpCandidate,
 } from '@shared/customAcp';
+import { hasCustomAcpPresetGlyph } from '@shared/customAcpGlyphs';
 import { ACP_MANIFEST, BUILT_IN_ENGINE_IDS, type BuiltInEngineId } from '@shared/engines';
 import { stripIpcError } from '@shared/ipcError';
 import { useT, type MsgKey } from '../i18n';
@@ -89,7 +91,8 @@ interface ProfileDraft {
   defaultEffort: string;
   promptUsageMode?: AdminCustomAcpProfile['promptUsageMode'];
   systemPrompt: string;
-  iconKind: 'monogram' | 'fallback';
+  iconKind: 'preset' | 'monogram' | 'fallback';
+  presetId?: string;
   iconText: string;
   colorToken: CustomAcpColorToken;
   existingEnvKeys: string[];
@@ -117,6 +120,13 @@ function emptyDraft(): ProfileDraft {
 }
 
 function draftFromProfile(profile: AdminCustomAcpProfile): ProfileDraft {
+  const presetCandidate = profile.icon?.presetId ?? (hasCustomAcpPresetGlyph(profile.id) ? profile.id : undefined);
+  const iconKind: ProfileDraft['iconKind'] =
+    profile.icon?.kind === 'fallback'
+      ? 'fallback'
+      : profile.icon?.kind === 'preset' && presetCandidate && hasCustomAcpPresetGlyph(presetCandidate)
+        ? 'preset'
+        : 'monogram';
   return {
     id: profile.id,
     label: profile.label,
@@ -128,13 +138,26 @@ function draftFromProfile(profile: AdminCustomAcpProfile): ProfileDraft {
     defaultEffort: profile.defaultEffort ?? '',
     ...(profile.promptUsageMode ? { promptUsageMode: profile.promptUsageMode } : {}),
     systemPrompt: profile.systemPrompt ?? '',
-    iconKind: profile.icon?.kind === 'fallback' ? 'fallback' : 'monogram',
+    iconKind,
+    ...(presetCandidate ? { presetId: presetCandidate } : {}),
     iconText: profile.icon?.text ?? '',
     colorToken: profile.icon?.colorToken ?? 'slate',
     existingEnvKeys: profile.envMeta.map((e) => e.key),
     envRemove: [],
     envPendingSet: [],
   };
+}
+
+function buildDraftIcon(draft: ProfileDraft, labelForFallback: string): CustomAcpProfileIcon {
+  const text = draft.iconText.trim() || defaultMonogramText(labelForFallback);
+  if (draft.iconKind === 'fallback') {
+    return { kind: 'fallback', colorToken: draft.colorToken };
+  }
+  const candidatePresetId = draft.presetId ?? draft.id;
+  if (draft.iconKind === 'preset' && candidatePresetId && hasCustomAcpPresetGlyph(candidatePresetId)) {
+    return { kind: 'preset', presetId: candidatePresetId, text, colorToken: draft.colorToken };
+  }
+  return { kind: 'monogram', text, colorToken: draft.colorToken };
 }
 
 export function SettingsCustomAcp(): JSX.Element {
@@ -207,7 +230,8 @@ export function SettingsCustomAcp(): JSX.Element {
       defaultEffort: '',
       ...(candidate.promptUsageMode ? { promptUsageMode: candidate.promptUsageMode } : {}),
       systemPrompt: '',
-      iconKind: 'monogram',
+      iconKind: hasCustomAcpPresetGlyph(candidate.id) ? 'preset' : 'monogram',
+      ...(hasCustomAcpPresetGlyph(candidate.id) ? { presetId: candidate.id } : {}),
       iconText: defaultMonogramText(candidate.label),
       colorToken: candidate.colorToken,
       existingEnvKeys: [],
@@ -253,11 +277,7 @@ export function SettingsCustomAcp(): JSX.Element {
         args: candidate.args,
         ...(candidate.promptUsageMode ? { promptUsageMode: candidate.promptUsageMode } : {}),
         ...(applyEnv && candidate.defaultEnv ? { envPatch: { set: { ...candidate.defaultEnv } } } : {}),
-        icon: {
-          kind: 'monogram',
-          text: defaultMonogramText(candidate.label),
-          colorToken: candidate.colorToken,
-        },
+        icon: defaultCustomAcpIconForProfile(candidate.id, candidate.label, candidate.colorToken),
       });
       if (defaultEnvKeys.length > 0 && !snapshot.encryptionAvailable) {
         showToast({
@@ -323,14 +343,7 @@ export function SettingsCustomAcp(): JSX.Element {
     for (const entry of draft.envPendingSet) {
       if (entry.key.trim()) envSet[entry.key.trim()] = entry.value;
     }
-    const icon: CustomAcpProfileIcon =
-      draft.iconKind === 'fallback'
-        ? { kind: 'fallback', colorToken: draft.colorToken }
-        : {
-            kind: 'monogram',
-            text: draft.iconText.trim() || defaultMonogramText(label),
-            colorToken: draft.colorToken,
-          };
+    const icon = buildDraftIcon(draft, label);
 
     setSaving(true);
     try {
@@ -571,11 +584,7 @@ export function SettingsCustomAcp(): JSX.Element {
                     <EngineIcon
                       engine={ACP_MANIFEST.id}
                       size={18}
-                      customIcon={{
-                        kind: 'monogram',
-                        text: defaultMonogramText(candidate.label),
-                        colorToken: candidate.colorToken,
-                      }}
+                      customIcon={defaultCustomAcpIconForProfile(candidate.id, candidate.label, candidate.colorToken)}
                     />
                   </div>
                   <div className="min-w-0 flex-1 space-y-0.5">
@@ -640,15 +649,7 @@ export function SettingsCustomAcp(): JSX.Element {
               <EngineIcon
                 engine={ACP_MANIFEST.id}
                 size={18}
-                customIcon={
-                  draft.iconKind === 'fallback'
-                    ? { kind: 'fallback', colorToken: draft.colorToken }
-                    : {
-                        kind: 'monogram',
-                        text: draft.iconText.trim() || defaultMonogramText(draft.label || 'ACP'),
-                        colorToken: draft.colorToken,
-                      }
-                }
+                customIcon={buildDraftIcon(draft, draft.label || 'ACP')}
               />
               <span className="text-sm font-semibold">
                 {draft.id ? `${t('customAcpEdit')} · ${draft.label || draft.id}` : t('customAcpAdd')}
@@ -812,40 +813,69 @@ export function SettingsCustomAcp(): JSX.Element {
             )}
           </div>
 
-          {/* 徽章与强调色 */}
+          {/* 图标与强调色 */}
           <div className="space-y-2">
             <div className="text-[11.5px] font-medium text-ink-soft">{t('customAcpIconSection')}</div>
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="flex items-center gap-2 text-[12px] text-ink-soft">
-                <input
-                  type="checkbox"
-                  checked={draft.iconKind === 'fallback'}
-                  onChange={(e) => setDraft({ ...draft, iconKind: e.target.checked ? 'fallback' : 'monogram' })}
-                />
-                <span>{t('customAcpIconFallback')}</span>
-              </label>
-              {draft.iconKind === 'monogram' && (
-                <input
-                  maxLength={2}
-                  value={draft.iconText}
-                  onChange={(e) => setDraft({ ...draft, iconText: e.target.value })}
-                  placeholder={t('customAcpIconMonogram')}
-                  className="w-32 rounded-lg bg-bg-input px-2.5 py-1 text-[12px] text-ink outline-none placeholder:text-ink-faint"
-                />
-              )}
-              <div className="flex items-center gap-1.5">
-                {CUSTOM_ACP_COLOR_TOKENS.map((token) => (
+            <div className="flex flex-wrap items-center gap-2">
+              {(() => {
+                const availablePresetId = draft.presetId && hasCustomAcpPresetGlyph(draft.presetId)
+                  ? draft.presetId
+                  : draft.id && hasCustomAcpPresetGlyph(draft.id)
+                    ? draft.id
+                    : undefined;
+                const modeBtn = (kind: ProfileDraft['iconKind'], labelKey: MsgKey): JSX.Element => (
                   <button
-                    key={token}
+                    key={kind}
                     type="button"
-                    aria-label={token}
-                    onClick={() => setDraft({ ...draft, colorToken: token })}
-                    className={`h-5 w-5 rounded-full transition ${COLOR_SWATCH_CLS[token]} ${
-                      draft.colorToken === token ? 'ring-2 ring-accent ring-offset-2 ring-offset-bg-panel' : 'opacity-70 hover:opacity-100'
+                    aria-pressed={draft.iconKind === kind}
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        iconKind: kind,
+                        ...(kind === 'preset' && availablePresetId ? { presetId: availablePresetId } : {}),
+                      })
+                    }
+                    className={`rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
+                      draft.iconKind === kind
+                        ? 'bg-accent/15 text-accent'
+                        : 'bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'
                     }`}
+                  >
+                    {t(labelKey)}
+                  </button>
+                );
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {availablePresetId && modeBtn('preset', 'customAcpIconPreset')}
+                    {modeBtn('monogram', 'customAcpIconModeMonogram')}
+                    {modeBtn('fallback', 'customAcpIconFallback')}
+                  </div>
+                );
+              })()}
+              {draft.iconKind === 'monogram' && (
+                <>
+                  <input
+                    maxLength={2}
+                    value={draft.iconText}
+                    onChange={(e) => setDraft({ ...draft, iconText: e.target.value })}
+                    placeholder={t('customAcpIconMonogram')}
+                    className="w-32 rounded-lg bg-bg-input px-2.5 py-1 text-[12px] text-ink outline-none placeholder:text-ink-faint"
                   />
-                ))}
-              </div>
+                  <div className="flex items-center gap-1.5">
+                    {CUSTOM_ACP_COLOR_TOKENS.map((token) => (
+                      <button
+                        key={token}
+                        type="button"
+                        aria-label={token}
+                        onClick={() => setDraft({ ...draft, colorToken: token })}
+                        className={`h-5 w-5 rounded-full transition ${COLOR_SWATCH_CLS[token]} ${
+                          draft.colorToken === token ? 'ring-2 ring-accent ring-offset-2 ring-offset-bg-panel' : 'opacity-70 hover:opacity-100'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                </>
+              )}
             </div>
           </div>
 
