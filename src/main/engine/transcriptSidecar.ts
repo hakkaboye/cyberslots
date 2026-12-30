@@ -943,7 +943,7 @@ export function projectMessagesForDesktop(
     out ??= messages.slice();
     out[i] = { ...msg, content: nextContent };
   }
-  return projectExtendedBlobsForDesktop(out ?? messages.slice(), blobMinBytes);
+  return projectExtendedBlobsForDesktop(out ?? messages, blobMinBytes);
 }
 
 /**

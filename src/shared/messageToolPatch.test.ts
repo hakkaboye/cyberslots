@@ -193,4 +193,20 @@ describe('messageToolPatch · diff 与 apply', () => {
       applyToolCallPatch(base, { progress: { transcriptAppend: [{ seq: 9, field: 'text', delta: 'x' }] } }, false),
     ).toEqual(base);
   });
+
+  it('Round-7 P1：非严格 contentUnset: [diff] 缺省 contentSet 时不得误删伴生 diffRef / additions / deletions', () => {
+    const base = tool({
+      content: {
+        diff: { path: 'a.ts' },
+        diffRef: { kind: 'sidecar-blob', ref: '0123456789abcdef0123456789abcdef.json', bytes: 9000 },
+        additions: 5,
+        deletions: 2,
+      },
+    });
+    const applied = applyToolCallPatch(base, { contentUnset: ['diff'] }, false);
+    expect(applied.content?.diff).toBeUndefined();
+    expect(applied.content?.diffRef).toEqual(base.content?.diffRef);
+    expect(applied.content?.additions).toBe(5);
+    expect(applied.content?.deletions).toBe(2);
+  });
 });

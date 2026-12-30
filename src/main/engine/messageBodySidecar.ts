@@ -670,6 +670,7 @@ export async function resolveMessageBodyAsync(
       body: {
         ...(text !== undefined ? { text } : {}),
         ...(previewImage ? { previewImage } : {}),
+        ...(Array.isArray(msg.options) && msg.options.length > 0 ? { options: msg.options } : {}),
       },
     };
   }

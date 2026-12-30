@@ -688,23 +688,18 @@ export function applyToolCallPatch(
   if (contentChanged) {
     const content: ToolCallContent = { ...(old.content ?? {}) };
     const hadOffloadedDiff = !strict && (content.diffRef !== undefined || content.patchRef !== undefined);
+    let clearedInlineDiffStats = false;
     if (patch.contentSet) {
       Object.assign(content, patch.contentSet);
       if (!strict) {
         if (patch.contentSet.text !== undefined && patch.contentSet.textRef === undefined) delete content.textRef;
         if (patch.contentSet.diff !== undefined && patch.contentSet.diffRef === undefined) {
           delete content.diffRef;
-          if (hadOffloadedDiff) {
-            if (patch.contentSet.additions === undefined) delete content.additions;
-            if (patch.contentSet.deletions === undefined) delete content.deletions;
-          }
+          if (hadOffloadedDiff) clearedInlineDiffStats = true;
         }
         if (patch.contentSet.patch !== undefined && patch.contentSet.patchRef === undefined) {
           delete content.patchRef;
-          if (hadOffloadedDiff) {
-            if (patch.contentSet.additions === undefined) delete content.additions;
-            if (patch.contentSet.deletions === undefined) delete content.deletions;
-          }
+          if (hadOffloadedDiff) clearedInlineDiffStats = true;
         }
         if (patch.contentSet.input !== undefined && patch.contentSet.inputRef === undefined) delete content.inputRef;
         if (patch.contentSet.taskPrompt !== undefined && patch.contentSet.taskPromptRef === undefined) {
@@ -719,25 +714,45 @@ export function applyToolCallPatch(
       const rec = content as Record<string, unknown>;
       for (const k of patch.contentUnset) {
         delete rec[k];
+        // 仅清理渲染层桌面投影哨兵 '__inline__' 及伴生统计，保留真实内容寻址侧车引用防误删（Round-7/8 P1）。
         if (!strict) {
-          if (k === 'text' && patch.contentSet?.textRef === undefined) delete content.textRef;
-          else if (k === 'diff' && patch.contentSet?.diffRef === undefined) {
+          if (k === 'text' && patch.contentSet?.textRef === undefined && content.textRef?.ref === '__inline__') {
+            delete content.textRef;
+          } else if (k === 'diff' && patch.contentSet?.diffRef === undefined && content.diffRef?.ref === '__inline__') {
             delete content.diffRef;
-            if (hadOffloadedDiff) {
-              if (patch.contentSet?.additions === undefined) delete content.additions;
-              if (patch.contentSet?.deletions === undefined) delete content.deletions;
-            }
-          } else if (k === 'patch' && patch.contentSet?.patchRef === undefined) {
+            clearedInlineDiffStats = true;
+          } else if (k === 'patch' && patch.contentSet?.patchRef === undefined && content.patchRef?.ref === '__inline__') {
             delete content.patchRef;
-            if (hadOffloadedDiff) {
-              if (patch.contentSet?.additions === undefined) delete content.additions;
-              if (patch.contentSet?.deletions === undefined) delete content.deletions;
-            }
-          } else if (k === 'input' && patch.contentSet?.inputRef === undefined) delete content.inputRef;
-          else if (k === 'taskPrompt' && patch.contentSet?.taskPromptRef === undefined) delete content.taskPromptRef;
-          else if (k === 'command' && patch.contentSet?.commandRef === undefined) delete content.commandRef;
+            clearedInlineDiffStats = true;
+          } else if (k === 'input' && patch.contentSet?.inputRef === undefined && content.inputRef?.ref === '__inline__') {
+            delete content.inputRef;
+          } else if (
+            k === 'taskPrompt' &&
+            patch.contentSet?.taskPromptRef === undefined &&
+            content.taskPromptRef?.ref === '__inline__'
+          ) {
+            delete content.taskPromptRef;
+          } else if (
+            k === 'command' &&
+            patch.contentSet?.commandRef === undefined &&
+            content.commandRef?.ref === '__inline__'
+          ) {
+            delete content.commandRef;
+          }
         }
       }
+    }
+    // 仅在 patch 后已无任何 diff/patch 表示存活时清理伴生统计（Round-9 P2：保留 diff↔patch 切换存活统计）。
+    if (
+      !strict &&
+      clearedInlineDiffStats &&
+      content.diff === undefined &&
+      content.diffRef === undefined &&
+      content.patch === undefined &&
+      content.patchRef === undefined
+    ) {
+      if (patch.contentSet?.additions === undefined) delete content.additions;
+      if (patch.contentSet?.deletions === undefined) delete content.deletions;
     }
     if (patch.unsetProgress) {
       delete content.progress;

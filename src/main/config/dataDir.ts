@@ -908,7 +908,8 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
               /^[0-9a-f]{32}\.json$/.test(nextMsg.selectionsRef.ref) &&
               existsSync(sidecarDir)
             ) {
-              const sidecarFile = join(sidecarDir, nextMsg.selectionsRef.ref);
+              const oldRef = nextMsg.selectionsRef.ref;
+              const sidecarFile = join(sidecarDir, oldRef);
               if (existsSync(sidecarFile)) {
                 try {
                   const parsedSel = JSON.parse(readFileSync(sidecarFile, 'utf8')) as unknown;
