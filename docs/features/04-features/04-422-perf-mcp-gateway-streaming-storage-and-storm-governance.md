@@ -165,6 +165,20 @@
   - `useStickToBottom.acknowledgePrependScroll({ snapToBottomIfFollowing: true })`：仅在 `canFollow()` 时用 `writeBottom(el, false)`（`force = false` 不绕过位置归属闸，不硬拽正在拖拽滚动条的用户）；离底阅读态**不覆写**滚动基线（`lastWritten`/`prevScrollTop`/`prevScrollHeight`），交由 `useStickToBottom` 自身的前置高度补偿维持视口。
   - `StreamViewport` 将 `ensureMounted` 同时桥接给 `TurnRail` 与 `QuestionPin`；两者在 `jump()` 顶部先调 `onBeforeJump?.()`（中断跟随态）再调 `onEnsureMessageMounted?.()`（同步挂载全部前缀消除顶部占位）再量高滚动，`StreamViewport.handleJumpToTop` 自身不再重复调用 `onBeforeJump`/`stick.interrupt`（避免二次 `onPersist(el, false)` 与多余跳闪）。
 
+### 4.4 切会话直出与渐进挂载按需触发（`1b773fdd6` / `0dbf28f05`）
+用户报障「切到大会话正文一直抖、切过去还会闪一下」。定位为两层缺陷叠加：渐进挂载在首屏后**无条件后台空跑**前缀批次（静止停在底部也持续前插，分数高度反复整像素取整）、且切会话挂了透明度入场动画（异步水合阻塞期淡入到一半又换内容）。
+- **切会话直出（`ChatView.tsx` / `styles/index.css`）**：主视图容器移除 `view-enter-fade`，并删除 `.view-enter-fade` 规则；切会话不再有入场淡入 —— 异步历史水合期间既不会出现「淡入半途换内容」的跳帧，也不触发合成层退阶闪变。`view-enter` 仍保留给 `NewSessionView` / `MissionControl` / `RaceView` 等无异步水合阻塞期的视图切换，`overlay-fade` 关键帧继续服务浮层。
+- **渐进挂载改为按需触发（`MessageList.tsx`）**：前缀补挂改由顶部占位自身的可见性驱动，不再在首屏后无条件排队：
+  - 双 `IntersectionObserver`：`600px 0px` 离屏预载边界与 `0px` 真实视口边界分开观察。单 observer 在 `[-600px, 0)` 与 `[0, rootHeight]` 之间穿越真实视口沿时不跨越任何 threshold、不重发回调，故必须拆两个；root 取 `scrollParentOf(占位)` 而非 `window`。
+  - 触发判据 `placeholderDirect || (placeholderNear && !atBottom)`：**贴底态屏蔽 600px 预载区触发** —— 超短尾批在 1080p/1440p 首屏就落入预载区，静止贴底持续前插会让分数高度反复整像素取整，实测 DPR=1.0/1.25 下即表现为 ±0.5~1px 持续抖动；只有占位直接露出视口内，或用户离底上滑进入预载区时才前插。
+  - 批大小分档：占位直露（拖滚动条到顶 / `Home` / 超短尾批）走 32 条加速批，离屏预载走 12 条常规批；推进走 `requestAnimationFrame` 逐帧让出，`requestIdleCallback(timeout 180ms)` 兜底。切会话 / 水合状态变化 / 前缀显隐变化时无条件清零旧可见性，防快速 A→B→A 切回时旧 `direct: true` 残留误触发首帧补挂。
+  - 直露态让出判据加 **1px 亚像素余量**（`DIRECT_OVERSHOOT_EPS_PX = 1`）：`elRect.bottom < rootTop - 1 || elRect.top > rootBottom + 1` 才算「离开」，吃掉 1.25x/1.5x DPI 下亚像素取整把「刚好相交」判成「已离开」→ 让出 → 下一帧又相交的反复启停掉批。
+  - 挂载窗口补 `seeded` 态与越界回退（`items.length` 收缩 / `undoToMessage` / 截断折叠不会算出越界起点），空闲分批仍只在 React 提交后由 `useLayoutEffect` 回调 `onMountedBatch`。
+- **首帧贴底与恢复改同步（`useStickToBottom.ts`）**：数据变化跟随从 `useEffect` 改为 `useLayoutEffect`，首帧即在 paint 前写入 `scrollTop`（不再先上屏旧位置再跳一次），并补齐 `prevScrollHeight` / `prevClientHeight` 基线 —— 前插高度补偿与视口缩放判定拿到同帧真值，避免多算一次高度差把贴底误判成离底。
+- **挂载批次广播补尾沿（`StreamViewport.tsx`）**：`mountedBatchVersion` 的 250ms 节流增加尾沿补发 —— 按需挂载中途停在 `done: false` 时，被节流的最近一批会在剩余窗口到期后补发一次（此前会一直停在上一个版本号，`TurnRail` / `QuestionPin` 偏移不更新）；`done: true` 与显式跳转仍立即冲刷，切会话时清悬挂定时器并复位节流基准。
+- **贴底守卫边界收口（`644f3801a`，模式见 [BP-UI-036](../../bug-patterns/index.md)）**：`scrollToBottom()` 在 `scrollHeight < clientHeight` 时把 `lastWritten` 钳位 0 并回写 `onPersist`；提取 `resetUnscrollable` 统一复位不满一屏离底态（同步四条位置基准 + 清近底定时器），覆盖视口缩放、`touchend` 兜底与 `switchGuard` 到期三条零 scroll 事件路径；提取 `clearNearSettle` 在打断 / 跳转 / 贴底 / `resetKey` / 卸载统一取消 120ms 近底确认定时器。
+- **回归锚点**：`src/renderer/src/components/MessageList.progressiveMount.test.tsx`（双 IO 边界驱动、贴底屏蔽预载、1px 亚像素余量变异击杀、切会话可见性清零）、`src/renderer/src/hooks/useStickToBottom.test.tsx`（首帧同步贴底、基线同步、`resetUnscrollable` / `clearNearSettle` 各路径）、`src/renderer/src/components/stream/StreamViewport.test.tsx`（尾沿补发与 `sessionId` 清理）。
+
 ---
 
 ## 五、移动端重连收敛、宿主隔离缓存与尾窗合并

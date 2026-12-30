@@ -287,11 +287,13 @@ npm run build               # 构建（先自动执行 typecheck）
 npm run typecheck           # 全量类型检查
 npx vitest run <file...>    # 定向单测
 npm run scope:check         # 改动面边界检查
+npm run check:ci            # 全部 CI 门禁（调度器：scripts/run-gates.mjs ci-all）
 ```
 
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
 - 架构与模块职责：[docs/agents/architecture.md](docs/agents/architecture.md)
+- 子系统指南索引：[docs/agents/INDEX.md](docs/agents/INDEX.md)
 - 日志系统规范：[docs/logging.md](docs/logging.md)
 - 仓库协作规范：[AGENTS.md](AGENTS.md)
 
