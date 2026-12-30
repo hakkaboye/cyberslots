@@ -188,10 +188,15 @@ async function findMatchingFrame(
 ): Promise<{ found: boolean; frame?: Frame; invalidCss?: boolean }> {
   const probeFrame = async (f: Frame): Promise<{ hit: boolean; invalidCss?: boolean }> => {
     try {
-      const res = await invokePageFn<boolean | { hit?: boolean; syntaxError?: boolean }>(
-        f,
-        "(s) => { try { return { hit: !!document.querySelector(s) }; } catch (e) { return { hit: false, syntaxError: e?.name === 'SyntaxError' }; } }",
-        selector,
+      // 限时 2s：防异常/挂起子帧（如已销毁 blob: 帧或慢速跨站 iframe）导致 Playwright frame.evaluate 永久阻塞
+      const res = await withTimeout(
+        invokePageFn<boolean | { hit?: boolean; syntaxError?: boolean }>(
+          f,
+          "(s) => { try { return { hit: !!document.querySelector(s) }; } catch (e) { return { hit: false, syntaxError: e?.name === 'SyntaxError' }; } }",
+          selector,
+        ),
+        2_000,
+        "FRAME_PROBE_TIMEOUT",
       );
       if (res === true || (typeof res === "object" && res !== null && res.hit === true)) {
         return { hit: true };

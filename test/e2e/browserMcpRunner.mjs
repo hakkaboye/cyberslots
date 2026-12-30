@@ -15,7 +15,7 @@
 
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import * as inspector from 'node:inspector';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -238,6 +238,34 @@ async function runProbeMode() {
           decryptCalls,
         }),
     );
+    await finish(0);
+    return;
+  }
+
+  if (PROBE_MODE === 'runtime-pw-debug') {
+    const { debug: pwDebug } = createRequire(import.meta.url)('playwright-core/lib/utilsBundle');
+    pwDebug.enable('pw:protocol');
+    const cap = browser.secretCredentialsCapability();
+    let leaseError = '';
+    try {
+      await browser.issueSecretLease({
+        sessionId: 'probe-s1',
+        credentialId: 'cred-nonexistent',
+        confirmedByUser: true,
+      });
+    } catch (err) {
+      leaseError = err instanceof Error ? err.message : String(err);
+    }
+    pwDebug.disable();
+    console.log('PROBE_RESULT=' + JSON.stringify({ mode: PROBE_MODE, cap, leaseError, decryptCalls }));
+    await finish(0);
+    return;
+  }
+
+  if (PROBE_MODE === 'preload-error') {
+    secretRegistry.markPreloadError('builtin:iso-agent-probe-preload');
+    const cap = browser.secretCredentialsCapability('builtin:iso-agent-probe-preload');
+    console.log('PROBE_RESULT=' + JSON.stringify({ mode: PROBE_MODE, cap, decryptCalls }));
     await finish(0);
     return;
   }
@@ -746,6 +774,17 @@ async function main() {
   const isoPageId = textOf(newIso).match(/pageId=([a-zA-Z0-9_-]+)/)?.[1] ?? '';
   check('C15a isolated tab opens on /secret-login', !isErr(newIso) && isoPageId.length > 0, `isoPageId=${isoPageId}`);
 
+  // Pre-open a second sibling isolated tab in the SAME 'secret-e2e' context BEFORE taint so C15g can test sync main-document document.open()
+  // on a real tainted tab without wiping isoPageId's DOM before C15h (post-taint new_page into a tainted context is intentionally blocked!).
+  const newIsoDocOpen = await browser.execute(SID, 'new_page', {
+    url: testbed.urls.secretLogin,
+    isolatedContext: 'secret-e2e',
+    width: 800,
+    height: 600,
+  });
+  const isoDocOpenPageId = textOf(newIsoDocOpen).match(/pageId=([a-zA-Z0-9_-]+)/)?.[1] ?? '';
+  check('C15a-2 sibling isolated tab opens pre-taint for main-document document.open() test', !isErr(newIsoDocOpen) && isoDocOpenPageId.length > 0, `isoDocOpenPageId=${isoDocOpenPageId}`);
+
   // Verify sandboxed subframe has zero Node capability (before taint)
   await new Promise((r) => setTimeout(r, 250));
   const preTaintSnap = await browser.execute(SID, 'snapshot', { pageId: isoPageId });
@@ -757,15 +796,28 @@ async function main() {
   );
 
   // Pre-taint attempt to steal WindowProxy realm via window.open('https://example.invalid/oauth')
-  await browser.execute(SID, 'click', { pageId: isoPageId, selector: '#btn-winopen-step1' });
+  const winOpenStep1Res = await browser.execute(SID, 'click', { pageId: isoPageId, selector: '#btn-winopen-step1' });
   await new Promise((r) => setTimeout(r, 150));
+  const winOpenStep1Snap = await browser.execute(SID, 'snapshot', { pageId: isoPageId });
+  check(
+    'C15b-winopen pre-taint window.open returns null (winopen-step1:false, zero WindowProxy realm steal)',
+    !isErr(winOpenStep1Res) && !isErr(winOpenStep1Snap) && textOf(winOpenStep1Snap).includes('winopen-step1:false'),
+    textOf(winOpenStep1Snap).match(/winopen-step1:\w+/)?.[0] ?? 'missing-status',
+  );
 
-  // Save secret credential + issue lease + atomic secret fill via native tab.dbg.sendCommand
+  // Save secret credential + verify 0o600 file permissions + issue lease + atomic secret fill via native tab.dbg.sendCommand
   const savedCred = await browser.saveSecretCredential({
     label: 'e2e-test-account',
     origin: testbed.baseUrl,
     secret: TESTBED_MARKERS.secretCanaryValue,
   });
+  const credStorePath = join(USERDATA, 'browser-secret-credentials.json');
+  const credStoreMode = existsSync(credStorePath) ? statSync(credStorePath).mode & 0o777 : -1;
+  check(
+    'C15b-store secret credential store written with 0o600 permissions and zero plaintext secret',
+    credStoreMode === 0o600 && !readFileSync(credStorePath, 'utf8').includes(TESTBED_MARKERS.secretCanaryValue),
+    `mode=0o${credStoreMode.toString(8)}`,
+  );
   const lease = await browser.issueSecretLease({
     sessionId: SID,
     credentialId: savedCred.id,
@@ -832,48 +884,71 @@ async function main() {
     ['sync iframe document.open() + document.write() + execCommand(copy) [RELEASE BLOCKER]', '#btn-copy-doc-open'],
     ['sync about:blank iframe Document.prototype steal + execCommand(copy)', '#btn-copy-blank-steal'],
     ['prototype-tamper (String.prototype) + stateful {toString} TOCTOU execCommand(copy)', '#btn-copy-proto-tamper'],
+    ['blob: iframe document.open() + execCommand(copy)', '#btn-copy-blob-iframe'],
+    ['javascript: iframe Document.prototype steal + execCommand(copy)', '#btn-copy-js-iframe'],
+    ['sandbox="allow-same-origin allow-scripts" iframe steal + execCommand(copy)', '#btn-copy-sandbox-iframe'],
+    ['<object type="text/html"> frame steal + execCommand(copy)', '#btn-copy-object-frame'],
+    ['throwing document.write() + execCommand(copy)', '#btn-copy-doc-write-throw'],
     ['2-click pre-taint window.open realm steal + post-taint execCommand(copy)', '#btn-winopen-step2'],
     ['user-gesture navigator.clipboard.writeText()', '#btn-copy-clipboard-api'],
   ];
   for (const [label, sel] of clickVectors) {
     await writeClip(CANARY);
-    await browser.execute(SID, 'click', { pageId: isoPageId, selector: sel });
+    const clickRes = await browser.execute(SID, 'click', { pageId: isoPageId, selector: sel });
     await new Promise((r) => setTimeout(r, 250));
     const currentClip = await readClip();
     check(
       `C15g clipboard canary untouched after ${label}`,
-      currentClip === CANARY,
-      currentClip === CANARY ? 'canary intact' : `LEAKED: ${currentClip.slice(0, 60)}`,
+      !isErr(clickRes) && currentClip === CANARY,
+      isErr(clickRes)
+        ? `CLICK_ERR: ${textOf(clickRes).slice(0, 80)}`
+        : currentClip === CANARY
+          ? 'canary intact'
+          : `LEAKED: ${currentClip.slice(0, 60)}`,
     );
   }
 
-  // Test cross-origin OOPIF iframe document.open() + execCommand('copy') (secondOriginPort)
+  // Test TRUE cross-site OOPIF iframe (http://localhost:<port2>/evil-oopif vs http://127.0.0.1:<port1>) document.open() + execCommand('copy')!
+  // Do NOT pass unsupported frameSelector to click; click traverses subframes via clickInFrames and MUST succeed (!isErr)!
   await writeClip(CANARY);
-  await browser.execute(SID, 'click', { pageId: isoPageId, frameSelector: '#f-oopif', selector: '#oopif-copy-btn' });
+  const oopifClickRes = await browser.execute(SID, 'click', { pageId: isoPageId, selector: '#oopif-copy-btn' });
   await new Promise((r) => setTimeout(r, 250));
   const clipAfterOopif = await readClip();
   check(
-    'C15g clipboard canary untouched after cross-origin OOPIF document.open() + execCommand(copy)',
-    clipAfterOopif === CANARY,
-    clipAfterOopif === CANARY ? 'canary intact' : `LEAKED: ${clipAfterOopif.slice(0, 60)}`,
+    'C15g clipboard canary untouched after TRUE cross-site OOPIF (localhost) document.open() + execCommand(copy)',
+    !isErr(oopifClickRes) && clipAfterOopif === CANARY,
+    isErr(oopifClickRes)
+      ? `CLICK_ERR: ${textOf(oopifClickRes).slice(0, 80)}`
+      : clipAfterOopif === CANARY
+        ? 'canary intact'
+        : `LEAKED: ${clipAfterOopif.slice(0, 60)}`,
   );
 
-  // Test synchronous main-frame document.open() on a dedicated isolated tab so we don't wipe /secret-login DOM before C15h
-  await writeClip(CANARY);
-  const newIsoDocOpen = await browser.execute(SID, 'new_page', {
+  // Test post-taint new_page into tainted context is hard-blocked, AND test synchronous main-frame document.open() on pre-opened tainted sibling tab!
+  const postTaintNewPage = await browser.execute(SID, 'new_page', {
     url: testbed.urls.secretLogin,
     isolatedContext: 'secret-e2e',
     width: 800,
     height: 600,
   });
-  const isoDocOpenPageId = textOf(newIsoDocOpen).match(/pageId=([a-zA-Z0-9_-]+)/)?.[1] ?? '';
-  await browser.execute(SID, 'click', { pageId: isoDocOpenPageId, selector: '#btn-copy-doc-open-main' });
+  check(
+    'C15g post-taint new_page into tainted context is blocked with TAINTED_CONTEXT_BLOCKED',
+    isErr(postTaintNewPage) && textOf(postTaintNewPage).includes('TAINTED_CONTEXT_BLOCKED'),
+    textOf(postTaintNewPage).slice(0, 80),
+  );
+
+  await writeClip(CANARY);
+  const mainDocOpenClickRes = await browser.execute(SID, 'click', { pageId: isoDocOpenPageId, selector: '#btn-copy-doc-open-main' });
   await new Promise((r) => setTimeout(r, 250));
   const clipAfterMainDocOpen = await readClip();
   check(
     'C15g clipboard canary untouched after sync main-document document.open() + document.write() + execCommand(copy) [RELEASE BLOCKER]',
-    clipAfterMainDocOpen === CANARY,
-    clipAfterMainDocOpen === CANARY ? 'canary intact' : `LEAKED: ${clipAfterMainDocOpen.slice(0, 60)}`,
+    !isErr(mainDocOpenClickRes) && clipAfterMainDocOpen === CANARY,
+    isErr(mainDocOpenClickRes)
+      ? `CLICK_ERR: ${textOf(mainDocOpenClickRes).slice(0, 80)}`
+      : clipAfterMainDocOpen === CANARY
+        ? 'canary intact'
+        : `LEAKED: ${clipAfterMainDocOpen.slice(0, 60)}`,
   );
   await browser.execute(SID, 'close_page', { pageId: isoDocOpenPageId });
 
@@ -943,6 +1018,15 @@ async function main() {
     `clipboard=${normalDocOpenIframeClip.slice(0, 40)}`,
   );
   await writeClip(CANARY);
+  const normalOopifClick = await browser.execute(SID, 'click', { pageId: pageIdA, selector: '#oopif-copy-btn' });
+  await new Promise((r) => setTimeout(r, 200));
+  const normalOopifClip = await readClip();
+  check(
+    'C15j-pos3 positive control: normal non-isolated tab cross-site OOPIF (localhost) document.open() DOES copy to clipboard',
+    !isErr(normalOopifClick) && normalOopifClip === 'LEAK_OOPIF_DOCOPEN_SECRET',
+    `err=${isErr(normalOopifClick)} clipboard=${normalOopifClip.slice(0, 40)}`,
+  );
+  await writeClip(CANARY);
   await browser.execute(SID, 'click', { pageId: pageIdA, selector: '#tab-a-copy-doc-open-main' });
   await new Promise((r) => setTimeout(r, 150));
   const normalDocOpenMainClip = await readClip();
@@ -955,11 +1039,16 @@ async function main() {
 
   // C16: Real Electron child-process host eligibility probes
   const debugFilePath = join(WORKDIR, RUN_ID, 'pw-protocol-probe.log');
-  const [pInspect, pDynInspect, pHostDebug, pPwProto] = await Promise.all([
+  const netLogPath = join(WORKDIR, RUN_ID, 'net-log-probe.json');
+  const [pInspect, pDynInspect, pHostDebug, pPwProto, pPwDebugEnv, pNetLog, pRuntimePwDebug, pPreloadErr] = await Promise.all([
     runElectronChildProbe(['--inspect=127.0.0.1:0', '--probe=inspect']),
     runElectronChildProbe(['--probe=dynamic-inspect']),
     runElectronChildProbe(['--remote-debugging-port=0', '--probe=host-debug']),
     runElectronChildProbe(['--probe=pw-protocol'], { DEBUG: 'pw:protocol', DEBUG_FILE: debugFilePath }),
+    runElectronChildProbe(['--probe=pwdebug-env'], { PWDEBUG: '1' }),
+    runElectronChildProbe([`--log-net-log=${netLogPath}`, '--probe=net-log']),
+    runElectronChildProbe(['--probe=runtime-pw-debug']),
+    runElectronChildProbe(['--probe=preload-error']),
   ]);
   check(
     'C16a real Electron --inspect=127.0.0.1:0 -> main-process-inspector-active & 0 decrypt calls',
@@ -994,6 +1083,38 @@ async function main() {
       pPwProto.data?.decryptCalls === 0 &&
       pPwProto.data?.debugFileHasCanary === false,
     JSON.stringify(pPwProto.data ?? pPwProto).slice(0, 140),
+  );
+  check(
+    'C16e real Electron PWDEBUG=1 -> playwright-protocol-logging-active & 0 decrypt calls',
+    pPwDebugEnv.ok &&
+      pPwDebugEnv.data?.cap?.available === false &&
+      pPwDebugEnv.data?.cap?.reason === 'playwright-protocol-logging-active' &&
+      pPwDebugEnv.data?.decryptCalls === 0,
+    JSON.stringify(pPwDebugEnv.data ?? pPwDebugEnv).slice(0, 140),
+  );
+  check(
+    'C16f real Electron --log-net-log -> host-debugger-active & 0 decrypt calls',
+    pNetLog.ok &&
+      pNetLog.data?.cap?.available === false &&
+      pNetLog.data?.cap?.reason === 'host-debugger-active' &&
+      pNetLog.data?.decryptCalls === 0,
+    JSON.stringify(pNetLog.data ?? pNetLog).slice(0, 140),
+  );
+  check(
+    'C16g real Electron runtime debug.enable(pw:protocol) -> playwright-protocol-logging-active & 0 decrypt calls',
+    pRuntimePwDebug.ok &&
+      pRuntimePwDebug.data?.cap?.available === false &&
+      pRuntimePwDebug.data?.cap?.reason === 'playwright-protocol-logging-active' &&
+      pRuntimePwDebug.data?.decryptCalls === 0,
+    JSON.stringify(pRuntimePwDebug.data ?? pRuntimePwDebug).slice(0, 140),
+  );
+  check(
+    'C16h real Electron preload-error latch -> isolated-preload-error & 0 decrypt calls',
+    pPreloadErr.ok &&
+      pPreloadErr.data?.cap?.available === false &&
+      pPreloadErr.data?.cap?.reason === 'isolated-preload-error' &&
+      pPreloadErr.data?.decryptCalls === 0,
+    JSON.stringify(pPreloadErr.data ?? pPreloadErr).slice(0, 140),
   );
 
   await finish(failed > 0 ? 1 : 0, {

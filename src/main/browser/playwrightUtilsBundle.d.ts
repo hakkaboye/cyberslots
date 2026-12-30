@@ -5,4 +5,6 @@ declare module 'playwright-core/lib/utilsBundle' {
     enable?(namespaces: string): void;
     disable?(): string;
   };
+  const utilsBundle: { readonly debug: typeof debug };
+  export default utilsBundle;
 }

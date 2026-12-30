@@ -23,6 +23,16 @@ import { actionAbortedError } from "./toolResult";
 export interface TaskRunnerExecutionHook {
   actionSettled?: boolean;
   onRunningAbort?: () => void;
+  /** Wave 4 跨页秘密上下文互斥：非写者持对应 secretContextId 读锁，秘密写者已持排他写锁时置 true 避免重入。 */
+  secretContextId?: string;
+  holdsSecretContextWrite?: boolean;
+}
+
+interface SecretContextLock {
+  activeReaders: number;
+  writerActive: boolean;
+  pendingWriters: Waiter[];
+  pendingReaders: Waiter[];
 }
 
 interface Waiter {
@@ -78,6 +88,121 @@ export class TaskRunner {
   private readonly hostPendingRescue: Waiter[] = [];
   private readonly hostPendingWriters: Waiter[] = [];
   private readonly hostPendingReaders: Waiter[] = [];
+  // 秘密上下文跨页读写锁（严格锁序：secretContext -> host -> session -> page，写者优先）：
+  // 任意秘密填充写者在 `prepareSecretFill` 前取得排他写锁，先排空同上下文全部在途页级/会话读动作，
+  // 且阻断新读者进入直至秘密写入与回执收口完成；读锁随真实任务终态（`tail`/`runHeld`）释放，不因 abort 早放。
+  private readonly secretLocks = new Map<string, SecretContextLock>();
+
+  private getOrCreateSecretLock(secretContextId: string): SecretContextLock {
+    let lock = this.secretLocks.get(secretContextId);
+    if (!lock) {
+      lock = { activeReaders: 0, writerActive: false, pendingWriters: [], pendingReaders: [] };
+      this.secretLocks.set(secretContextId, lock);
+    }
+    return lock;
+  }
+
+  private pumpSecretLock(secretContextId: string, lock: SecretContextLock): void {
+    if (!lock.writerActive && lock.activeReaders === 0 && lock.pendingWriters.length > 0) {
+      const next = lock.pendingWriters.shift()!;
+      lock.writerActive = true;
+      next.resolve();
+      return;
+    }
+    if (!lock.writerActive && lock.pendingWriters.length === 0) {
+      while (lock.pendingReaders.length > 0) {
+        const next = lock.pendingReaders.shift()!;
+        lock.activeReaders += 1;
+        next.resolve();
+      }
+    }
+    if (
+      !lock.writerActive &&
+      lock.activeReaders === 0 &&
+      lock.pendingWriters.length === 0 &&
+      lock.pendingReaders.length === 0 &&
+      this.secretLocks.get(secretContextId) === lock
+    ) {
+      this.secretLocks.delete(secretContextId);
+    }
+  }
+
+  private enqueueSecretWaiter(
+    secretContextId: string,
+    lock: SecretContextLock,
+    queue: Waiter[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted) return Promise.reject(actionAbortedError());
+    return new Promise<void>((resolve, reject) => {
+      const waiter: Waiter = {
+        resolve: () => {
+          if (signal && waiter.onAbort) signal.removeEventListener("abort", waiter.onAbort);
+          resolve();
+        },
+        reject: (err) => {
+          if (signal && waiter.onAbort) signal.removeEventListener("abort", waiter.onAbort);
+          reject(err);
+        },
+        signal,
+      };
+      if (signal) {
+        waiter.onAbort = () => {
+          this.detachWaiter(queue, waiter);
+          this.pumpSecretLock(secretContextId, lock);
+          reject(actionAbortedError());
+        };
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      queue.push(waiter);
+    });
+  }
+
+  /** 获取指定秘密上下文的读锁（同上下文多页并发读，但排队让位于秘密写者）。 */
+  async acquireSecretContextRead(
+    secretContextId: string,
+    signal?: AbortSignal,
+  ): Promise<() => void> {
+    if (signal?.aborted) throw actionAbortedError();
+    const lock = this.getOrCreateSecretLock(secretContextId);
+    if (!lock.writerActive && lock.pendingWriters.length === 0) {
+      lock.activeReaders += 1;
+    } else {
+      await this.enqueueSecretWaiter(secretContextId, lock, lock.pendingReaders, signal);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      lock.activeReaders = Math.max(0, lock.activeReaders - 1);
+      this.pumpSecretLock(secretContextId, lock);
+    };
+  }
+
+  /** 获取指定秘密上下文的排他写锁（写者优先：先排空同上下文全部在途读者并阻止新读者进入）。 */
+  async acquireSecretContextWrite(
+    secretContextId: string,
+    signal?: AbortSignal,
+  ): Promise<() => void> {
+    if (signal?.aborted) throw actionAbortedError();
+    const lock = this.getOrCreateSecretLock(secretContextId);
+    if (!lock.writerActive && lock.activeReaders === 0 && lock.pendingWriters.length === 0) {
+      lock.writerActive = true;
+    } else {
+      await this.enqueueSecretWaiter(secretContextId, lock, lock.pendingWriters, signal);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      lock.writerActive = false;
+      this.pumpSecretLock(secretContextId, lock);
+    };
+  }
+
+  private secretReadCtxId(execution?: TaskRunnerExecutionHook): string | undefined {
+    return execution && !execution.holdsSecretContextWrite ? execution.secretContextId : undefined;
+  }
 
   private getOrCreate(sessionId: string): SessionScheduler {
     let s = this.sessions.get(sessionId);
@@ -369,14 +494,24 @@ export class TaskRunner {
     execution?: TaskRunnerExecutionHook,
   ): Promise<T> {
     if (signal?.aborted) throw actionAbortedError();
-    if (!this.tryAcquireHostReadSync(false)) {
-      await this.acquireHostRead(signal, false);
+    const secretCtxId = this.secretReadCtxId(execution);
+    const releaseSecretRead = secretCtxId
+      ? await this.acquireSecretContextRead(secretCtxId, signal)
+      : undefined;
+    try {
+      if (!this.tryAcquireHostReadSync(false)) {
+        await this.acquireHostRead(signal, false);
+      }
+    } catch (err) {
+      releaseSecretRead?.();
+      throw err;
     }
     const s = this.getOrCreate(sessionId);
     try {
       await this.acquireExclusive(sessionId, s, signal);
     } catch (err) {
       this.releaseHostRead();
+      releaseSecretRead?.();
       throw err;
     }
     return this.runHeld(
@@ -384,6 +519,7 @@ export class TaskRunner {
       () => {
         this.releaseExclusive(sessionId, s);
         this.releaseHostRead();
+        releaseSecretRead?.();
       },
       signal,
       execution,
@@ -398,14 +534,24 @@ export class TaskRunner {
     execution?: TaskRunnerExecutionHook,
   ): Promise<T> {
     if (signal?.aborted) throw actionAbortedError();
-    if (!this.tryAcquireHostReadSync(false)) {
-      await this.acquireHostRead(signal, false);
+    const secretCtxId = this.secretReadCtxId(execution);
+    const releaseSecretRead = secretCtxId
+      ? await this.acquireSecretContextRead(secretCtxId, signal)
+      : undefined;
+    try {
+      if (!this.tryAcquireHostReadSync(false)) {
+        await this.acquireHostRead(signal, false);
+      }
+    } catch (err) {
+      releaseSecretRead?.();
+      throw err;
     }
     const s = this.getOrCreate(sessionId);
     try {
       await this.acquireRead(sessionId, s, signal, false);
     } catch (err) {
       this.releaseHostRead();
+      releaseSecretRead?.();
       throw err;
     }
     return this.runHeld(
@@ -413,6 +559,7 @@ export class TaskRunner {
       () => {
         this.releaseRead(sessionId, s);
         this.releaseHostRead();
+        releaseSecretRead?.();
       },
       signal,
       execution,
@@ -465,19 +612,30 @@ export class TaskRunner {
     execution?: TaskRunnerExecutionHook,
   ): Promise<T> {
     if (signal?.aborted) throw actionAbortedError();
-    if (!this.tryAcquireHostReadSync(false)) {
-      await this.acquireHostRead(signal, false);
+    const secretCtxId = this.secretReadCtxId(execution);
+    const releaseSecretRead = secretCtxId
+      ? await this.acquireSecretContextRead(secretCtxId, signal)
+      : undefined;
+    try {
+      if (!this.tryAcquireHostReadSync(false)) {
+        await this.acquireHostRead(signal, false);
+      }
+    } catch (err) {
+      releaseSecretRead?.();
+      throw err;
     }
     const s = this.getOrCreate(sessionId);
     try {
       await this.acquireRead(sessionId, s, signal, false);
     } catch (err) {
       this.releaseHostRead();
+      releaseSecretRead?.();
       throw err;
     }
     if (signal?.aborted) {
       this.releaseRead(sessionId, s);
       this.releaseHostRead();
+      releaseSecretRead?.();
       throw actionAbortedError();
     }
     let pageKey: string;
@@ -486,6 +644,7 @@ export class TaskRunner {
     } catch (err) {
       this.releaseRead(sessionId, s);
       this.releaseHostRead();
+      releaseSecretRead?.();
       throw err;
     }
     const prev = s.pageQueues.get(pageKey) ?? Promise.resolve();
@@ -511,6 +670,7 @@ export class TaskRunner {
       }
       this.releaseRead(sessionId, s);
       this.releaseHostRead();
+      releaseSecretRead?.();
     });
 
     if (!signal) return work;

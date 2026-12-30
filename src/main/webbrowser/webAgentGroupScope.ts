@@ -75,7 +75,7 @@ export function buildFrozenAgentTabTargets(
   owner: WebTabOwner;
   active: boolean;
   visible: boolean;
-  frozen: true;
+  frozen?: true;
   ready: false;
   partitionOverride?: string;
   secretContextId?: string;
@@ -84,14 +84,14 @@ export function buildFrozenAgentTabTargets(
   return g.tabs
     .filter(
       (tab) =>
-        tab.frozen &&
+        (tab.frozen || (tab.owner === 'agent' && Boolean(secretContextIdOfTab(tab)))) &&
         !seenTabs.has(tab.id) &&
         canCallerAccessTab(g, tab, callerSessionId),
     )
     .map((tab) => ({
-      targetId: tab.mainFrameId || `frozen:${tab.id}`,
+      targetId: tab.mainFrameId || (tab.frozen ? `frozen:${tab.id}` : `unexposed:${tab.id}`),
       sessionId: g.sessionId,
-      webContentsId: 0,
+      webContentsId: tab.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents.id : 0,
       url: tab.url,
       lastValidUrl: tab.lastValidUrl,
       title: tab.title,
@@ -100,7 +100,7 @@ export function buildFrozenAgentTabTargets(
       owner: tab.owner,
       active: tab.id === g.activeTabId,
       visible: false,
-      frozen: true as const,
+      ...(tab.frozen ? { frozen: true as const } : {}),
       ready: false as const,
       ...(tab.partitionOverride ? { partitionOverride: tab.partitionOverride } : {}),
       ...(secretContextIdOfTab(tab) ? { secretContextId: secretContextIdOfTab(tab) } : {}),

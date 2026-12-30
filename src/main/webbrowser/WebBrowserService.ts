@@ -118,10 +118,12 @@ import {
   findTabOrGuestByWc,
   handleWebContextTainted,
   isActiveTabIsolatedOrTainted,
+  isIsolatedTabLoadBlocked,
   isPasswordPendingEntryBlocked,
   isTabActionAllowed,
   isTabAnnotateAllowed,
   isTabIsolated,
+  isTabIsolatedOrTainted,
   isTabTainted,
   isTabViewOpAllowed,
   IsolatedPartitionLifecycleTracker,
@@ -133,6 +135,7 @@ import {
   secretContextIdForPermissionHit,
   shouldDenyGatePermission,
   trustableCertOfTab,
+  viewIfTabNotTainted,
   type WebContentsOwnerHit,
 } from './webSecretTaintGuard';
 import { type IsolatedGuestMeta } from './webBrowserTypes';
@@ -827,7 +830,7 @@ export class WebBrowserService {
   private tryClearAndReleasePartition(partition: string): Promise<boolean> {
     return this.partitionLifecycle.tryClearAndReleasePartition({
       partition,
-      groups: this.groups.values(),
+      groups: this.groups,
       clearData: (p) => clearPartitionData(this.sessionFor(p), false),
       registry: this.secretRegistry,
     });
@@ -866,7 +869,7 @@ export class WebBrowserService {
         if (seq !== tab.navSeq || tab.dead) return;
       }
       const wc = tab.view?.webContents;
-      if (!wc || tab.dead || seq !== tab.navSeq) return;
+      if (!wc || tab.dead || seq !== tab.navSeq || isIsolatedTabLoadBlocked(tab, this.secretRegistry)) return;
       await wc.loadURL(target)
         .then(() => {
           this.dropBlankHistoryEntry(tab);
@@ -917,7 +920,9 @@ export class WebBrowserService {
       ...(isolatedOpts ? buildTabIsolationFields(isolatedOpts) : {}),
     };
     g.tabs.push(tab);
-    tab.view = this.buildView(g, tab, !!url);
+    // 后台非激活新建页签（如隔离页签 window.open 降级）先建空壳 view 再零尺寸挂载，
+    // 随后由 loadTabUrl 统一执行 warmUpCapture，避免未挂载 view 上预热竞速卡死。
+    tab.view = this.buildView(g, tab, Boolean(url) && isolatedOpts?.activate !== false);
     log.info('web.tab', 'tab created', { sessionId: g.sessionId, tabId: tab.id, url: redactLogUrlForTab(tab, url, this.secretRegistry) });
     if (isolatedOpts?.activate === false) {
       this.bridge.agentMountZeroBounds(g.sessionId, tab.id);
@@ -1211,7 +1216,7 @@ export class WebBrowserService {
   }
 
   noteUrl(root: string, url: string, sessionId?: string): void {
-    if (isActiveTabIsolatedOrTainted(sessionId ? this.groups.get(sessionId) : undefined, (g) => this.activeTab(g), this.secretRegistry)) return;
+    if (isActiveTabIsolatedOrTainted(sessionId ? this.groups.get(sessionId) : undefined, (g) => this.activeTab(g), this.secretRegistry, this.groups.values())) return;
     poolNoteUrl(root, url, sessionId);
   }
 
@@ -1623,7 +1628,7 @@ export class WebBrowserService {
   /** popup 内 view 铺满 chrome 以下区域（自绘 chrome 条 = 页签 + 工具条 + 停靠槽让位）。 */
   private fitPopup(g: WebGroup): void {
     const popup = g.popup;
-    const view = this.activeTab(g)?.view;
+    const view = viewIfTabNotTainted(this.activeTab(g), this.secretRegistry);
     if (!isLiveReadyPopup(popup) || !view) return;
     const b = popup.getContentBounds();
     const chrome = this.popupChromeDip(popup);
@@ -1821,7 +1826,7 @@ export class WebBrowserService {
       if (attached || popup.isDestroyed() || !g.popped || g.popup !== popup) return;
       attached = attachPopupActiveViewOnReady(
         popup,
-        this.activeTab(g)?.view,
+        viewIfTabNotTainted(this.activeTab(g), this.secretRegistry),
         attachChildView,
         fit,
         { isFallback: fromFallback, onFailed: () => this.popIn(g) },
@@ -2044,7 +2049,7 @@ export class WebBrowserService {
    * 嵌入 = 主窗，弹出 = popup）。
    */
   private showWebContextMenu(g: WebGroup, tab: WebTab, wc: WebContents, params: ContextMenuParams): void {
-    if (isTabTainted(tab, this.secretRegistry)) return;
+    if (isTabIsolatedOrTainted(tab, this.secretRegistry)) return;
     const entries = buildWebContextMenuEntries({
       linkURL: params.linkURL,
       mediaType: params.mediaType === 'image' || params.mediaType === 'audio' || params.mediaType === 'video'
@@ -2384,6 +2389,7 @@ export class WebBrowserService {
     dbg.on('detach', (_e, reason) => {
       // 四标志 + mainFrameId 同清：只清 captureReady 会让 frameReady 残留为真。
       tab.dbg = null;
+      tab.clipboardGuardReady = false;
       tab.screencastActive = false;
       tab.screencastFallbackInFlight = false;
       tab.captureEpoch++;
@@ -2561,6 +2567,11 @@ export class WebBrowserService {
     this.downloadHost.clearAll();
     for (const g of [...this.groups.values()]) this.destroyGroup(g);
     this.groups.clear();
+    void this.partitionLifecycle.retryFailedClears({
+      groups: this.groups,
+      clearData: (p) => clearPartitionData(this.sessionFor(p), false),
+      registry: this.secretRegistry,
+    });
     this.win = null;
   }
 }

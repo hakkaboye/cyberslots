@@ -10,14 +10,13 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { app, safeStorage } from "electron";
 
 import { L } from "../i18n";
 import { log } from "../log/logger";
-import { writePrivateSecretFileAtomic } from "./artifactBroker";
+import { readPrivateSecretFileSafe, writePrivateSecretFileAtomic } from "./artifactBroker";
 
 export const BROWSER_SECRET_STORE_FILENAME = "browser-secret-credentials.json";
 export const SECRET_LEASE_REF_PREFIX = "cs-secret://";
@@ -103,9 +102,10 @@ export function parseSecretLeaseRef(
   return { kind: "valid", leaseId: rest };
 }
 
-/** 深度扫描工具参数对象，检测是否夹带任意 `cs-secret://` 占位符（用于 `fill_form` / `evaluate_script` 等非 `fill` 工具硬拒）。 */
+/** 深度扫描工具参数对象，检测是否夹带任意 `cs-secret://` 占位符（用于 `fill_form` / `evaluate_script` 等非 `fill` 工具硬拒；深层嵌套 fail-closed）。 */
 export function containsSecretLeaseRef(value: unknown, depth = 0): boolean {
-  if (depth > 8 || value === null || value === undefined) return false;
+  if (depth > 8) return true;
+  if (value === null || value === undefined) return false;
   if (typeof value === "string") return value.includes(SECRET_LEASE_REF_PREFIX);
   if (Array.isArray(value)) return value.some((item) => containsSecretLeaseRef(item, depth + 1));
   if (typeof value === "object") {
@@ -150,20 +150,15 @@ export class SecretCredentialStore {
   }
 
   private async doLoad(): Promise<void> {
-    let st;
-    try {
-      st = await lstat(this.filePath);
-    } catch {
-      return;
-    }
-    if (st.isSymbolicLink() || !st.isFile()) {
+    const res = await readPrivateSecretFileSafe(this.filePath);
+    if (res.status === "missing") return;
+    if (res.status === "rejected") {
       this.corruptReadOnly = true;
       log.warn("browser", "secret store rejected: symlink or non-regular file");
       return;
     }
     try {
-      const raw = await readFile(this.filePath, "utf8");
-      const parsed = JSON.parse(raw) as Partial<PersistedSecretStoreFile>;
+      const parsed = JSON.parse(res.content) as Partial<PersistedSecretStoreFile>;
       if (!parsed || parsed.version !== STORE_VERSION || !Array.isArray(parsed.credentials)) {
         this.corruptReadOnly = true;
         log.warn("browser", "secret store corrupt or unsupported version; entering read-only mode");
@@ -402,6 +397,8 @@ export class ScopedTestLeaseManager {
       );
     }
     const summary = await this.store.getSummary(req.credentialId);
+    // await 后二次复核宿主准入，消除签发期极窄 TOCTOU 窗口
+    this.assertHostEligible?.();
     if (!summary) {
       throw new Error(L("未找到指定的测试凭据", "Requested test credential not found"));
     }

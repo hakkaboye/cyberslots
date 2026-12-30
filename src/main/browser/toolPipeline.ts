@@ -33,6 +33,7 @@ import {
   evaluateTaintedToolPolicy,
   extractSanitizedErrorCode,
   prepareSecretFill,
+  recheckTaintBeforeDispatch,
   resolveEndedTaintState,
   resolvePageSecretContextId,
   resolveToolSecretContextId,
@@ -728,12 +729,13 @@ export class ToolPipeline {
     let error: string | undefined;
     let actingGeneration: number | undefined;
     let inFlightToken: number | undefined;
+    let releaseSecretWrite: (() => void) | undefined;
     const isSecretFillCall = def.name === "fill" && parseSecretLeaseRef(args.value).kind === "valid";
     let secretCtxId = resolveToolSecretContextId(h.host, h.pages, h.ledger, sessionId, args);
     let taintedCall = isSecretFillCall || Boolean(secretCtxId && h.secretRegistry?.isContextTainted(secretCtxId));
     const syncTaintToExecution = (): void => {
-      if (secretCtxId) execution.secretContextId = secretCtxId;
-      if (taintedCall) execution.taintedContext = true;
+      execution.secretContextId = secretCtxId;
+      execution.taintedContext = taintedCall || undefined;
     };
     syncTaintToExecution();
     const concurrencyClass: ToolConcurrencyClass =
@@ -841,23 +843,32 @@ export class ToolPipeline {
           return BrowserToolResponse.fromResult(targetError).finalize();
         }
       }
-      secretCtxId =
-        resolveToolSecretContextId(
-          h.host,
-          h.pages,
-          h.ledger,
-          sessionId,
-          args,
-          execution.explicitTarget?.page,
-        ) ?? secretCtxId;
-      if (secretCtxId && h.secretRegistry?.isContextTainted(secretCtxId)) {
-        taintedCall = true;
-      }
+      secretCtxId = resolveToolSecretContextId(
+        h.host,
+        h.pages,
+        h.ledger,
+        sessionId,
+        args,
+        execution.explicitTarget?.page,
+      );
+      taintedCall =
+        isSecretFillCall || Boolean(secretCtxId && h.secretRegistry?.isContextTainted(secretCtxId));
       if (isSecretFillCall) {
         const secretTargetPage =
           execution.explicitTarget?.page ??
           (await h.resolveProbePage(sessionId, def.name, args)) ??
           h.pages.get(sessionId)?.activePage();
+        const writerCtxId =
+          resolveToolSecretContextId(h.host, h.pages, h.ledger, sessionId, args, secretTargetPage) ??
+          secretCtxId;
+        if (writerCtxId && h.sessionGate.acquireSecretContextWrite) {
+          // 写者优先排他锁：严格先于 prepareSecretFill(markTainted) 排空同上下文全部在途跨页动作
+          releaseSecretWrite = await h.sessionGate.acquireSecretContextWrite(
+            writerCtxId,
+            abortCtl.signal,
+          );
+          execution.holdsSecretContextWrite = true;
+        }
         const prep = prepareSecretFill({
           sessionId,
           args,
@@ -1439,6 +1450,20 @@ export class ToolPipeline {
                 // 严禁传 liveSaveTarget 覆写审批期不可变快照，否则下游 ArtifactBroker 的漂移/非覆写防线将被洗白。
                 saveTarget,
               };
+              const postLockTaint = recheckTaintBeforeDispatch({
+                secretCtxId,
+                secretRegistry: h.secretRegistry,
+                toolName: def.name,
+                args,
+                pageId:
+                  execution.explicitTarget?.pageId ??
+                  (typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined),
+              });
+              if (postLockTaint.blocked && postLockTaint.result) {
+                taintedCall = true;
+                syncTaintToExecution();
+                return normalizeToolRunOutcome(postLockTaint.result);
+              }
               const invokeRun = async (): Promise<ToolRunOutcome> =>
                 normalizeToolRunOutcome(await this.handlers.dispatch(call));
               if (targetPage && isNonScopeWriteTool(def, args)) {
@@ -1526,6 +1551,9 @@ export class ToolPipeline {
             startedTainted: taintedCall,
             resultPage,
           });
+          if (!secretCtxId && endedTaint.secretContextId) {
+            secretCtxId = endedTaint.secretContextId;
+          }
           if (endedTaint.tainted) {
             taintedCall = true;
             secretCtxId = endedTaint.secretContextId;
@@ -1728,6 +1756,7 @@ export class ToolPipeline {
           })
         : result;
     } finally {
+      releaseSecretWrite?.();
       saveReservation?.release();
       await cleanupPendingStagedUpload();
       sessionAbortCtl.signal.removeEventListener("abort", onSessionAbort);

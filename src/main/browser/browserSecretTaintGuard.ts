@@ -17,7 +17,7 @@ import * as inspector from "node:inspector";
 
 import { app } from "electron";
 import type { BrowserContext, CDPSession, Page } from "playwright-core";
-import { debug as pwRuntimeDebug } from "playwright-core/lib/utilsBundle";
+import pwUtilsBundle from "playwright-core/lib/utilsBundle";
 
 import type { BrowserActionPreview, BrowserPanelState, EngineId } from "@shared/types";
 
@@ -127,7 +127,10 @@ function defaultInspectorUrl(): string | undefined {
 
 function defaultRuntimeProtocolDebugEnabled(): boolean {
   try {
-    return typeof pwRuntimeDebug?.enabled === "function" && pwRuntimeDebug.enabled("pw:protocol");
+    // Playwright coreBundle 的 `debugLogger.isEnabled('protocol')` 直接委托 `utilsBundle.debug.enabled('pw:protocol')`；
+    // 采用默认导入以兼容 CJS 与 ESM 运行时（如 electron-vite 产物与 ESM 验收运行器）。
+    const dbg = pwUtilsBundle?.debug;
+    return typeof dbg?.enabled === "function" && dbg.enabled("pw:protocol");
   } catch {
     return false;
   }
@@ -177,6 +180,12 @@ export function isMainProcessInspectorActive(probe?: SecretGuardEnvProbe): boole
   const argv = (probe?.argv ?? (() => process.argv))();
   if (argv.some((arg) => INSPECT_FLAG_RE.test(arg))) {
     if (!probe?.argv) inspectorEverActive = true;
+    return true;
+  }
+  const env = (probe?.env ?? (() => process.env))();
+  const nodeOpts = typeof env.NODE_OPTIONS === "string" ? env.NODE_OPTIONS.trim() : "";
+  if (nodeOpts && nodeOpts.split(/\s+/).some((tok) => INSPECT_FLAG_RE.test(tok))) {
+    if (!probe?.env) inspectorEverActive = true;
     return true;
   }
   const hasSwitch = probe?.hasCommandLineSwitch ?? defaultHasCommandLineSwitch;
@@ -351,12 +360,12 @@ export function resolveToolSecretContextId(
 ): SecretContextId | undefined {
   const driver = resolvePageDriver(host);
   const bucket = pages.get(sessionId);
-  if (resolvedPage) {
-    const fromPage = resolvePageSecretContextId(bucket, resolvedPage, driver, sessionId);
-    if (fromPage) return fromPage;
-  }
   const explicitPageId =
     typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined;
+  if (resolvedPage) {
+    // 显式已解析页面以该页自身隔离归属为准（普通页返回 undefined，绝不回落至活动页的 tainted 上下文！）
+    return resolvePageSecretContextId(bucket, resolvedPage, driver, sessionId);
+  }
   if (explicitPageId) {
     const rec = ledger.get(explicitPageId);
     if (rec && (rec.owner === undefined || rec.owner === sessionId)) {
@@ -369,14 +378,17 @@ export function resolveToolSecretContextId(
           .find((tab) => tab.epoch === rec.builtin!.epoch && tab.tabId === rec.builtin!.tabId);
         if (t?.secretContextId) return t.secretContextId;
       }
+      return undefined;
     }
     const dormant = ledger.builtinKeyOf(explicitPageId);
     if (dormant && driver.isBuiltin) {
       const t = driver
         .listTabs(sessionId, { includeFrozen: true })
         .find((tab) => tab.epoch === dormant.epoch && tab.tabId === dormant.tabId);
-      if (t?.secretContextId) return t.secretContextId;
+      return t?.secretContextId;
     }
+    // 显式传入 pageId 但该页不属于本会话隔离上下文：绝不借用活动页污点身份
+    return undefined;
   }
   const active = bucket?.activePage();
   if (active) {
@@ -716,6 +728,8 @@ export function prepareSecretFill(opts: {
 export const ATOMIC_SECRET_FILL_FN_DECL = `function(secretValue, expectedOrigin) {
   try {
     var checkOrigin = function() {
+      var proto = window.location.protocol;
+      if (proto !== "http:" && proto !== "https:") return false;
       if (!expectedOrigin || window.location.origin !== expectedOrigin) return false;
       if (window.top !== window) {
         try {
@@ -732,12 +746,15 @@ export const ATOMIC_SECRET_FILL_FN_DECL = `function(secretValue, expectedOrigin)
       return true;
     };
     if (!checkOrigin()) return "ORIGIN_MISMATCH";
-    if (!(this instanceof HTMLInputElement) || this.type !== "password" || !this.isConnected || this.disabled || this.readOnly) {
+    var typeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "type");
+    var getType = typeDesc && typeDesc.get;
+    if (typeof getType !== "function") return "NOT_PASSWORD_INPUT";
+    if (!(this instanceof HTMLInputElement) || getType.call(this) !== "password" || !this.isConnected || this.disabled || this.readOnly) {
       return "NOT_PASSWORD_INPUT";
     }
     this.focus({ preventScroll: true });
     if (!checkOrigin()) return "ORIGIN_MISMATCH";
-    if (!this.isConnected || this.type !== "password" || this.disabled || this.readOnly) {
+    if (!this.isConnected || getType.call(this) !== "password" || this.disabled || this.readOnly) {
       return "TARGET_DETACHED";
     }
     var desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
@@ -1063,6 +1080,13 @@ export function handleBrowserContextTainted(
 export class ManagedIsolatedContextTracker {
   private readonly closingContexts = new Map<SecretContextId, Promise<void>>();
   private readonly contextGen = new Map<SecretContextId, number>();
+  /** 独立于页面映射的受管隔离上下文权威元数据真源（`BrowserContext -> 完整 meta`，含 `secretContextId`）。 */
+  private readonly metaByContext = new WeakMap<BrowserContext, IsolatedContextPageMeta>();
+  /** 关闭失败墓碑：保留可重试句柄直至真正关闭成功并释放 taint，杜绝瞬时失败导致永久锁定。 */
+  private readonly failedCloseTombstones = new Map<
+    SecretContextId,
+    { ref: SessionBucket; meta: IsolatedContextPageMeta }
+  >();
 
   constructor(private readonly secretRegistry?: SecretContextRegistry) {}
 
@@ -1098,7 +1122,11 @@ export class ManagedIsolatedContextTracker {
       }
       const existing = ref.isolatedContexts?.get(key);
       if (existing) {
-        return { context: existing, key, ephemeral, secretContextId };
+        const cached = this.metaByContext.get(existing);
+        if (cached) return cached;
+        const rebuilt: IsolatedContextPageMeta = { context: existing, key, ephemeral, secretContextId };
+        this.metaByContext.set(existing, rebuilt);
+        return rebuilt;
       }
     }
 
@@ -1110,6 +1138,7 @@ export class ManagedIsolatedContextTracker {
     }
     (ref.isolatedContexts ??= new Map()).set(key, ctx);
     const meta: IsolatedContextPageMeta = { context: ctx, key, ephemeral, secretContextId };
+    this.metaByContext.set(ctx, meta);
     // 出生期挂 `ctx.on('page')`：同步或延迟弹出子页立即继承隔离上下文；已 taint 则立即关闭。
     ctx.on?.("page", (child: Page) => {
       if (!opts.isBucketCurrent()) return;
@@ -1124,17 +1153,26 @@ export class ManagedIsolatedContextTracker {
     return meta;
   }
 
-  /** 解析 popup 的隔离上下文归属（优先动作开始时快照的 `openerIsoMeta`，兜底按 `popup.context()` 查表）。 */
+  /** 解析 popup 的隔离上下文归属（优先动作开始时快照的 `openerIsoMeta`，次查独立 `metaByContext` 真源，永不丢 `secretContextId`）。 */
   resolvePopupIsoMeta(
     ref: SessionBucket,
     popup: Page,
     openerIsoMeta?: IsolatedContextPageMeta,
   ): IsolatedContextPageMeta | undefined {
-    if (openerIsoMeta) return openerIsoMeta;
+    if (openerIsoMeta) {
+      return openerIsoMeta.secretContextId
+        ? openerIsoMeta
+        : (this.metaByContext.get(openerIsoMeta.context) ?? openerIsoMeta);
+    }
     const direct = ref.isolatedContextOfPage?.get(popup);
-    if (direct) return direct;
+    if (direct) {
+      return direct.secretContextId ? direct : (this.metaByContext.get(direct.context) ?? direct);
+    }
     const popupCtx = typeof popup.context === "function" ? popup.context() : undefined;
-    if (!popupCtx || !ref.isolatedContexts) return undefined;
+    if (!popupCtx) return undefined;
+    const canonical = this.metaByContext.get(popupCtx);
+    if (canonical) return canonical;
+    if (!ref.isolatedContexts) return undefined;
     for (const [key, ctx] of ref.isolatedContexts) {
       if (ctx !== popupCtx) continue;
       for (const meta of ref.isolatedContextOfPage?.values() ?? []) {
@@ -1171,26 +1209,38 @@ export class ManagedIsolatedContextTracker {
     return false;
   }
 
-  /** 关页后按需关闭空隔离上下文并在确认清理成功后释放 taint。 */
+  /** 重试此前关闭失败的墓碑上下文（在关页/会话回收/stop 路径自动触发）。 */
+  async retryFailedCloses(targetRef?: SessionBucket): Promise<void> {
+    const entries = [...this.failedCloseTombstones.entries()].filter(
+      ([, item]) => !targetRef || item.ref === targetRef,
+    );
+    if (entries.length === 0) return;
+    await Promise.all(
+      entries.map(([, item]) => this.closeContextAndRelease(item.ref, item.meta, true)),
+    );
+  }
+
+  /** 关页后按需关闭空隔离上下文并在确认清理成功后释放 taint；关闭失败保留墓碑供后续重试。 */
   async closeContextAndRelease(
     ref: SessionBucket,
     meta: IsolatedContextPageMeta,
     forceClose = false,
   ): Promise<void> {
-    const alivePages = meta.context.pages().filter((p) => !p.isClosed());
-    if (!forceClose && (!meta.ephemeral || alivePages.length > 0)) return;
-    ref.isolatedContexts?.delete(meta.key);
-    const ctxId = meta.secretContextId;
+    const canonical = this.metaByContext.get(meta.context) ?? meta;
+    const alivePages = canonical.context.pages().filter((p) => !p.isClosed());
+    if (!forceClose && (!canonical.ephemeral || alivePages.length > 0)) return;
+    ref.isolatedContexts?.delete(canonical.key);
+    const ctxId = canonical.secretContextId;
     const genBefore = ctxId ? (this.contextGen.get(ctxId) ?? 0) : 0;
     const closeTask = (async () => {
-      await meta.context.close();
-      const remaining = meta.context.pages().filter((p) => !p.isClosed()).length;
-      if (
-        ctxId &&
-        remaining === 0 &&
-        (this.contextGen.get(ctxId) ?? 0) === genBefore
-      ) {
-        this.secretRegistry?.releaseContext(ctxId);
+      await canonical.context.close();
+      const remaining = canonical.context.pages().filter((p) => !p.isClosed()).length;
+      if (ctxId) {
+        this.failedCloseTombstones.delete(ctxId);
+        if (remaining === 0 && (this.contextGen.get(ctxId) ?? 0) === genBefore) {
+          this.contextGen.delete(ctxId);
+          this.secretRegistry?.releaseContext(ctxId);
+        }
       }
     })();
     if (ctxId) {
@@ -1199,7 +1249,10 @@ export class ManagedIsolatedContextTracker {
     try {
       await closeTask;
     } catch {
-      /* 严禁在 close reject 时误调用 releaseContext！ */
+      /* 严禁在 close reject 时误调用 releaseContext！保留墓碑供后续重试销毁。 */
+      if (ctxId) {
+        this.failedCloseTombstones.set(ctxId, { ref, meta: canonical });
+      }
     } finally {
       if (ctxId && this.closingContexts.get(ctxId) === closeTask) {
         this.closingContexts.delete(ctxId);
@@ -1207,15 +1260,28 @@ export class ManagedIsolatedContextTracker {
     }
   }
 
-  /** 会话回收时关闭并安全释放桶内全部隔离上下文。 */
+  /** 会话回收时关闭并安全释放桶内全部隔离上下文（同时重试历史关闭失败墓碑）。 */
   async closeAllInBucket(ref: SessionBucket): Promise<void> {
     const metas = new Map<string, IsolatedContextPageMeta>();
     for (const meta of ref.isolatedContextOfPage?.values() ?? []) {
-      metas.set(meta.key, meta);
+      metas.set(meta.key, this.metaByContext.get(meta.context) ?? meta);
     }
     for (const [key, context] of ref.isolatedContexts ?? []) {
       if (!metas.has(key)) {
-        metas.set(key, { key, context, ephemeral: key.startsWith("ephemeral:") });
+        metas.set(
+          key,
+          this.metaByContext.get(context) ?? {
+            key,
+            context,
+            ephemeral: key.startsWith("ephemeral:"),
+          },
+        );
+      }
+    }
+    for (const [ctxId, tomb] of this.failedCloseTombstones) {
+      if (tomb.ref === ref && !metas.has(tomb.meta.key)) {
+        metas.set(tomb.meta.key, tomb.meta);
+        this.failedCloseTombstones.delete(ctxId);
       }
     }
     ref.isolatedContexts?.clear();
@@ -1485,4 +1551,24 @@ export async function verifyRetryNoneTargetClean(params: {
     }
   }
   return true;
+}
+
+/**
+ * 锁内派发前污点二次复核（与 `TaskRunner` 秘密上下文写者优先读写锁协同）：
+ * 若同上下文他页在本调用排队期间刚完成 `prepareSecretFill` 标记 tainted，
+ * 在调用 `handlers.dispatch` 之前即刻 fail-closed 阻断，零页面脚本执行、零外发网络请求、零落盘产物。
+ */
+export function recheckTaintBeforeDispatch(opts: {
+  secretCtxId: SecretContextId | undefined;
+  secretRegistry: SecretContextRegistry | undefined;
+  toolName: string;
+  args: Record<string, unknown>;
+  pageId: string | undefined;
+}): { blocked: boolean; result?: PageToolResult; errorCode?: string } {
+  if (!opts.secretCtxId || !opts.secretRegistry?.isContextTainted(opts.secretCtxId)) {
+    return { blocked: false };
+  }
+  const verdict = evaluateTaintedToolPolicy(opts.toolName, opts.args, opts.pageId);
+  if (verdict.allowed) return { blocked: false };
+  return { blocked: true, result: verdict.result, errorCode: verdict.errorCode };
 }

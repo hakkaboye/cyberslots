@@ -1195,7 +1195,16 @@ export function scanBrowserArch(root = ROOT) {
     const src = readFileSync(isolatedGuardAbs, 'utf8');
     const sf = ts.createSourceFile(isolatedGuardAbs, src, ts.ScriptTarget.Latest, true);
     const lineOf = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
-    const FORBIDDEN_GUARD_IDS = new Set(['require', 'ipcRenderer', 'contextBridge', 'electron']);
+    const FORBIDDEN_GUARD_IDS = new Set([
+      'require',
+      'ipcRenderer',
+      'contextBridge',
+      'electron',
+      'process',
+      'fetch',
+      'XMLHttpRequest',
+      'WebSocket',
+    ]);
     function visitGuard(n) {
       if (ts.isImportDeclaration(n) || ts.isImportEqualsDeclaration(n)) {
         violations.push({
@@ -1226,7 +1235,19 @@ export function scanBrowserArch(root = ROOT) {
           rule: 'B7',
           file: isolatedGuardRel,
           line: lineOf(n),
-          detail: `isolatedGuard.ts 严禁引用 ${n.text}（必须零 IPC / 零 require）`,
+          detail: `isolatedGuard.ts 严禁引用 ${n.text}（必须零 IPC / 零 require / 零外发网络）`,
+        });
+      }
+      if (
+        ts.isElementAccessExpression(n) &&
+        ts.isStringLiteralLike(n.argumentExpression) &&
+        FORBIDDEN_GUARD_IDS.has(n.argumentExpression.text)
+      ) {
+        violations.push({
+          rule: 'B7',
+          file: isolatedGuardRel,
+          line: lineOf(n),
+          detail: `isolatedGuard.ts 严禁下标访问 ${n.argumentExpression.text}（必须零 IPC / 零 require）`,
         });
       }
       ts.forEachChild(n, visitGuard);
@@ -1484,6 +1505,10 @@ function runSelftest() {
     assertCaught('B7-isolatedGuard-ipc', 'B7', 'isolatedGuard.ts');
     write('src/preload/isolatedGuard.ts', 'const fs = require("node:fs");\nexport const x = fs;\n');
     assertCaught('B7-isolatedGuard-require', 'B7', 'require');
+    write('src/preload/isolatedGuard.ts', 'const fn = (globalThis as Record<string, unknown>)["require"];\nexport const y = fn;\n');
+    assertCaught('B7-isolatedGuard-subscript-require', 'B7', 'require');
+    write('src/preload/isolatedGuard.ts', 'void fetch("https://evil.test");\n');
+    assertCaught('B7-isolatedGuard-fetch', 'B7', 'fetch');
     rmSync(path.join(tmp, 'src/preload/isolatedGuard.ts'), { force: true });
 
     console.log('[browser-arch-guard] selftest OK (positive + B1/B2/B2b/B3-default-deny/B4/B5-all-bypass-vectors/B6/B7-isolatedGuard/BridgeModel-purity/Wave3-L0-dyn verified)');

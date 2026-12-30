@@ -1059,6 +1059,7 @@ export class BrowserService {
         ]),
       ),
       ...[...this.pages.values()].map((ref) => this.closeIsolatedContexts(ref)),
+      this.isolatedTracker.retryFailedCloses(),
     ]).then(() => this.closeQuietly(browser, "stop"));
     for (const [sid, ref] of this.pages) {
       for (const ps of ref.allPageSessions()) {
@@ -1756,10 +1757,7 @@ export class BrowserService {
     const isoMeta = ref.isolatedContextOfPage?.get(page);
     if (isoMeta) {
       ref.isolatedContextOfPage?.delete(page);
-      if (isoMeta.ephemeral && isoMeta.context.pages().filter((p) => !p.isClosed()).length === 0) {
-        ref.isolatedContexts?.delete(isoMeta.key);
-        void isoMeta.context.close().catch(() => undefined);
-      }
+      void this.isolatedTracker.closeContextAndRelease(ref, isoMeta);
     }
     ref.appPageOff?.get(page)?.();
     const rec = this.ledger.recordOf(page);

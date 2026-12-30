@@ -32,14 +32,18 @@ import {
 } from './webEvidenceProjection';
 import { OFF, type WebGroup, type WebTab } from './webBrowserTypes';
 import {
+  armIsolatedSubtargetClipboardGuard,
   buildAgentNewTabResult,
   buildTabIsolationFields,
   isTabEligibleForAgentStorage,
+  isTabIsolated,
   isTabReadStillClean,
   isTabTainted,
+  isTabWebContentsLive,
   noteDialogSignalIfClean,
   resolveIsolatedPartitionSpec,
   secretContextIdOfTab,
+  shouldCacheExecContextForSession,
 } from './webSecretTaintGuard';
 import { isPopupReady } from './popupWindowSecurity';
 import { ensureOffscreenTabView } from './webViewMount';
@@ -360,7 +364,7 @@ export class WebAgentBridgeHost {
       const subs = this.agentCdpSubs.get(wcId);
       if (subs) for (const cb of subs) cb(method, params);
     }
-    if (wcId !== undefined && (!sessionId || this.oopifs.hasSession(wcId, sessionId))) {
+    if (shouldCacheExecContextForSession(tab, wcId, sessionId, (id, sid) => this.oopifs.hasSession(id, sid))) {
       this.execCtxCache.onDebuggerMessage(wcId, method, params, sessionId);
     }
     if (method === 'Page.javascriptDialogOpening') {
@@ -406,11 +410,21 @@ export class WebAgentBridgeHost {
       return;
     }
     if (method === 'Target.attachedToTarget') {
-      void onAttachedToTarget(tab, params);
-      if (wcId !== undefined) {
-        const oopif = this.oopifs.onAttached(wcId, params);
-        if (oopif) this.emitOopif(wcId, { kind: 'attached', target: oopif });
-      }
+      const reg = this.env.getSecretRegistry?.();
+      // 严禁在 onAttachedToTarget 完成剪贴板守卫安装、域启用与 Runtime.runIfWaitingForDebugger 之前
+      // 提前向 Playwright 暴露 OOPIF target：否则 Playwright 会在同 tick 并发发送 Runtime.runIfWaitingForDebugger
+      // 触发 Chromium OOPIF 导航永久冻结，且会竞态绕过未完成的剪贴板守卫或 skipResume fail-closed。
+      void onAttachedToTarget(tab, params, {
+        beforeIframeResume: isTabIsolated(tab)
+          ? (sid) => armIsolatedSubtargetClipboardGuard(tab, tab.dbg, sid, reg)
+          : undefined,
+        isTainted: () => isTabTainted(tab, reg),
+        onResumed: () => {
+          if (!isTabWebContentsLive(tab, wcId)) return;
+          const oopif = this.oopifs.onAttached(wcId, params);
+          if (oopif) this.emitOopif(wcId, { kind: 'attached', target: oopif });
+        },
+      });
       return;
     }
     if (method === 'Target.detachedFromTarget') {

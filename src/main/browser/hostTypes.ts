@@ -179,12 +179,15 @@ export async function agentNewTabWithCleanup(
     abandoned = true;
     throw err;
   });
-  void pending.then((created) => {
-    if (abandoned && created)
-      void Promise.resolve(host.agentCloseTab(sessionId, created.tabId)).catch(
-        () => false,
-      );
-  });
+  void pending.then(
+    (created) => {
+      if (abandoned && created)
+        void Promise.resolve(host.agentCloseTab(sessionId, created.tabId)).catch(
+          () => false,
+        );
+    },
+    () => undefined,
+  );
   return raced;
 }
 

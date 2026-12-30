@@ -1602,3 +1602,31 @@ export async function writePrivateSecretFileAtomic(
   }
   await chmod(filePath, 0o600).catch(() => undefined);
 }
+
+/**
+ * 私有密文存储防 symlink TOCTOU 只读打开原语（Wave 4 Step 4.1，统一收口于 artifactBroker 守 B5）：
+ * 使用 `O_RDONLY | O_NOFOLLOW` + `fstat` 核验普通文件后读取正文，消除 `lstat -> readFile` 替换窗口。
+ */
+export async function readPrivateSecretFileSafe(
+  filePath: string,
+): Promise<{ status: "missing" } | { status: "rejected" } | { status: "ok"; content: string }> {
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+  let fh: Awaited<ReturnType<typeof open>>;
+  try {
+    fh = await open(filePath, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { status: "missing" };
+    return { status: "rejected" };
+  }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) return { status: "rejected" };
+    const content = await fh.readFile({ encoding: "utf8" });
+    return { status: "ok", content };
+  } catch {
+    return { status: "rejected" };
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+}

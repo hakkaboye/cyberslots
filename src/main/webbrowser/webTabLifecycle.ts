@@ -351,7 +351,13 @@ function unmountTabImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): void 
   const mainHost = !g.popped && mainWin && !mainWin.isDestroyed() ? mainWin : null;
   const host = popupHost ?? mainHost;
   const hostReady = popupHost ? isPopupReady(popupHost) : Boolean(mainHost);
-  if ((tab.keepAlive || tab.owner === 'agent') && host && hostReady && !view.webContents.isDestroyed()) {
+  if (
+    !isTabTainted(tab, h.secretRegistry) &&
+    (tab.keepAlive || tab.owner === 'agent') &&
+    host &&
+    hostReady &&
+    !view.webContents.isDestroyed()
+  ) {
     detachExceptHost(host, mainWin, g.popup, view);
     try {
       ensureChildViewAttached(host, view);

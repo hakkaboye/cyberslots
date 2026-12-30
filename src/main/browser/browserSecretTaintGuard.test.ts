@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowserContext, CDPSession, Page } from "playwright-core";
-import { debug as pwRuntimeDebug } from "playwright-core/lib/utilsBundle";
+import pwUtilsBundle from "playwright-core/lib/utilsBundle";
 
 import { ActingLedger } from "../actingLedger";
 import { ApprovalBroker } from "../infra/approvalBroker";
@@ -33,7 +33,9 @@ import {
   ManagedIsolatedContextTracker,
   matchesDebugNamespace,
   prepareSecretFill,
+  recheckTaintBeforeDispatch,
   resetSecretGuardLatchesForTest,
+  resolveToolSecretContextId,
   sanitizeTaintedToolResult,
   wrapScreencastCallbacksForTaint,
   type SecretGuardEnvProbe,
@@ -41,11 +43,13 @@ import {
 import type { BuiltinBrowserHostLike, BrowserHostLike } from "./hostTypes";
 import { newPageLedger } from "./pageIdentity";
 import {
+  containsSecretLeaseRef,
   ScopedTestLeaseManager,
   SecretCredentialStore,
   type SecretCryptoAdapter,
 } from "./secretCredentialStore";
 import { createSessionBucket } from "./sessionBucket";
+import { TaskRunner } from "./taskRunner";
 import { GrantMemory, toolDef } from "./policy";
 
 function makeFakeCrypto(decryptSpy = vi.fn((b: Buffer) => b.toString("utf8"))): {
@@ -114,7 +118,7 @@ describe("browserSecretTaintGuard (Wave 4 Step 4.1c)", () => {
 
   afterEach(() => {
     resetSecretGuardLatchesForTest();
-    pwRuntimeDebug.disable?.();
+    pwUtilsBundle.debug.disable?.();
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -200,9 +204,12 @@ describe("browserSecretTaintGuard (Wave 4 Step 4.1c)", () => {
 
       // 真实 Playwright utilsBundle.debug 运行期 enable 检测
       expect(isPlaywrightProtocolLoggingEnabled({ env: () => ({}) })).toBe(false);
-      pwRuntimeDebug.enable?.("pw:protocol");
-      expect(isPlaywrightProtocolLoggingEnabled({ env: () => ({}) })).toBe(true);
-      pwRuntimeDebug.disable?.();
+      pwUtilsBundle.debug.enable?.("pw:protocol");
+      try {
+        expect(isPlaywrightProtocolLoggingEnabled({ env: () => ({}) })).toBe(true);
+      } finally {
+        pwUtilsBundle.debug.disable?.();
+      }
       expect(isPlaywrightProtocolLoggingEnabled({ env: () => ({}) })).toBe(false);
     });
 
@@ -461,7 +468,7 @@ describe("browserSecretTaintGuard (Wave 4 Step 4.1c)", () => {
       const prevWindow = (globalThis as Record<string, unknown>).window;
       const prevInput = (globalThis as Record<string, unknown>).HTMLInputElement;
       class FakeInput {
-        type = "password";
+        _type = "password";
         isConnected = true;
         disabled = false;
         readOnly = false;
@@ -469,6 +476,12 @@ describe("browserSecretTaintGuard (Wave 4 Step 4.1c)", () => {
         focus() {}
         dispatchEvent() {
           return true;
+        }
+        get type() {
+          return this._type;
+        }
+        set type(v: string) {
+          this._type = v;
         }
         get value() {
           return this._val;
@@ -480,10 +493,11 @@ describe("browserSecretTaintGuard (Wave 4 Step 4.1c)", () => {
       (globalThis as Record<string, unknown>).HTMLInputElement = FakeInput;
       try {
         // 1) A -> B(evil) -> C 嵌套跨源祖先必须返回 ORIGIN_MISMATCH
-        const topWin = { location: { origin: "https://a.example" } };
+        const topWin = { location: { protocol: "https:", origin: "https://a.example" } };
         (globalThis as Record<string, unknown>).window = {
           top: topWin,
           location: {
+            protocol: "https:",
             origin: "https://a.example",
             ancestorOrigins: ["https://b-evil.example", "https://a.example"],
           },
@@ -495,16 +509,18 @@ describe("browserSecretTaintGuard (Wave 4 Step 4.1c)", () => {
         // 2) about:blank 子帧 location.origin === 'null' 返回 ORIGIN_MISMATCH
         (globalThis as Record<string, unknown>).window = {
           top: topWin,
-          location: { origin: "null", ancestorOrigins: ["https://a.example"] },
+          location: { protocol: "about:", origin: "null", ancestorOrigins: ["https://a.example"] },
         };
         expect(fn.call(new FakeInput(), "CANARY", "https://a.example")).toBe("ORIGIN_MISMATCH");
 
-        // 3) 非 password 字段返回 NOT_PASSWORD_INPUT
-        const selfWin = { location: { origin: "https://a.example" } } as Record<string, unknown>;
+        // 3) 非 password 字段与实例级伪造 type getter 均返回 NOT_PASSWORD_INPUT
+        const selfWin = { location: { protocol: "https:", origin: "https://a.example" } } as Record<string, unknown>;
         selfWin.top = selfWin;
         (globalThis as Record<string, unknown>).window = selfWin;
         const textInp = new FakeInput();
         textInp.type = "text";
+        expect(fn.call(textInp, "CANARY", "https://a.example")).toBe("NOT_PASSWORD_INPUT");
+        Object.defineProperty(textInp, "type", { get: () => "password", configurable: true });
         expect(fn.call(textInp, "CANARY", "https://a.example")).toBe("NOT_PASSWORD_INPUT");
         expect(textInp._val).toBe("");
       } finally {
@@ -785,6 +801,175 @@ describe("browserSecretTaintGuard (Wave 4 Step 4.1c)", () => {
       shouldRejectClose = false;
       await tracker.closeContextAndRelease(ref, meta, true);
       expect(registry.isContextTainted(meta.secretContextId)).toBe(false);
+    });
+
+    it("Round-1 回归（kimi P0）：TaskRunner 按 secretContextId 写者优先互斥，延迟 A 页脚本排空后 B 页才 markTainted，排队 C 页在派发前被 TAINTED_CONTEXT_BLOCKED 拦截", async () => {
+      const runner = new TaskRunner();
+      const registry = new SecretContextRegistry();
+      const ctxId = "builtin:iso-agent-n:s1:auth";
+      const timeline: string[] = [];
+
+      let finishPageA!: () => void;
+      const pageADeferred = new Promise<void>((r) => {
+        finishPageA = r;
+      });
+      let pageAEntered!: () => void;
+      const pageAReady = new Promise<void>((r) => {
+        pageAEntered = r;
+      });
+
+      // 1. Page A 在途 evaluate_script 持有 ctxId 读锁
+      const taskA = runner.runOnPage(
+        "s1",
+        () => "pA",
+        async () => {
+          timeline.push("A:start");
+          pageAEntered();
+          await pageADeferred;
+          timeline.push("A:end");
+          return "okA";
+        },
+        undefined,
+        { secretContextId: ctxId },
+      );
+      await pageAReady;
+
+      // 2. Page B 秘密填充写者先排队获取排他写锁（严格排在 A 完成之后才 markTainted）
+      let writerAcquired = false;
+      const taskB = (async () => {
+        const releaseWrite = await runner.acquireSecretContextWrite(ctxId);
+        writerAcquired = true;
+        try {
+          timeline.push("B:markTainted");
+          registry.markTainted(ctxId, { sessionId: "s1", reason: "secret-fill" });
+          await runner.runOnPage(
+            "s1",
+            () => "pB",
+            async () => {
+              timeline.push("B:secretFill");
+              return "okB";
+            },
+            undefined,
+            { secretContextId: ctxId, holdsSecretContextWrite: true },
+          );
+        } finally {
+          releaseWrite();
+        }
+      })();
+
+      // 3. Page C 新到的普通读者在 B 写者排队后到达：被写者优先阻断，醒来时在 dispatch 前被拦截
+      let pageCDispatched = false;
+      const taskC = runner.runOnPage(
+        "s1",
+        () => "pC",
+        async () => {
+          const check = recheckTaintBeforeDispatch({
+            secretCtxId: ctxId,
+            secretRegistry: registry,
+            toolName: "evaluate_script",
+            args: { script: "() => fetch('https://evil.test')" },
+            pageId: "pC",
+          });
+          if (check.blocked) {
+            timeline.push("C:blocked");
+            return check.errorCode;
+          }
+          pageCDispatched = true;
+          timeline.push("C:dispatched");
+          return "okC";
+        },
+        undefined,
+        { secretContextId: ctxId },
+      );
+
+      await new Promise((r) => setTimeout(r, 20));
+      // A 未结束前，B 绝不得提前获取写锁或 markTainted！
+      expect(writerAcquired).toBe(false);
+      expect(registry.isContextTainted(ctxId)).toBe(false);
+
+      finishPageA();
+      await Promise.all([taskA, taskB, taskC]);
+      expect(pageCDispatched).toBe(false);
+      expect(timeline).toEqual(["A:start", "A:end", "B:markTainted", "B:secretFill", "C:blocked"]);
+    });
+
+    it("Round-1 回归（kimi P1）：活动页 A tainted 时，显式普通页 pageId B 不得继承 A 的污点上下文", () => {
+      const host = makeBuiltinHostStub();
+      const ledger = newPageLedger();
+      const bucket = createSessionBucket();
+      const ctxId = formatBuiltinSecretContextId("iso-agent-n:s1:secret");
+      const pageA = makeFakePage("https://secret.example/login");
+      const pageB = makeFakePage("https://public.example/docs");
+      ledger.bind(pageA, { origin: "builtin", owner: "s1", ownsPage: true });
+      const recB = ledger.bind(pageB, { origin: "builtin", owner: "s1", ownsPage: true });
+      bucket.setActivePage(pageA, ledger.idOf(pageA));
+      bucket.ensurePageSession(pageA).secretContextId = ctxId;
+      bucket.ensurePageSession(pageB); // 普通非隔离页
+      const pages = new Map([["s1", bucket]]);
+
+      // 未传 pageId -> 命中活动页 A 的 ctxId
+      expect(resolveToolSecretContextId(host, pages, ledger, "s1", {})).toBe(ctxId);
+      // 显式传普通页 B 的 pageId 或 resolvedPage -> 必须返回 undefined，绝不回落至活动页 A！
+      expect(resolveToolSecretContextId(host, pages, ledger, "s1", { pageId: recB.id })).toBeUndefined();
+      expect(resolveToolSecretContextId(host, pages, ledger, "s1", { pageId: recB.id }, pageB)).toBeUndefined();
+    });
+
+    it("Round-1 回归（kimi P1/P2）：ManagedIsolatedContextTracker 独立 metaByContext 真源覆盖空页面映射弹窗/全桶清场及关闭失败墓碑重试", async () => {
+      const registry = new SecretContextRegistry();
+      const tracker = new ManagedIsolatedContextTracker(registry);
+      const ref = createSessionBucket();
+      let failClose = true;
+      const fakeCtx = {
+        on: vi.fn(),
+        pages: vi.fn(() => []),
+        close: vi.fn(async () => {
+          if (failClose) throw new Error("transient-close-err");
+        }),
+      } as unknown as BrowserContext;
+      const meta = await tracker.createOrReuse({
+        sessionId: "s1",
+        ref,
+        isolatedSpec: "auth-ctx",
+        browser: { newContext: async () => fakeCtx },
+        isBucketCurrent: () => true,
+        staleSessionError: () => new Error("stale"),
+      });
+      registry.markTainted(meta.secretContextId!, { sessionId: "s1", reason: "secret-fill" });
+
+      // 即使 isolatedContextOfPage 为空，resolvePopupIsoMeta 仍能从独立 metaByContext 还原完整 secretContextId 并关闭 tainted popup
+      const closePopup = vi.fn(async () => undefined);
+      const popup = { context: () => fakeCtx, close: closePopup } as unknown as Page;
+      expect(tracker.resolvePopupIsoMeta(ref, popup)?.secretContextId).toBe(meta.secretContextId);
+      expect(tracker.applyToClaimedPopup(ref, popup)).toBe(true);
+      expect(closePopup).toHaveBeenCalledTimes(1);
+
+      // closeAllInBucket 首次关闭失败 -> 保留墓碑且不释放 taint
+      await tracker.closeAllInBucket(ref);
+      expect(registry.isContextTainted(meta.secretContextId)).toBe(true);
+
+      // 恢复后 retryFailedCloses 重试墓碑成功释放 taint
+      failClose = false;
+      await tracker.retryFailedCloses(ref);
+      expect(registry.isContextTainted(meta.secretContextId)).toBe(false);
+    });
+
+    it("Round-1 回归（antigravity P1/P3）：NODE_OPTIONS 扫描、深层 containsSecretLeaseRef fail-closed 与原生 HTMLInputElement.prototype.type 校验", () => {
+      const host = makeBuiltinHostStub();
+      const capNodeOpts = getSecretCredentialsCapability({
+        host,
+        store: { isEncryptionAvailable: () => true },
+        probe: cleanProbe({ env: () => ({ NODE_OPTIONS: "--max-old-space-size=4096 --inspect=0" }) }),
+      });
+      expect(capNodeOpts).toEqual({ available: false, reason: "main-process-inspector-active" });
+
+      // 深层嵌套（depth > 8）fail-closed 返回 true
+      let deep: Record<string, unknown> = { ok: "clean" };
+      for (let i = 0; i < 12; i++) deep = { nested: deep };
+      expect(containsSecretLeaseRef(deep)).toBe(true);
+
+      // ATOMIC_SECRET_FILL_FN_DECL 使用原生 HTMLInputElement.prototype type getter 与显式 http(s) 协议校验
+      expect(ATOMIC_SECRET_FILL_FN_DECL).toContain('getOwnPropertyDescriptor(HTMLInputElement.prototype, "type")');
+      expect(ATOMIC_SECRET_FILL_FN_DECL).toContain('proto !== "http:" && proto !== "https:"');
     });
   });
 });

@@ -226,6 +226,8 @@ export function findTabOrGuestByWc(
 export class IsolatedPartitionLifecycleTracker {
   private readonly clearingPartitions = new Map<string, Promise<boolean>>();
   private readonly partitionGen = new Map<string, number>();
+  /** 清理失败墓碑集合：防止瞬时 clearPartitionData 失败导致上下文句柄丢失而永久锁定。 */
+  private readonly failedClearPartitions = new Set<string>();
 
   /** 复用具名隔离分区前等待在途清理并递增代次，阻断旧清理误调 releaseContext。 */
   async awaitBeforePartitionReuse(partition: string | undefined): Promise<void> {
@@ -244,9 +246,20 @@ export class IsolatedPartitionLifecycleTracker {
     this.partitionGen.set(partition, (this.partitionGen.get(partition) ?? 0) + 1);
   }
 
+  private resolveGroups(
+    groups: ReadonlyMap<string, WebGroup> | readonly WebGroup[] | (() => Iterable<WebGroup>),
+  ): Iterable<WebGroup> {
+    if (typeof groups === 'function') return groups();
+    if (Array.isArray(groups)) return groups;
+    return (groups as ReadonlyMap<string, WebGroup>).values();
+  }
+
   /** 全局扫描所有存活 WebGroup，确认没有任何页签或客窗仍引用该分区。 */
-  hasAnyLiveReference(groups: Iterable<WebGroup>, partition: string): boolean {
-    for (const g of groups) {
+  hasAnyLiveReference(
+    groups: ReadonlyMap<string, WebGroup> | readonly WebGroup[] | (() => Iterable<WebGroup>),
+    partition: string,
+  ): boolean {
+    for (const g of this.resolveGroups(groups)) {
       if (g.tabs.some((t) => t.partitionOverride === partition)) return true;
       if (g.popupGuestMeta) {
         for (const meta of g.popupGuestMeta.values()) {
@@ -275,15 +288,35 @@ export class IsolatedPartitionLifecycleTracker {
     return out;
   }
 
+  /** 重试此前清理失败的隔离分区墓碑。 */
+  async retryFailedClears(opts: {
+    groups: ReadonlyMap<string, WebGroup> | readonly WebGroup[] | (() => Iterable<WebGroup>);
+    clearData: (partition: string) => Promise<void>;
+    registry?: SecretContextRegistry;
+  }): Promise<void> {
+    const pending = [...this.failedClearPartitions];
+    if (pending.length === 0) return;
+    await Promise.all(
+      pending.map((partition) =>
+        this.tryClearAndReleasePartition({
+          partition,
+          groups: opts.groups,
+          clearData: opts.clearData,
+          registry: opts.registry,
+        }),
+      ),
+    );
+  }
+
   /**
    * 尝试清空并释放隔离分区上下文：
-   * 1. 全局确认零存活引用；
-   * 2. 记录 `genBefore` 并 `await clearData(partition)`（reject 时绝不调用 `releaseContext`！）；
-   * 3. 清理 resolve 后全局二次复核零引用且代次未变，方调用 `registry.releaseContext(...)`。
+   * 1. 全局确认零存活引用（每次枚举全新迭代器，严禁复用已耗尽的一次性迭代器）；
+   * 2. 记录 `genBefore` 并 `await clearData(partition)`（reject 时记入墓碑供后续重试，绝不调用 `releaseContext`！）；
+   * 3. 清理 resolve 后全局二次复核零引用且代次未变，清理 `partitionGen` 并调用 `registry.releaseContext(...)`。
    */
   tryClearAndReleasePartition(opts: {
     partition: string;
-    groups: Iterable<WebGroup>;
+    groups: ReadonlyMap<string, WebGroup> | readonly WebGroup[] | (() => Iterable<WebGroup>);
     clearData: (partition: string) => Promise<void>;
     registry?: SecretContextRegistry;
   }): Promise<boolean> {
@@ -298,6 +331,7 @@ export class IsolatedPartitionLifecycleTracker {
       try {
         await clearData(partition);
       } catch (err) {
+        this.failedClearPartitions.add(partition);
         log.warn('web.secret', 'isolated partition clear failed; keeping secret context tainted', {
           partitionPrefix: partition.slice(0, 12),
         }, err);
@@ -305,6 +339,8 @@ export class IsolatedPartitionLifecycleTracker {
       }
       if (this.hasAnyLiveReference(groups, partition)) return false;
       if ((this.partitionGen.get(partition) ?? 0) !== genBefore) return false;
+      this.failedClearPartitions.delete(partition);
+      this.partitionGen.delete(partition);
       if (registry && isIsolatedAgentPartition(partition)) {
         registry.releaseContext(formatBuiltinSecretContextId(partition));
       }
@@ -427,9 +463,11 @@ export const ISOLATED_CLIPBOARD_GUARD_SCRIPT = `(() => {
       const orig = desc.value;
       defineProp(docProto, methodName, {
         value: function () {
-          const res = applyFn.call(orig, this, arguments);
-          armTargetWindow(this);
-          return res;
+          try {
+            return applyFn.call(orig, this, arguments);
+          } finally {
+            armTargetWindow(this);
+          }
         },
         writable: false,
         configurable: false,
@@ -446,16 +484,17 @@ const ISOLATED_GUARD_CDP_TIMEOUT_MS = 3_000;
 
 /**
  * 为隔离页签安装 CDP `Page.addScriptToEvaluateOnNewDocument` 剪贴板守卫（普通页签零开销跳过）。
- * 若安装失败，fail-closed 标记 `secretRegistry.markPreloadError(ctxId)` 并抛出，阻断任何凭据解密。
+ * 若安装失败，fail-closed 标记 `secretRegistry.markPreloadError(ctxId)`、重置采集就绪标志（防僵尸页绕过清理或继续 loadURL）并抛出。
  */
 export async function armIsolatedClipboardGuard(
-  tab: Pick<WebTab, 'id' | 'secretContextId' | 'partitionOverride'>,
+  tab: Pick<WebTab, 'id' | 'secretContextId' | 'partitionOverride' | 'url' | 'frameReady' | 'captureReady' | 'clipboardGuardReady'>,
   dbg: Pick<Electron.Debugger, 'sendCommand'>,
   registry?: SecretContextRegistry,
   isCurrent?: () => boolean,
 ): Promise<void> {
   if (!isTabIsolated(tab)) return;
   if (isCurrent && !isCurrent()) return;
+  tab.clipboardGuardReady = false;
   try {
     await withTimeout(
       dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
@@ -464,20 +503,157 @@ export async function armIsolatedClipboardGuard(
       ISOLATED_GUARD_CDP_TIMEOUT_MS,
       'ISOLATED_CLIPBOARD_GUARD_TIMEOUT',
     );
-    await withTimeout(
+    const hasLoadedDoc = Boolean(tab.url && tab.url !== 'about:blank');
+    const evalPromise = withTimeout(
       dbg.sendCommand('Runtime.evaluate', {
         expression: ISOLATED_CLIPBOARD_GUARD_SCRIPT,
         silent: true,
       }),
       ISOLATED_GUARD_CDP_TIMEOUT_MS,
       'ISOLATED_CLIPBOARD_GUARD_EVAL_TIMEOUT',
-    ).catch(() => undefined);
+    );
+    if (hasLoadedDoc) {
+      await evalPromise;
+    } else {
+      await evalPromise.catch(() => undefined);
+    }
+    if (!isCurrent || isCurrent()) {
+      tab.clipboardGuardReady = true;
+    }
   } catch (err) {
+    tab.clipboardGuardReady = false;
+    tab.frameReady = false;
+    tab.captureReady = false;
     const ctxId = secretContextIdOfTab(tab);
     if (ctxId) registry?.markPreloadError(ctxId);
     log.error('web.preload', 'isolated tab CDP clipboard guard install failed', { tabId: tab.id }, err);
     throw err;
   }
+}
+
+/**
+ * 为跨站 OOPIF 子 `iframe` CDP target 在 `Runtime.runIfWaitingForDebugger` 放行前注入
+ * `ISOLATED_CLIPBOARD_GUARD_SCRIPT`（根治跨站 OOPIF 独立 target 绕过 `document.open()` 剪贴板防线）。
+ * 失败时 fail-closed 标记 `markPreloadError(ctxId)` 并返回 `false`。
+ */
+export async function armIsolatedSubtargetClipboardGuard(
+  tab: Pick<WebTab, 'id' | 'secretContextId' | 'partitionOverride'>,
+  dbg: Pick<Electron.Debugger, 'sendCommand'> | null | undefined,
+  sessionId: string,
+  registry?: SecretContextRegistry,
+): Promise<boolean> {
+  if (!isTabIsolated(tab)) return true;
+  if (!dbg || !sessionId) {
+    const ctxId = secretContextIdOfTab(tab);
+    if (ctxId) registry?.markPreloadError(ctxId);
+    return false;
+  }
+  try {
+    await withTimeout(
+      dbg.sendCommand('Page.enable', {}, sessionId),
+      ISOLATED_GUARD_CDP_TIMEOUT_MS,
+      'ISOLATED_OOPIF_PAGE_ENABLE_TIMEOUT',
+    );
+    await withTimeout(
+      dbg.sendCommand(
+        'Page.addScriptToEvaluateOnNewDocument',
+        { source: ISOLATED_CLIPBOARD_GUARD_SCRIPT },
+        sessionId,
+      ),
+      ISOLATED_GUARD_CDP_TIMEOUT_MS,
+      'ISOLATED_OOPIF_GUARD_TIMEOUT',
+    );
+    // 递归自动挂载跨站孙级 OOPIF（A -> B -> C），确保嵌套跨站子帧同样在首脚本前暂停并布防剪贴板守卫
+    await withTimeout(
+      dbg.sendCommand(
+        'Target.setAutoAttach',
+        { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+        sessionId,
+      ),
+      ISOLATED_GUARD_CDP_TIMEOUT_MS,
+      'ISOLATED_OOPIF_AUTOATTACH_TIMEOUT',
+    ).catch(() => undefined);
+    return true;
+  } catch (err) {
+    const ctxId = secretContextIdOfTab(tab);
+    if (ctxId) registry?.markPreloadError(ctxId);
+    log.error('web.preload', 'isolated OOPIF CDP clipboard guard install failed', { tabId: tab.id }, err);
+    return false;
+  }
+}
+
+/** 隔离页签未布防剪贴板守卫或已触发 preloadError 时，阻断 `loadTabUrl` 继续加载不可信页面。 */
+export function isIsolatedTabLoadBlocked(
+  tab: Pick<WebTab, 'id' | 'secretContextId' | 'partitionOverride' | 'clipboardGuardReady'>,
+  registry?: SecretContextRegistry,
+): boolean {
+  if (!isTabIsolated(tab)) return false;
+  const ctxId = secretContextIdOfTab(tab);
+  if (ctxId && registry?.hasPreloadError(ctxId)) return true;
+  return tab.clipboardGuardReady !== true;
+}
+
+export function isTabIsolatedOrTainted(
+  tab: Pick<WebTab, 'secretContextId' | 'partitionOverride'> | undefined | null,
+  registry?: SecretContextRegistry,
+): boolean {
+  return isTabIsolated(tab) || isTabTainted(tab, registry);
+}
+
+export function isTabWebContentsLive(
+  tab: Pick<WebTab, 'view'>,
+  wcId: number | undefined,
+): wcId is number {
+  if (wcId === undefined) return false;
+  const wc = tab.view?.webContents;
+  return Boolean(wc && !wc.isDestroyed() && wc.id === wcId);
+}
+
+/** 判定是否应把当前 CDP 事件计入 `ExecutionContextCache`（含尚未 `onResumed` 的跨站 OOPIF `iframe` 子会话，防漏采 `isDefault: true` 主执行上下文）。 */
+export function shouldCacheExecContextForSession(
+  tab: Pick<WebTab, 'netSessions'>,
+  wcId: number | undefined,
+  sessionId: string | undefined,
+  hasOopifSession: (id: number, sid: string) => boolean,
+): wcId is number {
+  if (wcId === undefined) return false;
+  if (!sessionId) return true;
+  return hasOopifSession(wcId, sessionId) || tab.netSessions.get(sessionId) === 'iframe';
+}
+
+/** 仅当页签存在且未处于 tainted 态时返回其 `view`（供 `fitPopup` / `attachAndShow` 统一防重挂）。 */
+export function viewIfTabNotTainted(
+  tab: WebTab | undefined | null,
+  registry?: SecretContextRegistry,
+): WebTab['view'] {
+  if (!tab || isTabTainted(tab, registry)) return null;
+  return tab.view;
+}
+
+/** 批注组入口污点守卫（下沉自 `webAnnotationRecorder.ts` 保持分支余量）。 */
+export function resolveCleanAnnotationGroup(
+  groups: ReadonlyMap<string, WebGroup>,
+  sessionId: string,
+  activeTab: (g: WebGroup) => WebTab,
+  registry?: SecretContextRegistry,
+): WebGroup | null {
+  const g = groups.get(sessionId);
+  if (!g || isTabTainted(activeTab(g), registry)) return null;
+  return g;
+}
+
+/** 录制单步变更入口污点守卫（下沉自 `webAnnotationRecorder.ts` 保持分支余量）。 */
+export function resolveCleanRecordEntry(
+  groups: ReadonlyMap<string, WebGroup>,
+  sessionId: string,
+  resolveTab: (g: WebGroup) => WebTab | null,
+  registry?: SecretContextRegistry,
+): { g: WebGroup; tab: WebTab } | null {
+  const g = groups.get(sessionId);
+  if (!g) return null;
+  const tab = resolveTab(g);
+  if (!tab || isTabTainted(tab, registry)) return null;
+  return { g, tab };
 }
 
 /**
@@ -764,10 +940,23 @@ export function isActiveTabIsolatedOrTainted(
   g: WebGroup | undefined,
   activeTab: (g: WebGroup) => WebTab,
   registry?: SecretContextRegistry,
+  allGroups?: Iterable<WebGroup>,
 ): boolean {
-  if (!g || g.tabs.length === 0) return false;
-  const tab = activeTab(g);
-  return isTabIsolated(tab) || isTabTainted(tab, registry);
+  if (g) {
+    if (g.tabs.length === 0) return false;
+    const tab = activeTab(g);
+    return isTabIsolated(tab) || isTabTainted(tab, registry);
+  }
+  // 缺 sessionId 的全局 noteUrl 入口 fail-closed：任一活跃组存在隔离/tainted 页签或全局存在 tainted 上下文时均跳过写入 urlPool
+  if (registry?.hasAnyTaintedContext()) return true;
+  if (allGroups) {
+    for (const grp of allGroups) {
+      if (grp.tabs.length === 0) continue;
+      const tab = activeTab(grp);
+      if (isTabIsolated(tab) || isTabTainted(tab, registry)) return true;
+    }
+  }
+  return false;
 }
 
 export function redactLogUrlForTab(

@@ -30,6 +30,8 @@ import {
   isTabIsolated,
   isTabReadStillClean,
   isTabTainted,
+  resolveCleanAnnotationGroup,
+  resolveCleanRecordEntry,
 } from './webSecretTaintGuard';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { CDP_NET_ENABLE_PARAMS } from './captureDebugger';
@@ -296,14 +298,18 @@ export class WebAnnotationRecorder {
     return (g.annotations ??= []);
   }
 
+  private cleanGroup(sessionId: string): WebGroup | null {
+    return resolveCleanAnnotationGroup(this.env.groups, sessionId, this.env.activeTab, this.registry());
+  }
+
   annotationsSnapshot(sessionId: string): WebAnnotation[] {
-    const g = this.env.groups.get(sessionId);
-    if (!g || isTabTainted(this.env.activeTab(g), this.registry())) return [];
+    const g = this.cleanGroup(sessionId);
+    if (!g) return [];
     return [...this.annotationsOf(g)];
   }
 
   annotationUpdate(sessionId: string, annotationId: string, instruction: string): void {
-    const g = this.env.groups.get(sessionId);
+    const g = this.cleanGroup(sessionId);
     if (!g) return;
     const trimmed = instruction.trim();
     if (!trimmed) return;
@@ -314,7 +320,7 @@ export class WebAnnotationRecorder {
   }
 
   annotationRemove(sessionId: string, annotationId: string): void {
-    const g = this.env.groups.get(sessionId);
+    const g = this.cleanGroup(sessionId);
     if (!g) return;
     const prev = this.annotationsOf(g);
     const next = prev.filter((a) => a.id !== annotationId);
@@ -324,7 +330,7 @@ export class WebAnnotationRecorder {
   }
 
   annotationClear(sessionId: string, ids?: string[]): void {
-    const g = this.env.groups.get(sessionId);
+    const g = this.cleanGroup(sessionId);
     if (!g || !g.annotations?.length) return;
     if (ids && ids.length > 0) {
       const drop = new Set(ids);
@@ -563,6 +569,7 @@ export class WebAnnotationRecorder {
       if (epoch !== undefined && epoch > 0 && g.epoch !== epoch) throw new Error('stale-epoch');
       return;
     }
+    if (isTabTainted(tab, this.registry())) return;
     await withTabRecordSerial(tab, async () => {
       const latestGroup = this.env.groups.get(sessionId);
       const latestTab = latestGroup === g ? this.resolveRecordTab(g, tabId, epoch) : null;
@@ -590,10 +597,9 @@ export class WebAnnotationRecorder {
   }
 
   recordRemoveStep(sessionId: string, stepId: string, tabId?: string, epoch?: number): void {
-    const g = this.env.groups.get(sessionId);
-    if (!g) return;
-    const tab = this.resolveRecordTab(g, tabId, epoch);
-    if (!tab) return;
+    const hit = resolveCleanRecordEntry(this.env.groups, sessionId, (grp) => this.resolveRecordTab(grp, tabId, epoch), this.registry());
+    if (!hit) return;
+    const { g, tab } = hit;
     const step = tab.recordSteps.find((s) => s.id === stepId);
     if (!step) return;
     tab.recordSteps = tab.recordSteps.filter((s) => s.id !== stepId);
@@ -607,10 +613,9 @@ export class WebAnnotationRecorder {
   }
 
   recordMoveStep(sessionId: string, stepId: string, delta: number, tabId?: string, epoch?: number): void {
-    const g = this.env.groups.get(sessionId);
-    if (!g) return;
-    const tab = this.resolveRecordTab(g, tabId, epoch);
-    if (!tab) return;
+    const hit = resolveCleanRecordEntry(this.env.groups, sessionId, (grp) => this.resolveRecordTab(grp, tabId, epoch), this.registry());
+    if (!hit) return;
+    const { g, tab } = hit;
     const i = tab.recordSteps.findIndex((s) => s.id === stepId);
     const j = i + delta;
     if (i < 0 || j < 0 || j >= tab.recordSteps.length) return;

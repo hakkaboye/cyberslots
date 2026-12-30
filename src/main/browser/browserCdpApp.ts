@@ -324,14 +324,17 @@ export function repointAppPageImpl(
   syncEmulationViewportForPage(nextPs, next);
   nextPs.pageUrl = next.url();
   nextPs.pageTitle = undefined;
-  void h.refreshPageInfo(nextPs, next).then(() => {
-    if (
-      h.pages.get(sessionId) === ref &&
-      ref.activePage() === next &&
-      h.getFocusSessionId() === sessionId
-    )
-      h.pushState();
-  });
+  void h.refreshPageInfo(nextPs, next).then(
+    () => {
+      if (
+        h.pages.get(sessionId) === ref &&
+        ref.activePage() === next &&
+        h.getFocusSessionId() === sessionId
+      )
+        h.pushState();
+    },
+    () => undefined,
+  );
   return next;
 }
 

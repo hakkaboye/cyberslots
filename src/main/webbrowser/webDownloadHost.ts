@@ -89,8 +89,11 @@ export class WebDownloadHost {
     if (matched.length === 0) return;
     const removedBySession = new Map<string, string[]>();
     for (const rec of matched) {
-      this.purgedTaintedIds.add(rec.id);
       const live = this.liveDownloads.get(rec.id);
+      // 仅仍在途的下载才会再次触发 done 事件；已终态条目直接删盘清账，避免 purgedTaintedIds 无界增长
+      if (live) {
+        this.purgedTaintedIds.add(rec.id);
+      }
       this.liveDownloads.delete(rec.id);
       this.dlTick.delete(rec.id);
       if (live) {

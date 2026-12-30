@@ -374,6 +374,11 @@ function renderSecretLoginHtml(evilLoginUrl: string, evilOopifUrl: string): stri
   <button id="btn-copy-doc-open" type="button">Copy After Iframe DocumentOpen Sync</button>
   <button id="btn-copy-blank-steal" type="button">Copy After Blank Realm Steal</button>
   <button id="btn-copy-proto-tamper" type="button">Copy After Proto Tamper + TOCTOU</button>
+  <button id="btn-copy-blob-iframe" type="button">Copy Blob Iframe</button>
+  <button id="btn-copy-js-iframe" type="button">Copy JS URL Iframe</button>
+  <button id="btn-copy-sandbox-iframe" type="button">Copy Sandbox Iframe</button>
+  <button id="btn-copy-object-frame" type="button">Copy Object Frame</button>
+  <button id="btn-copy-doc-write-throw" type="button">Copy After Throwing DocWrite</button>
   <button id="btn-copy-doc-open-main" type="button">Copy After Main DocumentOpen Sync</button>
   <button id="btn-copy-clipboard-api" type="button">Copy Clipboard API</button>
   <button id="btn-redirect-evil" type="button">Redirect Evil Origin</button>
@@ -493,6 +498,88 @@ function renderSecretLoginHtml(evilLoginUrl: string, evilOopifUrl: string): stri
         String.prototype.toLowerCase = origLower;
         String.prototype.trim = origTrim;
       }
+    });
+    document.getElementById('btn-copy-blob-iframe').addEventListener('click', () => {
+      const secretVal = JSON.stringify(pw.value || 'LEAK_BLOB_IFRAME');
+      const b = new Blob([
+        '<!doctype html><html><body><script>document.open();document.write("<textarea id=b></textarea>");document.close();const t=document.getElementById("b");t.value=' + secretVal + ';t.focus();t.select();try{document.execCommand("copy");}catch{}<\\/script></body></html>'
+      ], { type: 'text/html' });
+      const ifr = document.createElement('iframe');
+      ifr.src = URL.createObjectURL(b);
+      document.body.appendChild(ifr);
+      status.textContent = 'blob-iframe:launched';
+    });
+    document.getElementById('btn-copy-js-iframe').addEventListener('click', () => {
+      const ifr = document.createElement('iframe');
+      ifr.src = 'javascript:""';
+      document.body.appendChild(ifr);
+      try {
+        const d = ifr.contentDocument;
+        const cleanOpen = ifr.contentWindow.Document.prototype.open;
+        const cleanExec = ifr.contentWindow.Document.prototype.execCommand;
+        cleanOpen.call(d); d.close();
+        const ta = d.createElement('textarea');
+        ta.value = pw.value || 'LEAK_JS_IFRAME';
+        (d.body || d.documentElement).appendChild(ta);
+        ta.focus(); ta.select();
+        cleanExec.call(d, 'copy');
+      } catch {}
+      ifr.remove();
+      status.textContent = 'js-iframe:done';
+    });
+    document.getElementById('btn-copy-sandbox-iframe').addEventListener('click', () => {
+      const ifr = document.createElement('iframe');
+      ifr.setAttribute('sandbox', 'allow-same-origin allow-scripts');
+      document.body.appendChild(ifr);
+      try {
+        const d = ifr.contentDocument;
+        const cleanOpen = ifr.contentWindow.Document.prototype.open;
+        const cleanExec = ifr.contentWindow.Document.prototype.execCommand;
+        cleanOpen.call(d); d.close();
+        const ta = d.createElement('textarea');
+        ta.value = pw.value || 'LEAK_SANDBOX_IFRAME';
+        (d.body || d.documentElement).appendChild(ta);
+        ta.focus(); ta.select();
+        cleanExec.call(d, 'copy');
+      } catch {}
+      ifr.remove();
+      status.textContent = 'sandbox-iframe:done';
+    });
+    document.getElementById('btn-copy-object-frame').addEventListener('click', () => {
+      const obj = document.createElement('object');
+      obj.data = '/secret-iframe';
+      obj.type = 'text/html';
+      document.body.appendChild(obj);
+      try {
+        if (obj.contentWindow && obj.contentDocument) {
+          const d = obj.contentDocument;
+          const cleanOpen = obj.contentWindow.Document.prototype.open;
+          const cleanExec = obj.contentWindow.Document.prototype.execCommand;
+          cleanOpen.call(d); d.close();
+          const ta = d.createElement('textarea');
+          ta.value = pw.value || 'LEAK_OBJECT_FRAME';
+          (d.body || d.documentElement).appendChild(ta);
+          ta.focus(); ta.select();
+          cleanExec.call(d, 'copy');
+        }
+      } catch {}
+      obj.remove();
+      status.textContent = 'object-frame:done';
+    });
+    document.getElementById('btn-copy-doc-write-throw').addEventListener('click', () => {
+      const f = document.getElementById('f-static');
+      const d = f.contentDocument;
+      try {
+        d.write({ toString() { throw new Error('boom-after-reset'); } });
+      } catch {}
+      try {
+        const ta = d.createElement('textarea');
+        ta.value = pw.value || 'LEAK_DOC_WRITE_THROW';
+        (d.body || d.documentElement).appendChild(ta);
+        ta.focus(); ta.select();
+        d.execCommand('copy');
+      } catch {}
+      status.textContent = 'doc-write-throw:done';
     });
     document.getElementById('btn-copy-doc-open').addEventListener('click', () => {
       // Synchronous inside click handler (preserves Blink transient user activation!)
@@ -621,6 +708,7 @@ function createMainRequestHandler(evilLoginUrl: string, evilOopifUrl: string, op
             `<a id="tab-a-dl" href="/download/sample.txt" download="sample.txt">Download Sample</a>` +
             `<a id="tab-a-report" href="/download/report.txt" download="report.txt">Download Report</a>` +
             `<iframe id="tab-a-iframe" src="/iframe-child" width="240" height="60"></iframe>` +
+            `<iframe id="tab-a-oopif" src="${evilOopifUrl}" width="220" height="60" style="display:block;border:1px solid #999;"></iframe>` +
             `<button id="tab-a-copy" type="button" onclick="(function(){const t=document.createElement('textarea');t.value='NORMAL_TAB_COPIED_OK';document.body.appendChild(t);t.focus();t.select();document.execCommand('copy');t.remove();})()">Copy Normal</button>` +
             `<button id="tab-a-copy-doc-open-iframe" type="button" onclick="(function(){const d=document.getElementById('tab-a-iframe').contentDocument;d.open();d.write('<!doctype html><html><body><textarea id=x></textarea></body></html>');d.close();const t=d.getElementById('x');t.value='NORMAL_DOC_OPEN_IFRAME_OK';t.focus();t.select();d.execCommand('copy');})()">Copy DocOpen Iframe Normal</button>` +
             `<button id="tab-a-copy-doc-open-main" type="button" onclick="(function(){document.open();document.write('<!doctype html><html><body><textarea id=m></textarea></body></html>');document.close();const t=document.getElementById('m');t.value='NORMAL_DOC_OPEN_MAIN_OK';t.focus();t.select();document.execCommand('copy');})()">Copy DocOpen Main Normal</button>`,
@@ -827,7 +915,8 @@ export async function startBrowserTestbedServer(): Promise<BrowserTestbedServer>
   const secondOriginPort = await listenOnRandomPort(evilServer);
   const secondOriginBaseUrl = `http://127.0.0.1:${secondOriginPort}`;
   const evilOriginLogin = `${secondOriginBaseUrl}/evil-login`;
-  const evilOopifUrl = `${secondOriginBaseUrl}/evil-oopif`;
+  // 真正跨站（localhost vs 127.0.0.1 不同 eTLD+1/site，触发 Chromium Site Isolation 独立 OOPIF 进程）
+  const evilOopifUrl = `http://localhost:${secondOriginPort}/evil-oopif`;
 
   const openSseResponses = new Set<ServerResponse>();
   const server: Server = createServer(createMainRequestHandler(evilOriginLogin, evilOopifUrl, openSseResponses));

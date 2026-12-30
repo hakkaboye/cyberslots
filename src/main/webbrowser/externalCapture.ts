@@ -191,15 +191,20 @@ export function mergeWindowLists(
   });
 }
 
-/** desktopCapturer 全分辨率截图（首选通道）；源缺失/缩略图为空返回 null。 */
-async function captureViaDesktopCapturer(id: string): Promise<WebExternalCapture | null> {
+/** desktopCapturer 全分辨率截图（首选通道）；源缺失/缩略图为空或已触发污点返回 null（绝不在已污点态落盘）。 */
+async function captureViaDesktopCapturer(
+  id: string,
+  shouldAbort?: () => boolean,
+): Promise<WebExternalCapture | null> {
   const size = fullResThumbSize(screen.getAllDisplays().map((d) => ({ width: d.size.width, height: d.size.height, scaleFactor: d.scaleFactor })));
   const sources = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: size });
+  if (shouldAbort?.()) return null;
   const src = sources.find((s) => s.id === id);
   if (!src || src.thumbnail.isEmpty()) return null;
   const img = src.thumbnail;
   const { width, height } = img.getSize();
   if (width <= 0 || height <= 0) return null;
+  if (shouldAbort?.()) return null;
   // 落盘附件目录（userData/pasted，与粘贴图片同一条封顶清扫通道），发送时作末位附件
   const attachmentPath = saveTempAttachment(new Uint8Array(img.toPNG()), 'png');
   return { windowTitle: src.name, attachmentPath, dataUrl: img.toDataURL(), width, height };
@@ -247,18 +252,24 @@ Write-Output ("OK {0} {1} {2}" -f $w, $hgt, [Convert]::ToBase64String([Text.Enco
 }
 
 /** PrintWindow 兜底通道（desktopCapturer 漏枚举的窗口——Chrome 实测场景）。 */
-async function captureViaPrintWindow(id: string): Promise<WebExternalCapture | null> {
+async function captureViaPrintWindow(
+  id: string,
+  shouldAbort?: () => boolean,
+): Promise<WebExternalCapture | null> {
   if (!/^\d+$/.test(id)) return null;
   const tmpPath = join(tmpdir(), `cyberslots-extcap-${randomUUID()}.png`);
   try {
     const out = await runPs(psCaptureScript(id, tmpPath));
+    if (shouldAbort?.()) return null;
     const m = /^OK (\d+) (\d+) (.*)$/.exec(out);
     if (!m) return null; // MINIMIZED / FAIL / 异常输出
     const png = await readFile(tmpPath);
+    if (shouldAbort?.()) return null;
     const img = nativeImage.createFromBuffer(png);
     if (img.isEmpty()) return null;
     const { width, height } = img.getSize();
     const windowTitle = Buffer.from(m[3] ?? '', 'base64').toString('utf8');
+    if (shouldAbort?.()) return null;
     const attachmentPath = saveTempAttachment(new Uint8Array(png), 'png');
     return { windowTitle, attachmentPath, dataUrl: img.toDataURL(), width, height };
   } finally {
@@ -314,11 +325,11 @@ export async function captureExternalWindow(
     return null;
   };
 
-  const viaDc = await captureViaDesktopCapturer(id).catch(() => null);
+  const viaDc = await captureViaDesktopCapturer(id, isTaintedOrChanged).catch(() => null);
   if (isTaintedOrChanged()) return discardIfTainted(viaDc);
   if (viaDc) return viaDc;
   // desktopCapturer 漏枚举的窗口（P14：Chrome 不进源列表）→ PrintWindow 兜底
-  const viaPw = await captureViaPrintWindow(id);
+  const viaPw = await captureViaPrintWindow(id, isTaintedOrChanged);
   return discardIfTainted(viaPw);
 }
 

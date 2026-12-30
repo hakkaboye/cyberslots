@@ -197,6 +197,8 @@ export interface WebTab {
   frameReady: boolean;
   /** 注入层（批注 binding + 注入脚本）已就位。 */
   layerReady: boolean;
+  /** 隔离页签 CDP `Page.addScriptToEvaluateOnNewDocument` 剪贴板守卫是否已安装就绪（detach 时归零）。 */
+  clipboardGuardReady?: boolean;
   /** 在途 init 单飞：并发 ensureDebugger 共享同一条阶段序列。 */
   initPromise: Promise<void> | null;
   /** capture 代次：detach/destroy/新 init 递增，旧代不得回写。 */

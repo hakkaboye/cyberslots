@@ -172,6 +172,18 @@ export function filterTaintedCdpEvent(
       },
     };
   }
+  if (method === 'Runtime.executionContextCreated' && params && typeof params === 'object') {
+    const rec = params as { context?: Record<string, unknown> };
+    if (rec.context && typeof rec.context === 'object') {
+      return {
+        drop: false,
+        params: {
+          ...rec,
+          context: { ...rec.context, origin: '' },
+        },
+      };
+    }
+  }
   return { drop: false, params };
 }
 
@@ -1103,6 +1115,28 @@ export class BuiltinBridgeModel {
     params: Record<string, unknown>,
     targetSessionId?: string,
   ): Promise<void> {
+    const genBefore = this.secretRegistry?.taintedGeneration() ?? 0;
+    const checkRuntimeEnableClean = (): boolean => {
+      if (!this.transport.isAccepting() || !this.sessions.has(ses.id)) return false;
+      // 仅对诊断 TCP 连接在 tainted/跨代时硬拒 Runtime.enable；进程内传输需保留盲态 Playwright 驱动
+      // （`click`/`fill`/`press_key` 含跨站 OOPIF），并通过 `filterTaintedCdpEvent` 脱敏上下文事件。
+      if (
+        this.diagnosticTcp &&
+        this.secretRegistry &&
+        (this.isTargetTainted(target) ||
+          (target.secretContextId !== undefined &&
+            this.secretRegistry.taintedGeneration() !== genBefore))
+      ) {
+        this.transport.respond(
+          id,
+          undefined,
+          { code: -32000, message: ERR_TAINTED_BLOCKED },
+          ses.id,
+        );
+        return false;
+      }
+      return true;
+    };
     try {
       const cached = this.host.executionContexts(target.webContentsId, targetSessionId);
       if (cached.length > 0) {
@@ -1112,7 +1146,7 @@ export class BuiltinBridgeModel {
           params,
           targetSessionId,
         );
-        if (!this.transport.isAccepting() || !this.sessions.has(ses.id)) return;
+        if (!checkRuntimeEnableClean()) return;
         const latest = this.host.executionContexts(target.webContentsId, targetSessionId);
         for (const ctx of latest) {
           this.emitSessionEvent(ses, 'Runtime.executionContextCreated', { context: ctx });
@@ -1126,7 +1160,7 @@ export class BuiltinBridgeModel {
       } else {
         if (!targetSessionId) {
           await this.host.forward(target.webContentsId, 'Runtime.disable', {});
-          if (!this.transport.isAccepting() || !this.sessions.has(ses.id)) return;
+          if (!checkRuntimeEnableClean()) return;
         }
         const result = await this.host.forward(
           target.webContentsId,
@@ -1134,7 +1168,7 @@ export class BuiltinBridgeModel {
           params,
           targetSessionId,
         );
-        if (!this.transport.isAccepting() || !this.sessions.has(ses.id)) return;
+        if (!checkRuntimeEnableClean()) return;
         this.transport.respond(
           id,
           (result ?? {}) as Record<string, unknown>,

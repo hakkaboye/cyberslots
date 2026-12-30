@@ -20,6 +20,7 @@ import {
   ERR_CONTEXT_DESTROYED,
   ERR_TAINTED_BLOCKED,
   ERR_TARGET_CLOSED,
+  filterTaintedCdpEvent,
   isTaintedBlockedCdpMethod,
   type BuiltinBridgeModelHost,
   type BuiltinBridgeTarget,
@@ -538,5 +539,28 @@ describe('BuiltinBridgeModel · Wave 4 Step 4.1b Channel F 污点门控', () => 
     // 尝试手动 attach 已被标污的目标亦必须拒绝
     await h.model.dispatchCommand(3, 'Target.attachToTarget', { targetId: t.targetId, flatten: true });
     expect(h.responses.find((r) => r.id === 3)?.error?.message).toBe(ERR_TAINTED_BLOCKED);
+  });
+
+  it('Runtime.enable 跨 taint 代次：diagnosticTcp 必须丢弃并拒包，进程内盲态放行但对 executionContextCreated.origin 脱敏', async () => {
+    const filtered = filterTaintedCdpEvent('Runtime.executionContextCreated', {
+      context: { id: 1, origin: 'https://secret.corp', name: '__playwright_utility', auxData: { isDefault: true } },
+    });
+    expect(filtered.drop).toBe(false);
+    if (!filtered.drop) {
+      expect((filtered.params as { context: { origin: string; name: string } }).context.origin).toBe('');
+      expect((filtered.params as { context: { origin: string; name: string } }).context.name).toBe('__playwright_utility');
+    }
+
+    const tDiag: BuiltinBridgeTarget = { ...makeTarget(64), secretContextId: 'builtin:iso-agent-e:s1:5' };
+    const hd = makeTaintHarness([tDiag], { diagnosticTcp: true });
+    await hd.model.dispatchCommand(1, 'Target.setAutoAttach', { autoAttach: true });
+    const diagSes = hd.model.autoAttachedSessionId(tDiag.targetId)!;
+    hd.setHoldMethod('Runtime.enable');
+    const pending = hd.model.dispatchCommand(2, 'Runtime.enable', {}, diagSes);
+    await vi.waitFor(() => expect(hd.forwarded.some((f) => f.method === 'Runtime.enable')).toBe(true));
+    hd.registry.markTainted('builtin:iso-agent-e:s1:5', { sessionId: 's1', origin: 'https://a.example', reason: 'secret-fill' });
+    hd.releaseHeld({});
+    await pending;
+    expect(hd.responses.find((r) => r.id === 2)?.error?.message).toBe(ERR_TAINTED_BLOCKED);
   });
 });

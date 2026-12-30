@@ -192,6 +192,7 @@ describe('registerExternalCaptureIpc 主窗发送方守卫', () => {
             resolveCap = r;
           }),
       );
+      saveTempAttachmentMock.mockClear();
       const capPromise = captureExternalWindow('555');
       registry.markTainted(ctxId, { sessionId: 's1', reason: 'secret-fill' });
       registry.releaseContext(ctxId);
@@ -208,6 +209,7 @@ describe('registerExternalCaptureIpc 主窗发送方守卫', () => {
         },
       ]);
       expect(await capPromise).toBeNull();
+      expect(saveTempAttachmentMock).not.toHaveBeenCalled();
       expect(existsSync(tempAttachment)).toBe(false);
     } finally {
       setExternalCaptureSecretRegistry(null);

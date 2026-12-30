@@ -57,6 +57,7 @@ export interface ActionPhase {
   /** Wave 4 Step 4.1：关联的跨层秘密上下文 ID 与污点态标志（供管线/执行器共享，零改函数签名）。 */
   secretContextId?: string;
   taintedContext?: boolean;
+  holdsSecretContextWrite?: boolean;
   preparedSecretFill?: unknown;
 }
 
@@ -195,10 +196,21 @@ export class SessionGate {
       get actionSettled(): boolean | undefined {
         return execution.actionSettled;
       },
+      get secretContextId(): string | undefined {
+        return execution.secretContextId;
+      },
+      get holdsSecretContextWrite(): boolean | undefined {
+        return execution.holdsSecretContextWrite;
+      },
       onRunningAbort: () => {
         if (execution.barrier) this.markCallAborted(execution);
       },
     };
+  }
+
+  /** 获取指定秘密上下文的排他写锁（写者优先：先排空同上下文全部在途读者并阻止新读者进入）。 */
+  acquireSecretContextWrite(secretContextId: string, signal?: AbortSignal): Promise<() => void> {
+    return this.runner.acquireSecretContextWrite(secretContextId, signal);
   }
 
   /** 宿主级排他锁（用于宿主模式切换 syncHost，与全部会话任务互斥）。 */

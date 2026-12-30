@@ -19,6 +19,7 @@ import {
 import type { IsolatedGuestMeta, WebGroup, WebTab } from './webBrowserTypes';
 import {
   armIsolatedClipboardGuard,
+  armIsolatedSubtargetClipboardGuard,
   buildGuardedPopupTitle,
   buildGuardedWebViewState,
   buildIsolatedViewWebPreferences,
@@ -27,17 +28,24 @@ import {
   findTabOrGuestByWc,
   handleSelectClientCertificate,
   handleWebContextTainted,
+  isActiveTabIsolatedOrTainted,
+  isIsolatedTabLoadBlocked,
   ISOLATED_CLIPBOARD_GUARD_SCRIPT,
   isBlockedIsolatedOrTaintedInput,
+  isTabIsolatedOrTainted,
   IsolatedPartitionLifecycleTracker,
   registerIsolatedSession,
   resolveAllowedPasswordSender,
   resolveDownloadTaintDecision,
   resolveIsolatedPartitionSpec,
+  shouldCacheExecContextForSession,
   shouldDenyDevicePermission,
   shouldDenyGatePermission,
   shouldDenyPermissionCheck,
+  viewIfTabNotTainted,
 } from './webSecretTaintGuard';
+import { buildFrozenAgentTabTargets } from './webAgentGroupScope';
+import { onAttachedToTarget } from './netCapture';
 import { extractPersistableGroup } from './webTabRestoreStore';
 import { WebDownloadHost } from './webDownloadHost';
 import { executeWindowOpen } from './webSessionPartition';
@@ -605,8 +613,142 @@ describe('webSecretTaintGuard (Wave 4 Step 4.1d)', () => {
     const failSend = vi.fn(async () => {
       throw new Error('cdp-broken');
     });
+    isoTab.frameReady = true;
+    isoTab.captureReady = true;
     await expect(armIsolatedClipboardGuard(isoTab, { sendCommand: failSend }, registry)).rejects.toThrow('cdp-broken');
     expect(registry.hasPreloadError(ctxId)).toBe(true);
+    expect(isoTab.frameReady).toBe(false);
+    expect(isoTab.captureReady).toBe(false);
+    expect(isoTab.clipboardGuardReady).toBe(false);
+    expect(isIsolatedTabLoadBlocked(isoTab, registry)).toBe(true);
+  });
+
+  it('Round-1 回归（antigravity P0/P1/P2 + kimi P1/P2）：跨站 OOPIF 子 target 注入剪贴板守卫、viewIfTabNotTainted、noteUrl 无 sessionId 防绕过与可重复 Map 生命周期重试', async () => {
+    const registry = new SecretContextRegistry();
+    const part = formatBuiltinIsolatedPartition('s1', { kind: 'named', name: 'oopif' });
+    const ctxId = formatBuiltinSecretContextId(part);
+    const isoTab = makeTab({ id: 'tab-oo', partitionOverride: part, secretContextId: ctxId });
+
+    // 1. 跨站 OOPIF 子 target：onAttachedToTarget 必须在 Runtime.runIfWaitingForDebugger 之前注入守卫
+    const calls: string[] = [];
+    const okDbg = {
+      sendCommand: vi.fn(async (method: string, _params?: unknown, sid?: string) => {
+        calls.push(`${method}@${sid ?? 'root'}`);
+        return {};
+      }),
+    } as unknown as Electron.Debugger;
+    isoTab.dbg = okDbg;
+    const resumedEvents: string[] = [];
+    const okResumed = await onAttachedToTarget(
+      isoTab,
+      { sessionId: 'oopif-sid-1', targetInfo: { type: 'iframe' } },
+      {
+        beforeIframeResume: (sid) => armIsolatedSubtargetClipboardGuard(isoTab, isoTab.dbg, sid, registry),
+        isTainted: () => registry.isContextTainted(ctxId),
+        onResumed: (sid) => {
+          calls.push(`onResumed@${sid}`);
+          resumedEvents.push(sid);
+        },
+      },
+    );
+    expect(okResumed).toBe(true);
+    expect(resumedEvents).toEqual(['oopif-sid-1']);
+    const idxGuard = calls.indexOf('Page.addScriptToEvaluateOnNewDocument@oopif-sid-1');
+    const idxResume = calls.indexOf('Runtime.runIfWaitingForDebugger@oopif-sid-1');
+    const idxOnResumed = calls.indexOf('onResumed@oopif-sid-1');
+    expect(idxGuard).toBeGreaterThanOrEqual(0);
+    expect(idxResume).toBeGreaterThan(idxGuard);
+    expect(idxOnResumed).toBeGreaterThan(idxResume);
+    // 尚未 onResumed 时跨站 iframe 子会话仍进入 execCtxCache（防漏采 isDefault: true 主上下文），worker 不进入
+    isoTab.netSessions.set('sw-sid-1', 'service_worker');
+    expect(shouldCacheExecContextForSession(isoTab, 42, 'oopif-sid-1', () => false)).toBe(true);
+    expect(shouldCacheExecContextForSession(isoTab, 42, 'sw-sid-1', () => false)).toBe(false);
+
+    // 2. 已 tainted 隔离页的跨站 OOPIF 守卫安装失败 -> fail-closed 标记 preloadError、不放行 Runtime.runIfWaitingForDebugger 且不调用 onResumed
+    registry.markTainted(ctxId, { sessionId: 's1', reason: 'secret-fill' });
+    const failCalls: string[] = [];
+    const failResumed: string[] = [];
+    const failDbg = {
+      sendCommand: vi.fn(async (method: string, _params?: unknown, sid?: string) => {
+        failCalls.push(`${method}@${sid ?? 'root'}`);
+        if (method === 'Page.addScriptToEvaluateOnNewDocument') throw new Error('oopif-guard-fail');
+        return {};
+      }),
+    } as unknown as Electron.Debugger;
+    isoTab.dbg = failDbg;
+    const failOk = await onAttachedToTarget(
+      isoTab,
+      { sessionId: 'oopif-sid-2', targetInfo: { type: 'iframe' } },
+      {
+        beforeIframeResume: (sid) => armIsolatedSubtargetClipboardGuard(isoTab, isoTab.dbg, sid, registry),
+        isTainted: () => registry.isContextTainted(ctxId),
+        onResumed: (sid) => { failResumed.push(sid); },
+      },
+    );
+    expect(failOk).toBe(false);
+    expect(registry.hasPreloadError(ctxId)).toBe(true);
+    expect(failCalls).not.toContain('Runtime.runIfWaitingForDebugger@oopif-sid-2');
+    expect(failResumed).toEqual([]);
+
+    // 2b. 未暴露（frameReady=false 且 frozen=false）的隔离 agent 页签必须仍被 buildFrozenAgentTabTargets 收录，避免僵尸页永久锁死 taint
+    const unexposedIsoTab = makeTab({
+      id: 'tab-unexposed-iso',
+      owner: 'agent',
+      sessionId: 's1',
+      frozen: false,
+      frameReady: false,
+      partitionOverride: part,
+      secretContextId: ctxId,
+    });
+    const unexposedTargets = buildFrozenAgentTabTargets(makeGroup([unexposedIsoTab]), new Set(), 's1');
+    expect(unexposedTargets).toHaveLength(1);
+    expect(unexposedTargets[0]).toMatchObject({
+      tabId: 'tab-unexposed-iso',
+      secretContextId: ctxId,
+      ready: false,
+    });
+    expect(unexposedTargets[0]?.frozen).toBeUndefined();
+
+    // 3. viewIfTabNotTainted 拦截 tainted 视图重挂；isTabIsolatedOrTainted 出生期即拦右键菜单；noteUrl 缺 sessionId fail-closed
+    const fakeView = { id: 'v' } as unknown as WebTab['view'];
+    isoTab.view = fakeView;
+    expect(viewIfTabNotTainted(isoTab, registry)).toBeNull();
+    expect(isTabIsolatedOrTainted(isoTab, new SecretContextRegistry())).toBe(true);
+    const gMap = new Map<string, WebGroup>([['s1', makeGroup([isoTab])]]);
+    expect(isActiveTabIsolatedOrTainted(undefined, (grp) => grp.tabs[0]!, new SecretContextRegistry(), gMap.values())).toBe(true);
+
+    // 4. IsolatedPartitionLifecycleTracker：传入真实 Map 重复遍历（非一次性耗尽迭代器），清理中途新增引用绝不释放，失败后支持 retryFailedClears
+    const reg2 = new SecretContextRegistry();
+    const p2 = formatBuiltinIsolatedPartition('s1', { kind: 'named', name: 'retry-p' });
+    const c2 = formatBuiltinSecretContextId(p2);
+    reg2.markTainted(c2, { sessionId: 's1', reason: 'secret-fill' });
+    const tracker = new IsolatedPartitionLifecycleTracker();
+    const emptyMap = new Map<string, WebGroup>([['s1', makeGroup([])]]);
+
+    // 4a. clearData 挂起期间同 Map 出现新引用 -> 第二次复核必须看到新引用并拒绝释放！
+    let resolveClear!: () => void;
+    const clearPromise = tracker.tryClearAndReleasePartition({
+      partition: p2,
+      groups: emptyMap,
+      clearData: () => new Promise<void>((r) => { resolveClear = r; }),
+      registry: reg2,
+    });
+    emptyMap.get('s1')!.tabs.push(makeTab({ id: 't-reborn', partitionOverride: p2, secretContextId: c2 }));
+    resolveClear();
+    expect(await clearPromise).toBe(false);
+    expect(reg2.isContextTainted(c2)).toBe(true);
+
+    // 4b. 清空引用后 clearData 首次失败 -> 保留墓碑不释放；随后 retryFailedClears 成功并释放 taint
+    emptyMap.get('s1')!.tabs.length = 0;
+    let shouldFail = true;
+    const clearFn = vi.fn(async () => {
+      if (shouldFail) throw new Error('disk-busy');
+    });
+    expect(await tracker.tryClearAndReleasePartition({ partition: p2, groups: emptyMap, clearData: clearFn, registry: reg2 })).toBe(false);
+    expect(reg2.isContextTainted(c2)).toBe(true);
+    shouldFail = false;
+    await tracker.retryFailedClears({ groups: emptyMap, clearData: clearFn, registry: reg2 });
+    expect(reg2.isContextTainted(c2)).toBe(false);
   });
 
   it('WebDownloadHost fail-closes isolated missing wc and purges tainted downloads with strict done order', () => {

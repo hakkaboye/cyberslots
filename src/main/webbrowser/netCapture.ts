@@ -567,9 +567,17 @@ export function onNetExtraInfo(
  * `session-unsupported`，而不是拿它去发一条注定失败的 CDP 命令；**不允许**静默留成
  * 「看起来已启用」的错误状态。
  */
-export async function onAttachedToTarget(tab: NetCaptureTab, params: Record<string, unknown>): Promise<void> {
+export async function onAttachedToTarget(
+  tab: NetCaptureTab,
+  params: Record<string, unknown>,
+  opts?: {
+    beforeIframeResume?: (sessionId: string) => Promise<boolean>;
+    isTainted?: () => boolean;
+    onResumed?: (sessionId: string) => void;
+  },
+): Promise<boolean> {
   const p = params as { sessionId?: string; targetInfo?: { type?: string } };
-  if (!p.sessionId) return;
+  if (!p.sessionId) return false;
   const sid = p.sessionId;
   const targetType = p.targetInfo?.type ?? 'unknown';
   tab.netSessions.set(sid, targetType);
@@ -578,7 +586,7 @@ export async function onAttachedToTarget(tab: NetCaptureTab, params: Record<stri
     // 无 dbg：既不能 enable 也不能放行。如实登记为不可取体（下游给出可行动文案），
     // 而不是静默返回让状态停在「未知」。
     tab.netDisabledSessions.add(sid);
-    return;
+    return false;
   }
   const isWorker =
     targetType === 'worker' || targetType === 'service_worker' || targetType === 'shared_worker';
@@ -589,7 +597,15 @@ export async function onAttachedToTarget(tab: NetCaptureTab, params: Record<stri
       SUBTARGET_ENABLE_TIMEOUT_MS,
       () => new Error(L(`${method} 超时`, `${method} timed out`)),
     );
+  let skipResume = false;
   try {
+    if (targetType === 'iframe' && opts?.beforeIframeResume) {
+      const guardOk = await opts.beforeIframeResume(sid).catch(() => false);
+      if (!guardOk && opts.isTainted?.()) {
+        // 已 tainted 隔离页的跨站 OOPIF 若剪贴板守卫安装失败：fail-closed 不放行脚本执行
+        skipResume = true;
+      }
+    }
     if (enableConsoleDomains) {
       const [netRes] = await Promise.allSettled([
         safeEnable('Network.enable', CDP_NET_ENABLE_PARAMS),
@@ -609,14 +625,20 @@ export async function onAttachedToTarget(tab: NetCaptureTab, params: Record<stri
     /* 该 target 无 Network 域（如 pure worker 的某些类型）/ enable 悬挂：登记为不可取体，仍然要放行 */
     tab.netDisabledSessions.add(sid);
   } finally {
-    try {
-      await withDeadline(
-        dbg.sendCommand('Runtime.runIfWaitingForDebugger', {}, sid),
-        SUBTARGET_ENABLE_TIMEOUT_MS,
-        () => new Error(L('runIfWaitingForDebugger 超时', 'runIfWaitingForDebugger timed out')),
-      );
-    } catch { /* 未暂停：no-op */ }
+    if (!skipResume) {
+      try {
+        await withDeadline(
+          dbg.sendCommand('Runtime.runIfWaitingForDebugger', {}, sid),
+          SUBTARGET_ENABLE_TIMEOUT_MS,
+          () => new Error(L('runIfWaitingForDebugger 超时', 'runIfWaitingForDebugger timed out')),
+        );
+      } catch { /* 未暂停：no-op */ }
+      if (tab.netSessions.has(sid)) {
+        opts?.onResumed?.(sid);
+      }
+    }
   }
+  return !skipResume;
 }
 
 export function onNetResponse(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {
