@@ -1204,6 +1204,10 @@ export function scanBrowserArch(root = ROOT) {
       'fetch',
       'XMLHttpRequest',
       'WebSocket',
+      'sendBeacon',
+      'EventSource',
+      'Worker',
+      'SharedWorker',
     ]);
     function visitGuard(n) {
       if (ts.isImportDeclaration(n) || ts.isImportEqualsDeclaration(n)) {
@@ -1238,17 +1242,29 @@ export function scanBrowserArch(root = ROOT) {
           detail: `isolatedGuard.ts 严禁引用 ${n.text}（必须零 IPC / 零 require / 零外发网络）`,
         });
       }
-      if (
-        ts.isElementAccessExpression(n) &&
-        ts.isStringLiteralLike(n.argumentExpression) &&
-        FORBIDDEN_GUARD_IDS.has(n.argumentExpression.text)
-      ) {
-        violations.push({
-          rule: 'B7',
-          file: isolatedGuardRel,
-          line: lineOf(n),
-          detail: `isolatedGuard.ts 严禁下标访问 ${n.argumentExpression.text}（必须零 IPC / 零 require）`,
-        });
+      if (ts.isElementAccessExpression(n)) {
+        if (
+          ts.isStringLiteralLike(n.argumentExpression) &&
+          FORBIDDEN_GUARD_IDS.has(n.argumentExpression.text)
+        ) {
+          violations.push({
+            rule: 'B7',
+            file: isolatedGuardRel,
+            line: lineOf(n),
+            detail: `isolatedGuard.ts 严禁下标访问 ${n.argumentExpression.text}（必须零 IPC / 零 require）`,
+          });
+        } else if (
+          ts.isBinaryExpression(n.argumentExpression) ||
+          ts.isTemplateExpression(n.argumentExpression) ||
+          ts.isCallExpression(n.argumentExpression)
+        ) {
+          violations.push({
+            rule: 'B7',
+            file: isolatedGuardRel,
+            line: lineOf(n),
+            detail: 'isolatedGuard.ts 严禁动态拼接/计算下标访问（防止绕过静态守卫）',
+          });
+        }
       }
       ts.forEachChild(n, visitGuard);
     }
@@ -1509,6 +1525,10 @@ function runSelftest() {
     assertCaught('B7-isolatedGuard-subscript-require', 'B7', 'require');
     write('src/preload/isolatedGuard.ts', 'void fetch("https://evil.test");\n');
     assertCaught('B7-isolatedGuard-fetch', 'B7', 'fetch');
+    write('src/preload/isolatedGuard.ts', 'const fn2 = (globalThis as Record<string, unknown>)["req" + "uire"];\nexport const z = fn2;\n');
+    assertCaught('B7-isolatedGuard-dynamic-subscript', 'B7', '动态拼接');
+    write('src/preload/isolatedGuard.ts', 'new Worker("x.js");\n');
+    assertCaught('B7-isolatedGuard-worker', 'B7', 'Worker');
     rmSync(path.join(tmp, 'src/preload/isolatedGuard.ts'), { force: true });
 
     console.log('[browser-arch-guard] selftest OK (positive + B1/B2/B2b/B3-default-deny/B4/B5-all-bypass-vectors/B6/B7-isolatedGuard/BridgeModel-purity/Wave3-L0-dyn verified)');

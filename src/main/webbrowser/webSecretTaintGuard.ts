@@ -11,7 +11,8 @@
  */
 
 import type { BrowserWindow } from 'electron';
-import { join } from 'node:path';
+import { rm, unlink } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
 import type {
@@ -437,8 +438,9 @@ export const ISOLATED_CLIPBOARD_GUARD_SCRIPT = `(() => {
           if (dv) targetWin = dv;
         } catch {}
       }
-      try { callFn.call(addEvt, targetWin, 'copy', blockCopy, { capture: true }); } catch {}
-      try { callFn.call(addEvt, targetWin, 'cut', blockCopy, { capture: true }); } catch {}
+      // 传原始布尔 true 启用捕获阶段，物理免疫页面篡改 Object.prototype.signal / Object.prototype.once
+      try { callFn.call(addEvt, targetWin, 'copy', blockCopy, true); } catch {}
+      try { callFn.call(addEvt, targetWin, 'cut', blockCopy, true); } catch {}
     };
     armTargetWindow(null);
     const execDesc = getOwnPropDesc(docProto, 'execCommand');
@@ -496,6 +498,17 @@ export async function armIsolatedClipboardGuard(
   if (isCurrent && !isCurrent()) return;
   tab.clipboardGuardReady = false;
   try {
+    // 隔离页签硬性要求开启 `Target.setAutoAttach(waitForDebuggerOnStart: true)`，
+    // 严禁接受普通页签的静默降级，确保任意跨站 OOPIF 均在首脚本前暂停并注入剪贴板守卫。
+    await withTimeout(
+      dbg.sendCommand('Target.setAutoAttach', {
+        autoAttach: true,
+        waitForDebuggerOnStart: true,
+        flatten: true,
+      }),
+      ISOLATED_GUARD_CDP_TIMEOUT_MS,
+      'ISOLATED_AUTOATTACH_TIMEOUT',
+    );
     await withTimeout(
       dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
         source: ISOLATED_CLIPBOARD_GUARD_SCRIPT,
@@ -541,6 +554,7 @@ export async function armIsolatedSubtargetClipboardGuard(
   dbg: Pick<Electron.Debugger, 'sendCommand'> | null | undefined,
   sessionId: string,
   registry?: SecretContextRegistry,
+  targetUrl?: string,
 ): Promise<boolean> {
   if (!isTabIsolated(tab)) return true;
   if (!dbg || !sessionId) {
@@ -563,7 +577,7 @@ export async function armIsolatedSubtargetClipboardGuard(
       ISOLATED_GUARD_CDP_TIMEOUT_MS,
       'ISOLATED_OOPIF_GUARD_TIMEOUT',
     );
-    // 递归自动挂载跨站孙级 OOPIF（A -> B -> C），确保嵌套跨站子帧同样在首脚本前暂停并布防剪贴板守卫
+    // 递归自动挂载跨站孙级 OOPIF（A -> B -> C），失败/超时绝不静默吞错（fail-closed）
     await withTimeout(
       dbg.sendCommand(
         'Target.setAutoAttach',
@@ -572,13 +586,63 @@ export async function armIsolatedSubtargetClipboardGuard(
       ),
       ISOLATED_GUARD_CDP_TIMEOUT_MS,
       'ISOLATED_OOPIF_AUTOATTACH_TIMEOUT',
-    ).catch(() => undefined);
+    );
+    // 若属 detach->reattach 至已提交的非空 OOPIF 文档，立即补跑 Runtime.evaluate 补防；
+    // 首次新建暂停中的 OOPIF（url 为空或 about:blank）则跳过，避免在暂停态阻塞等待。
+    if (targetUrl && targetUrl !== 'about:blank') {
+      await withTimeout(
+        dbg.sendCommand(
+          'Runtime.evaluate',
+          { expression: ISOLATED_CLIPBOARD_GUARD_SCRIPT, silent: true },
+          sessionId,
+        ),
+        ISOLATED_GUARD_CDP_TIMEOUT_MS,
+        'ISOLATED_OOPIF_EVAL_TIMEOUT',
+      );
+    }
     return true;
   } catch (err) {
     const ctxId = secretContextIdOfTab(tab);
     if (ctxId) registry?.markPreloadError(ctxId);
     log.error('web.preload', 'isolated OOPIF CDP clipboard guard install failed', { tabId: tab.id }, err);
     return false;
+  }
+}
+
+/** 隔离页签必须待 `clipboardGuardReady === true` 才算采集就绪（防 `ensureDebugger` / `agentCdpSend` 提前放行）。 */
+export function isTabGuardReadyForCapture(
+  tab: Pick<WebTab, 'secretContextId' | 'partitionOverride' | 'clipboardGuardReady'>,
+): boolean {
+  return !isTabIsolated(tab) || tab.clipboardGuardReady === true;
+}
+
+/** 秘密填充前复核原生 debugger 已附着且隔离页签剪贴板守卫已布防。 */
+export function isTabDebuggerReadyForSecretFill(
+  tab: Pick<WebTab, 'dbg' | 'secretContextId' | 'partitionOverride' | 'clipboardGuardReady'> | undefined | null,
+): boolean {
+  return Boolean(tab?.dbg?.isAttached() && isTabGuardReadyForCapture(tab));
+}
+
+/** 纵深拦截：禁止向已 tainted 的具名隔离分区新建页签。 */
+export function isIsolatedSpecTainted(
+  iso: { secretContextId?: string },
+  registry?: SecretContextRegistry,
+): boolean {
+  return Boolean(iso.secretContextId && registry?.isContextTainted(iso.secretContextId));
+}
+
+/** 批注 await 期间切为 tainted 时，最佳努力异步清理已落盘的粘贴图与元素裁图临时目录。 */
+export async function cleanupAnnotationTempFiles(
+  pastedPaths?: readonly string[],
+  attachmentPath?: string,
+): Promise<void> {
+  if (pastedPaths) {
+    for (const p of pastedPaths) {
+      await unlink(p).catch(() => undefined);
+    }
+  }
+  if (attachmentPath) {
+    await rm(dirname(attachmentPath), { recursive: true, force: true }).catch(() => undefined);
   }
 }
 

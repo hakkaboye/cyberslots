@@ -122,6 +122,7 @@ import {
   isPasswordPendingEntryBlocked,
   isTabActionAllowed,
   isTabAnnotateAllowed,
+  isTabGuardReadyForCapture,
   isTabIsolated,
   isTabIsolatedOrTainted,
   isTabTainted,
@@ -2336,6 +2337,7 @@ export class WebBrowserService {
       flags: () => this.captureFlags(tab),
       init: (epoch) => this.initDebugger(g, tab, epoch),
       debugger: () => tab.dbg ?? tab.view?.webContents.debugger ?? null,
+      extraReady: () => isTabGuardReadyForCapture(tab),
       onInvalidated: () => this.agentTargetsNotify?.(),
     });
     await ensureCaptureInit(tab, driver);

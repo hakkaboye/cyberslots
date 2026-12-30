@@ -258,6 +258,8 @@ export interface CaptureInitHost {
   init(epoch: number): Promise<void>;
   /** 作废时要摘的 debugger（生产 = `tab.dbg ?? tab.view?.webContents.debugger`）。 */
   debugger(): CaptureDebugger | null;
+  /** 可选附加就绪条件（如隔离页签须等待剪贴板守卫布防完成）。 */
+  extraReady?(): boolean;
   /** 作废成功后的通知（生产 = agentTargetsNotify：桥侧摘目标）。 */
   onInvalidated?(): void;
 }
@@ -278,7 +280,10 @@ export function createCaptureInitDriver(
   host: CaptureInitHost,
 ): CaptureInitDriver {
   return {
-    isReady: () => !!tab.dbg?.isAttached() && isCaptureReady(host.flags()),
+    isReady: () =>
+      !!tab.dbg?.isAttached() &&
+      isCaptureReady(host.flags()) &&
+      (host.extraReady ? host.extraReady() : true),
     start: (epoch) => host.init(epoch),
     invalidate: (epoch, pending) => {
       const dbg = host.debugger();

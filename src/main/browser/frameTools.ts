@@ -181,6 +181,11 @@ export async function resolveChainFrame(page: Page, chain: readonly string[]): P
   return current;
 }
 
+const pendingFrameProbes = new WeakMap<
+  Frame,
+  Map<string, Promise<boolean | { hit?: boolean; syntaxError?: boolean }>>
+>();
+
 async function findMatchingFrame(
   frames: readonly Frame[],
   main: Frame,
@@ -188,16 +193,32 @@ async function findMatchingFrame(
 ): Promise<{ found: boolean; frame?: Frame; invalidCss?: boolean }> {
   const probeFrame = async (f: Frame): Promise<{ hit: boolean; invalidCss?: boolean }> => {
     try {
-      // 限时 2s：防异常/挂起子帧（如已销毁 blob: 帧或慢速跨站 iframe）导致 Playwright frame.evaluate 永久阻塞
-      const res = await withTimeout(
-        invokePageFn<boolean | { hit?: boolean; syntaxError?: boolean }>(
+      // 单飞去重 + 限时 2s：若某异常/挂起子帧的上次 frame.evaluate 仍在途，直接复用原 Promise，
+      // 防止 wait_for / 重复动作轮询持续叠加未取消的底层 CDP 求值请求。
+      let bySel = pendingFrameProbes.get(f);
+      if (!bySel) {
+        bySel = new Map();
+        pendingFrameProbes.set(f, bySel);
+      }
+      let inflight = bySel.get(selector);
+      if (!inflight) {
+        inflight = invokePageFn<boolean | { hit?: boolean; syntaxError?: boolean }>(
           f,
           "(s) => { try { return { hit: !!document.querySelector(s) }; } catch (e) { return { hit: false, syntaxError: e?.name === 'SyntaxError' }; } }",
           selector,
-        ),
-        2_000,
-        "FRAME_PROBE_TIMEOUT",
-      );
+        );
+        const tracked = inflight;
+        bySel.set(selector, tracked);
+        const clearTracked = (): void => {
+          const cur = pendingFrameProbes.get(f);
+          if (cur?.get(selector) === tracked) {
+            cur.delete(selector);
+            if (cur.size === 0) pendingFrameProbes.delete(f);
+          }
+        };
+        void tracked.then(clearTracked, clearTracked);
+      }
+      const res = await withTimeout(inflight, 2_000, "FRAME_PROBE_TIMEOUT");
       if (res === true || (typeof res === "object" && res !== null && res.hit === true)) {
         return { hit: true };
       }

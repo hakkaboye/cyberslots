@@ -23,6 +23,7 @@ import { currentDocumentErrorTexts } from '../util/documentEvidence';
 import { log } from '../log/logger';
 import {
   canKeepRecordedStep,
+  cleanupAnnotationTempFiles,
   filterTabDebugSnapshot,
   isNotifyTabBlocked,
   isRecorderTabBlocked,
@@ -577,6 +578,7 @@ export class WebAnnotationRecorder {
         if (epoch !== undefined && epoch > 0) throw new Error('stale-epoch');
         return;
       }
+      if (isTabTainted(latestTab, this.registry())) return;
       if (latestTab.recording) await this.applyRecordStateUnlockedClearHelper(g, latestTab);
       await drainTabRecordSteps(latestTab);
       resetRecordState(latestTab, keepCrops);
@@ -968,6 +970,7 @@ export class WebAnnotationRecorder {
       frameStale: typeof data.frameHash === 'string' && data.frameHash !== data.enableHash,
       createdAt: Date.now(),
     };
+    if (!isTabReadStillClean(tab, genBefore, this.registry())) return;
     try {
       const rawImages = Array.isArray(data.images) ? (data.images as unknown[]) : [];
       const pastedPaths: string[] = [];
@@ -995,7 +998,10 @@ export class WebAnnotationRecorder {
         'window.__cyberAnnotate && window.__cyberAnnotate.restoreOverlay && window.__cyberAnnotate.restoreOverlay()',
       ).catch(() => undefined);
     }
-    if (!isTabReadStillClean(tab, genBefore, this.registry())) return;
+    if (!isTabReadStillClean(tab, genBefore, this.registry())) {
+      await cleanupAnnotationTempFiles(ann.pastedPaths, ann.attachmentPath);
+      return;
+    }
     const evt: WebAnnotationEvent = { sessionId: g.sessionId, action, annotation: ann };
     if (action === 'collect') {
       this.annotationsOf(g).push(ann);

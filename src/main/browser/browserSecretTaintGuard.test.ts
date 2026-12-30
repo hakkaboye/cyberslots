@@ -24,6 +24,7 @@ import {
   buildSanitizedFocusPanelFields,
   captureNowWithTaintGuard,
   checkSecretPlaceholderUsage,
+  evaluateInLockTaintTransition,
   evaluateTaintedToolPolicy,
   executeSecretFill,
   getSecretCredentialsCapability,
@@ -970,6 +971,147 @@ describe("browserSecretTaintGuard (Wave 4 Step 4.1c)", () => {
       // ATOMIC_SECRET_FILL_FN_DECL 使用原生 HTMLInputElement.prototype type getter 与显式 http(s) 协议校验
       expect(ATOMIC_SECRET_FILL_FN_DECL).toContain('getOwnPropertyDescriptor(HTMLInputElement.prototype, "type")');
       expect(ATOMIC_SECRET_FILL_FN_DECL).toContain('proto !== "http:" && proto !== "https:"');
+    });
+
+    it("Round-2 回归（antigravity P1-1 / P3-8 + kimi P1-1/2/3/4）：普通活动页下 new_page(isolatedContext) 阻断、handle_dialog 救援白名单、锁内目标漂移拦截与 --debug-port", async () => {
+      const host = makeBuiltinHostStub();
+      const registry = new SecretContextRegistry();
+      const ledger = newPageLedger();
+      const bucket = createSessionBucket();
+      const ctxId = formatBuiltinSecretContextId("iso-agent-n:s1:secret-e2e");
+      registry.markTainted(ctxId, { sessionId: "s1", reason: "secret-fill" });
+
+      const normalPage = makeFakePage("https://public.example/home");
+      const taintedPage = makeFakePage("https://secret.example/login");
+      const recNormal = ledger.bind(normalPage, { origin: "builtin", owner: "s1", ownsPage: true });
+      ledger.bind(taintedPage, { origin: "builtin", owner: "s1", ownsPage: true });
+      bucket.setActivePage(normalPage, recNormal.id);
+      bucket.ensurePageSession(normalPage);
+      bucket.ensurePageSession(taintedPage).secretContextId = ctxId;
+      const pages = new Map([["s1", bucket]]);
+
+      // A-P1-1: 活动页是普通页时，new_page({ isolatedContext: 'secret-e2e', initScript }) 必须仍解析为已 tainted 的 ctxId 并被策略拦截
+      expect(
+        resolveToolSecretContextId(host, pages, ledger, "s1", {
+          isolatedContext: "secret-e2e",
+          initScript: "window.__PWN = 1",
+        }),
+      ).toBe(ctxId);
+      expect(evaluateTaintedToolPolicy("new_page", { isolatedContext: "secret-e2e" }).allowed).toBe(false);
+
+      // A-P1-1 (managed defense-in-depth): ManagedIsolatedContextTracker.createOrReuse 拒绝复用已 tainted 的具名上下文
+      const managedTracker = new ManagedIsolatedContextTracker(registry);
+      const fakeCtx = { on: vi.fn(), pages: vi.fn(() => []), close: vi.fn(async () => undefined) } as unknown as BrowserContext;
+      const mMeta = await managedTracker.createOrReuse({
+        sessionId: "s1",
+        ref: bucket,
+        isolatedSpec: "m-secret",
+        browser: { newContext: async () => fakeCtx },
+        isBucketCurrent: () => true,
+        staleSessionError: () => new Error("stale"),
+      });
+      registry.markTainted(mMeta.secretContextId!, { sessionId: "s1", reason: "secret-fill" });
+      await expect(
+        managedTracker.createOrReuse({
+          sessionId: "s1",
+          ref: bucket,
+          isolatedSpec: "m-secret",
+          browser: { newContext: async () => fakeCtx },
+          isBucketCurrent: () => true,
+          staleSessionError: () => new Error("stale"),
+        }),
+      ).rejects.toThrow(/受保护盲态|tainted/i);
+
+      // K-P1-2: handle_dialog 允许在盲态下救援（防 click->alert + close_page 死锁）
+      expect(evaluateTaintedToolPolicy("handle_dialog", { action: "dismiss" }).allowed).toBe(true);
+
+      // K-P1-4: 活动页 tainted 时，显式 select_page({ pageId: normalPage }) 在锁内不得借用活动页污点被误拒
+      bucket.setActivePage(taintedPage, ledger.idOf(taintedPage));
+      const selNormal = evaluateInLockTaintTransition({
+        host,
+        pages,
+        ledger,
+        sessionId: "s1",
+        toolName: "select_page",
+        args: { pageId: recNormal.id },
+        targetPage: taintedPage, // 模拟跳过 explicitTarget 后回落到 activePage
+        preLockSecretCtx: undefined,
+        hasPreparedSecretFill: false,
+        secretRegistry: registry,
+      });
+      expect(selNormal.blockedResult).toBeUndefined();
+      expect(selNormal.tainted).toBe(false);
+
+      // K-P1-3: 锁前普通页（preLockSecretCtx=undefined）排队期间活动页漂移到 tainted 页 -> 锁内必须 fail-closed 阻断（零绕过互斥与审批）
+      const drifted = evaluateInLockTaintTransition({
+        host,
+        pages,
+        ledger,
+        sessionId: "s1",
+        toolName: "click",
+        args: { selector: "#btn" },
+        targetPage: taintedPage,
+        preLockSecretCtx: undefined,
+        hasPreparedSecretFill: false,
+        secretRegistry: registry,
+      });
+      expect(drifted.blockedResult?.isError).toBe(true);
+
+      // K-P1-1: prepareSecretFill 在 driver.isDebuggerAttached(wcId) === false（含剪贴板守卫未就绪）时必须拒绝
+      const unguardedHost: BuiltinBrowserHostLike = {
+        ...makeBuiltinHostStub(),
+        agentListTabs: () => [
+          {
+            targetId: "t1",
+            sessionId: "s1",
+            webContentsId: 77,
+            url: "https://secret.example/login",
+            title: "Login",
+            tabId: "tab-1",
+            epoch: 1,
+            owner: "agent",
+            active: true,
+            visible: false,
+            secretContextId: ctxId,
+          },
+        ],
+        agentIsDebuggerAttached: () => false,
+      };
+      const store = new SecretCredentialStore({
+        filePath: join(tmpDir, "s-unready.json"),
+        crypto: makeFakeCrypto().crypto,
+      });
+      const cred = await store.saveCredential({ label: "x", origin: "https://secret.example", secret: "pw-123" });
+      const leases = new ScopedTestLeaseManager(store);
+      const regFresh = new SecretContextRegistry();
+      const lease = await leases.issueLease({
+        sessionId: "s1",
+        credentialId: cred.id,
+        confirmedByUser: true,
+      });
+      const prepUnready = prepareSecretFill({
+        sessionId: "s1",
+        args: { selector: "#pw", value: lease.placeholder },
+        host: unguardedHost,
+        pages,
+        page: taintedPage,
+        secretRegistry: regFresh,
+        store,
+        leaseManager: leases,
+        probe: cleanProbe(),
+      });
+      expect(prepUnready.ok).toBe(false);
+      if (!prepUnready.ok) expect(prepUnready.errorCode).toBe("SECRET_DEBUGGER_NOT_ATTACHED");
+      expect(regFresh.isContextTainted(ctxId)).toBe(false);
+
+      // A-P3-8: --debug-port 别名触发 main-process-inspector-active
+      expect(
+        getSecretCredentialsCapability({
+          host,
+          store: { isEncryptionAvailable: () => true },
+          probe: cleanProbe({ execArgv: () => ["--debug-port=9229"] }),
+        }),
+      ).toEqual({ available: false, reason: "main-process-inspector-active" });
     });
   });
 });

@@ -126,6 +126,7 @@ const TAINTED_BLOCKED_CDP_EXACT: ReadonlySet<string> = new Set([
 const TAINTED_BLOCKED_CDP_PREFIXES: readonly string[] = [
   'Storage.',
   'DOMStorage.',
+  'DOMSnapshot.',
   'IndexedDB.',
   'CacheStorage.',
   'Accessibility.',
@@ -519,6 +520,7 @@ export class BuiltinBridgeModel {
         }
       }
       for (const ses of [...this.sessions.values()]) {
+        if (!this.sessions.has(ses.id)) continue;
         if (!ses.targetId || !targetIds.has(ses.targetId)) continue;
         this.dropSession(ses.id, ERR_TAINTED_BLOCKED);
         this.transport.send({

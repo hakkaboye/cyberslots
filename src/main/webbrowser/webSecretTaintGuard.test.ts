@@ -25,13 +25,17 @@ import {
   buildIsolatedViewWebPreferences,
   buildPopupGuestWebPreferences,
   canTrustCertOnTab,
+  cleanupAnnotationTempFiles,
   findTabOrGuestByWc,
   handleSelectClientCertificate,
   handleWebContextTainted,
   isActiveTabIsolatedOrTainted,
+  isIsolatedSpecTainted,
   isIsolatedTabLoadBlocked,
   ISOLATED_CLIPBOARD_GUARD_SCRIPT,
   isBlockedIsolatedOrTaintedInput,
+  isTabDebuggerReadyForSecretFill,
+  isTabGuardReadyForCapture,
   isTabIsolatedOrTainted,
   IsolatedPartitionLifecycleTracker,
   registerIsolatedSession,
@@ -903,5 +907,96 @@ describe('webSecretTaintGuard (Wave 4 Step 4.1d)', () => {
         subject: 'CN=RealUserClientCert',
       }),
     );
+  });
+
+  it('Round-2 回归（antigravity P1-2/P2-3/4/5/6 + kimi P1-1/5）：Target.setAutoAttach 失败 fail-closed、预 taint 守卫失败零放行/零污染、resume 超时不触发 onResumed、布尔捕获与就绪复核', async () => {
+    const registry = new SecretContextRegistry();
+    const part = formatBuiltinIsolatedPartition('s1', { kind: 'named', name: 'r2' });
+    const ctxId = formatBuiltinSecretContextId(part);
+
+    // 1. A-P2-5: ISOLATED_CLIPBOARD_GUARD_SCRIPT 使用原始布尔 true 而非 { capture: true }，免疫 Object.prototype.signal/once 污染
+    expect(ISOLATED_CLIPBOARD_GUARD_SCRIPT).toContain("callFn.call(addEvt, targetWin, 'copy', blockCopy, true)");
+    expect(ISOLATED_CLIPBOARD_GUARD_SCRIPT).not.toContain('{ capture: true }');
+
+    // 2. A-P1-2 (main): armIsolatedClipboardGuard 显式要求 Target.setAutoAttach 成功，失败即 fail-closed 标记 preloadError
+    const tabMain = makeTab({ id: 'tab-r2-main', partitionOverride: part, secretContextId: ctxId, frameReady: true, captureReady: true });
+    const badAutoAttachDbg = {
+      sendCommand: vi.fn(async (method: string) => {
+        if (method === 'Target.setAutoAttach') throw new Error('autoattach-denied');
+        return {};
+      }),
+    } as unknown as Electron.Debugger;
+    await expect(armIsolatedClipboardGuard(tabMain, badAutoAttachDbg, registry)).rejects.toThrow('autoattach-denied');
+    expect(tabMain.clipboardGuardReady).toBe(false);
+    expect(tabMain.frameReady).toBe(false);
+    expect(tabMain.captureReady).toBe(false);
+    expect(registry.hasPreloadError(ctxId)).toBe(true);
+
+    // 3. A-P1-2 (grandchild) + A-P2-3/4 (pre-taint): OOPIF 递归 Target.setAutoAttach 失败 -> 返回 false，且即使预 taint 也不发 Runtime.enable、清理 netSessions、触发 onRejected、不调 onResumed
+    const reg2 = new SecretContextRegistry();
+    const tabSub = makeTab({ id: 'tab-r2-sub', partitionOverride: part, secretContextId: ctxId });
+    const subCalls: string[] = [];
+    tabSub.dbg = {
+      sendCommand: vi.fn(async (method: string, _params?: unknown, sid?: string) => {
+        subCalls.push(`${method}@${sid ?? 'root'}`);
+        if (method === 'Target.setAutoAttach') throw new Error('child-autoattach-failed');
+        return {};
+      }),
+    } as unknown as Electron.Debugger;
+    const rejectedSids: string[] = [];
+    const resumedSids: string[] = [];
+    const okSub = await onAttachedToTarget(
+      tabSub,
+      { sessionId: 'oopif-r2-1', targetInfo: { type: 'iframe', url: '' } },
+      {
+        beforeIframeResume: (sid, url) => armIsolatedSubtargetClipboardGuard(tabSub, tabSub.dbg, sid, reg2, url),
+        isTainted: () => false, // 预 taint 也必须 fail-closed！
+        onResumed: (sid) => { resumedSids.push(sid); },
+        onRejected: (sid) => { rejectedSids.push(sid); },
+      },
+    );
+    expect(okSub).toBe(false);
+    expect(reg2.hasPreloadError(ctxId)).toBe(true);
+    expect(rejectedSids).toEqual(['oopif-r2-1']);
+    expect(resumedSids).toEqual([]);
+    expect(tabSub.netSessions.has('oopif-r2-1')).toBe(false);
+    expect(tabSub.netDisabledSessions.has('oopif-r2-1')).toBe(true);
+    expect(subCalls).not.toContain('Runtime.enable@oopif-r2-1');
+    expect(subCalls).not.toContain('Runtime.runIfWaitingForDebugger@oopif-r2-1');
+
+    // 3b. A-P2-3: reattach 到已提交的非空 OOPIF 文档（targetUrl 非空）时触发 Runtime.evaluate 补防
+    const reattachCalls: string[] = [];
+    tabSub.dbg = {
+      sendCommand: vi.fn(async (method: string) => {
+        reattachCalls.push(method);
+        return {};
+      }),
+    } as unknown as Electron.Debugger;
+    expect(await armIsolatedSubtargetClipboardGuard(tabSub, tabSub.dbg, 'oopif-re', reg2, 'https://cross.example/frame')).toBe(true);
+    expect(reattachCalls).toContain('Runtime.evaluate');
+
+    // 4. K-P1-1: 隔离页签未设置 clipboardGuardReady 时 isTabGuardReadyForCapture 与 isTabDebuggerReadyForSecretFill 均返回 false
+    const attachedDbg = { isAttached: () => true } as unknown as Electron.Debugger;
+    const unreadyIso = makeTab({ partitionOverride: part, secretContextId: ctxId, dbg: attachedDbg, clipboardGuardReady: false });
+    expect(isTabGuardReadyForCapture(unreadyIso)).toBe(false);
+    expect(isTabDebuggerReadyForSecretFill(unreadyIso)).toBe(false);
+    unreadyIso.clipboardGuardReady = true;
+    expect(isTabGuardReadyForCapture(unreadyIso)).toBe(true);
+    expect(isTabDebuggerReadyForSecretFill(unreadyIso)).toBe(true);
+    expect(isIsolatedSpecTainted({ secretContextId: ctxId }, registry)).toBe(false);
+    registry.markTainted(ctxId, { sessionId: 's1', reason: 'secret-fill' });
+    expect(isIsolatedSpecTainted({ secretContextId: ctxId }, registry)).toBe(true);
+
+    // 5. A-P2-6: cleanupAnnotationTempFiles 清理已落盘粘贴图与裁图目录（无异常）
+    const tmpDir = mkdtempSync(join(tmpdir(), 'cs-ann-clean-'));
+    const pasteFile = join(tmpDir, 'paste.png');
+    const cropDir = mkdtempSync(join(tmpdir(), 'cs-ann-crop-'));
+    const cropFile = join(cropDir, 'crop.png');
+    const { writeFileSync, existsSync } = await import('node:fs');
+    writeFileSync(pasteFile, 'x');
+    writeFileSync(cropFile, 'y');
+    await cleanupAnnotationTempFiles([pasteFile], cropFile);
+    expect(existsSync(pasteFile)).toBe(false);
+    expect(existsSync(cropDir)).toBe(false);
   });
 });

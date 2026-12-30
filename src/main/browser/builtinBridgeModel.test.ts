@@ -563,4 +563,46 @@ describe('BuiltinBridgeModel · Wave 4 Step 4.1b Channel F 污点门控', () => 
     await pending;
     expect(hd.responses.find((r) => r.id === 2)?.error?.message).toBe(ERR_TAINTED_BLOCKED);
   });
+
+  it('Round-2 A-P3-9：DOMSnapshot.* 纳入 tainted 阻断列表，且 diagnosticTcp onContextTainted 级联清理页签与 OOPIF 时绝不重复发射 Target.detachedFromTarget', async () => {
+    expect(isTaintedBlockedCdpMethod('DOMSnapshot.captureSnapshot')).toBe(true);
+    expect(isTaintedBlockedCdpMethod('DOMSnapshot.getSnapshot')).toBe(true);
+
+    const ctxId = 'builtin:iso-agent-e:s1:99';
+    const t: BuiltinBridgeTarget = { ...makeTarget(65), secretContextId: ctxId };
+    const h = makeTaintHarness([t], { diagnosticTcp: true });
+    h.setOopifs([
+      {
+        sessionId: 'child-65',
+        targetId: 'iframe-65',
+        type: 'iframe',
+        url: 'https://sub.example/frame',
+        title: 'Sub',
+        secretContextId: ctxId,
+      },
+    ]);
+
+    await h.model.dispatchCommand(1, 'Target.attachToTarget', { targetId: t.targetId, flatten: true });
+    const pageSes = (h.responses.find((r) => r.id === 1)?.result as { sessionId?: string } | undefined)?.sessionId!;
+    expect(pageSes).toBeTruthy();
+    await h.model.dispatchCommand(2, 'Target.setAutoAttach', { autoAttach: true }, pageSes);
+    const oopifAttach = h.sentFrames.find(
+      (f) => f.method === 'Target.attachedToTarget' && f.sessionId === pageSes,
+    );
+    const oopifSes = (oopifAttach?.params as { sessionId?: string } | undefined)?.sessionId!;
+    expect(oopifSes).toBeTruthy();
+
+    h.sentFrames.length = 0;
+    h.settled.length = 0;
+    h.registry.markTainted(ctxId, { sessionId: 's1', origin: 'https://a.example', reason: 'secret-fill' });
+    h.model.onContextTainted(ctxId);
+
+    // 父会话 detach 级联清理子 OOPIF 会话后，不得在已死父会话上对子 OOPIF 补发多余/陈旧的 detachedFromTarget
+    const detachFrames = h.sentFrames.filter((f) => f.method === 'Target.detachedFromTarget');
+    expect(detachFrames).toHaveLength(1);
+    expect((detachFrames[0]?.params as { sessionId?: string } | undefined)?.sessionId).toBe(pageSes);
+    expect(h.settled.some((s) => s.sessionId === pageSes && s.message === ERR_TAINTED_BLOCKED)).toBe(true);
+    expect(h.settled.some((s) => s.sessionId === oopifSes && s.message === ERR_TAINTED_BLOCKED)).toBe(true);
+    expect(h.model.sessionCount()).toBe(0);
+  });
 });

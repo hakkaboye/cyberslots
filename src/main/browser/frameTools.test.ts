@@ -9,6 +9,7 @@ import {
   extractContentInFrames,
   fillInFrames,
   hoverInFrames,
+  probeFrameForSelector,
   resolveSelectorPointInFrames,
   splitFrameSelector,
   waitForSelectorInFrames,
@@ -364,5 +365,52 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
     expect(value).toBe(42);
     expect(seen).not.toContain("eval(");
     expect(seen).toContain("const __fn");
+  });
+
+  it("Round-2 K-P2-6：findMatchingFrame 对挂起子帧的单飞去重防止 2s 超时后叠压 frame.evaluate，落定后正常恢复探测", async () => {
+    vi.useFakeTimers();
+    try {
+      const mainPage = new FakePage("dedup-main", {
+        evaluate: () => ({ hit: false }),
+      });
+      let resolveFirst!: (val: { hit: boolean }) => void;
+      let calls = 0;
+      const childEval = vi.fn(() => {
+        calls++;
+        if (calls === 1) {
+          return new Promise<{ hit: boolean }>((r) => {
+            resolveFirst = r;
+          });
+        }
+        return Promise.resolve({ hit: true });
+      });
+      const childFrame = {
+        url: () => "https://wedged.example/child",
+        evaluate: childEval,
+      } as unknown as Frame;
+      mainPage.frames = () => [mainPage as unknown as Frame, childFrame];
+
+      // 第一次探测挂起并在 2s 后超时
+      const p1 = probeFrameForSelector(mainPage as unknown as Page, "#slow-btn");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await p1).toEqual({ frame: undefined, leafSelector: "#slow-btn" });
+      expect(childEval).toHaveBeenCalledTimes(1);
+
+      // 在上次求值仍在途期间重复探测：复用单飞 Promise，不得追加第二次 evaluate
+      const p2 = probeFrameForSelector(mainPage as unknown as Page, "#slow-btn");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await p2).toEqual({ frame: undefined, leafSelector: "#slow-btn" });
+      expect(childEval).toHaveBeenCalledTimes(1);
+
+      // 上次在途求值最终落定后，单飞登记被清除；下一次探测正常发起并命中子帧
+      resolveFirst({ hit: false });
+      await Promise.resolve();
+      await Promise.resolve();
+      const res3 = await probeFrameForSelector(mainPage as unknown as Page, "#slow-btn");
+      expect(res3).toEqual({ frame: childFrame, leafSelector: "#slow-btn" });
+      expect(childEval).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

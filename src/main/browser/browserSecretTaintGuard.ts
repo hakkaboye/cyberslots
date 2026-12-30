@@ -23,6 +23,8 @@ import type { BrowserActionPreview, BrowserPanelState, EngineId } from "@shared/
 
 import { L } from "../i18n";
 import {
+  formatBuiltinIsolatedPartition,
+  formatBuiltinSecretContextId,
   formatManagedSecretContextId,
   type SecretContextId,
   type SecretContextRegistry,
@@ -84,7 +86,7 @@ export class SecretGuardError extends Error {
   }
 }
 
-const INSPECT_FLAG_RE = /^--inspect(?:-(?:brk(?:-node)?|port|wait|publish-uid))?(?:=|$)/;
+const INSPECT_FLAG_RE = /^--(?:inspect(?:-(?:brk(?:-node)?|port|wait|publish-uid))?|debug-port)(?:=|$)/;
 const INSPECT_SWITCHES = [
   "inspect",
   "inspect-brk",
@@ -92,6 +94,7 @@ const INSPECT_SWITCHES = [
   "inspect-port",
   "inspect-wait",
   "inspect-publish-uid",
+  "debug-port",
 ] as const;
 
 const HOST_DEBUG_FLAG_RE = /^--(?:remote-debugging-port|remote-debugging-pipe|log-net-log)(?:=|$)/;
@@ -275,6 +278,7 @@ export const BLIND_MODE_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   "navigate_page",
   "close_page",
   "press_key",
+  "handle_dialog",
 ]);
 
 export const BLIND_MODE_SAFE_KEYS: ReadonlySet<string> = new Set([
@@ -389,6 +393,19 @@ export function resolveToolSecretContextId(
     }
     // 显式传入 pageId 但该页不属于本会话隔离上下文：绝不借用活动页污点身份
     return undefined;
+  }
+  // 具名 `args.isolatedContext`（如 `new_page({ isolatedContext: 'secret-e2e', initScript })`）：
+  // 即使当前活动页切回了普通页，也必须按具名隔离上下文精确推导 SecretContextId，阻断对已 tainted 上下文的脚本注入或新建页签。
+  const namedIsolated =
+    typeof args.isolatedContext === "string" && args.isolatedContext.trim()
+      ? args.isolatedContext.trim()
+      : undefined;
+  if (namedIsolated) {
+    return driver.isBuiltin
+      ? formatBuiltinSecretContextId(
+          formatBuiltinIsolatedPartition(sessionId, { kind: "named", name: namedIsolated }),
+        )
+      : formatManagedSecretContextId(sessionId, `name:${namedIsolated}`);
   }
   const active = bucket?.activePage();
   if (active) {
@@ -699,6 +716,15 @@ export function prepareSecretFill(opts: {
     return fail(
       "SECRET_TARGET_UNAVAILABLE",
       L("无法解析隔离页签原生 webContentsId，拒绝秘密填充", "Could not resolve native webContentsId for isolated tab"),
+    );
+  }
+  if (driver.isDebuggerAttached && !driver.isDebuggerAttached(liveTab.webContentsId)) {
+    return fail(
+      "SECRET_DEBUGGER_NOT_ATTACHED",
+      L(
+        "隔离页签调试器或剪贴板守卫尚未就绪，拒绝秘密填充",
+        "Isolated tab debugger or clipboard guard is not ready",
+      ),
     );
   }
 
@@ -1113,6 +1139,14 @@ export class ManagedIsolatedContextTracker {
       ? `ephemeral:${(ref.isolatedSeq = (ref.isolatedSeq ?? 0) + 1)}`
       : `name:${trimmedName}`;
     const secretContextId = formatManagedSecretContextId(sessionId, key);
+
+    if (!ephemeral && this.secretRegistry?.isContextTainted(secretContextId)) {
+      throw new SecretGuardError(
+        "TAINTED_CONTEXT_BLOCKED",
+        "tainted-isolated-context",
+        L("目标隔离上下文已进入受保护盲态，禁止复用新建页签", "Target isolated context is tainted; creating new tabs in it is blocked"),
+      );
+    }
 
     if (!ephemeral) {
       const pendingClose = this.closingContexts.get(secretContextId);
@@ -1571,4 +1605,90 @@ export function recheckTaintBeforeDispatch(opts: {
   const verdict = evaluateTaintedToolPolicy(opts.toolName, opts.args, opts.pageId);
   if (verdict.allowed) return { blocked: false };
   return { blocked: true, result: verdict.result, errorCode: verdict.errorCode };
+}
+
+/**
+ * 锁内目标页污点复核与跨上下文漂移阻断（同时收口 K-P1-3 与 K-P1-4，零新增 `toolPipeline.ts` 分支）：
+ * 1. 当调用显式传入 `args.pageId` 但跳过 `explicitTarget`（`select_page`/`show_page`/`close_page`）时，
+ *    按 `args.pageId` 独立查账本，绝不回落至活动 tainted 页借用污点身份；
+ * 2. 当无显式 `pageId` 的页操作工具在入锁排队期间因活动页切变落入未持读锁且未走 tainted 审批的新隔离/tainted 上下文时，
+ *    fail-closed 拒绝（零嵌套取锁、零死锁、零绕过 P0-2 互斥与逐次审批）。
+ */
+export function evaluateInLockTaintTransition(opts: {
+  host: BrowserHostLike;
+  pages: ReadonlyMap<string, SessionBucket>;
+  ledger: PageLedger;
+  sessionId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  explicitTargetPage?: Page;
+  explicitTargetPageId?: string;
+  targetPage?: Page;
+  preLockSecretCtx: SecretContextId | undefined;
+  hasPreparedSecretFill: boolean;
+  secretRegistry: SecretContextRegistry | undefined;
+}): {
+  secretCtxId: SecretContextId | undefined;
+  tainted: boolean;
+  blockedResult?: PageToolResult;
+} {
+  const { toolName, args, preLockSecretCtx, secretRegistry } = opts;
+  const explicitPageId =
+    opts.explicitTargetPageId ??
+    (typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined);
+  // 若显式传了 pageId 但未走 explicitTarget（如 select_page/show_page/close_page），传 resolvedPage=undefined
+  // 交由 resolveToolSecretContextId 按 args.pageId 解析，绝不借用活动页 targetPage 的污点身份！
+  const resolvedPageForCtx = opts.explicitTargetPage
+    ? opts.explicitTargetPage
+    : explicitPageId
+      ? undefined
+      : opts.targetPage;
+  const lockSecretCtx =
+    toolName === "new_page"
+      ? preLockSecretCtx
+      : resolveToolSecretContextId(
+          opts.host,
+          opts.pages,
+          opts.ledger,
+          opts.sessionId,
+          args,
+          resolvedPageForCtx,
+        );
+  const pageIdForErr = explicitPageId ?? (opts.targetPage ? opts.ledger.idOf(opts.targetPage) : undefined);
+
+  // 锁内目标漂移到未持 secretContext 读锁的隔离/tainted 上下文（排除 session 级列表/能力/新建与已 prepareSecretFill 的秘密填充）
+  const driftedToUnheldIsolated =
+    Boolean(lockSecretCtx) &&
+    lockSecretCtx !== preLockSecretCtx &&
+    !opts.hasPreparedSecretFill &&
+    toolName !== "list_pages" &&
+    toolName !== "get_capabilities" &&
+    toolName !== "new_page" &&
+    toolName !== "handle_dialog";
+  if (driftedToUnheldIsolated) {
+    return {
+      secretCtxId: lockSecretCtx,
+      tainted: Boolean(secretRegistry?.isContextTainted(lockSecretCtx)),
+      blockedResult: markSkipErrorEnvProbe(
+        textResult(
+          JSON.stringify({
+            ok: false,
+            errorCode: "TAINTED_CONTEXT_BLOCKED",
+            ...(pageIdForErr ? { pageId: pageIdForErr } : {}),
+          }),
+          true,
+        ),
+      ),
+    };
+  }
+
+  const effectiveCtx = lockSecretCtx ?? preLockSecretCtx;
+  if (effectiveCtx && secretRegistry?.isContextTainted(effectiveCtx)) {
+    const verdict = evaluateTaintedToolPolicy(toolName, args, pageIdForErr);
+    if (!verdict.allowed) {
+      return { secretCtxId: effectiveCtx, tainted: true, blockedResult: verdict.result };
+    }
+    return { secretCtxId: effectiveCtx, tainted: true };
+  }
+  return { secretCtxId: effectiveCtx, tainted: opts.hasPreparedSecretFill };
 }

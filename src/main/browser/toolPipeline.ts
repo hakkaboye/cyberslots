@@ -30,12 +30,12 @@ import { log } from "../log/logger";
 import type { RecordActionTaintOptions } from "./actionHistory";
 import {
   checkSecretPlaceholderUsage,
+  evaluateInLockTaintTransition,
   evaluateTaintedToolPolicy,
   extractSanitizedErrorCode,
   prepareSecretFill,
   recheckTaintBeforeDispatch,
   resolveEndedTaintState,
-  resolvePageSecretContextId,
   resolveToolSecretContextId,
   sanitizeTaintedToolResult,
   taintedActionSummary,
@@ -862,24 +862,32 @@ export class ToolPipeline {
           resolveToolSecretContextId(h.host, h.pages, h.ledger, sessionId, args, secretTargetPage) ??
           secretCtxId;
         if (writerCtxId && h.sessionGate.acquireSecretContextWrite) {
-          // 写者优先排他锁：严格先于 prepareSecretFill(markTainted) 排空同上下文全部在途跨页动作
+          // 写者优先排他锁：严格先于 prepareSecretFill(markTainted) 排空同上下文全部在途跨页动作；
+          // markTainted 落稳后立即释放排他写锁（绝不跨人工审批挂起阻塞 list_pages / close_page / handle_dialog）。
           releaseSecretWrite = await h.sessionGate.acquireSecretContextWrite(
             writerCtxId,
             abortCtl.signal,
           );
           execution.holdsSecretContextWrite = true;
         }
-        const prep = prepareSecretFill({
-          sessionId,
-          args,
-          host: h.host,
-          pages: h.pages,
-          page: secretTargetPage,
-          secretRegistry: h.secretRegistry,
-          store: h.secretStore,
-          leaseManager: h.secretLeaseManager,
-          probe: h.secretGuardProbe,
-        });
+        let prep: ReturnType<typeof prepareSecretFill>;
+        try {
+          prep = prepareSecretFill({
+            sessionId,
+            args,
+            host: h.host,
+            pages: h.pages,
+            page: secretTargetPage,
+            secretRegistry: h.secretRegistry,
+            store: h.secretStore,
+            leaseManager: h.secretLeaseManager,
+            probe: h.secretGuardProbe,
+          });
+        } finally {
+          releaseSecretWrite?.();
+          releaseSecretWrite = undefined;
+          execution.holdsSecretContextWrite = false;
+        }
         if (!prep.ok) {
           error = prep.errorCode;
           return prep.result;
@@ -1375,25 +1383,25 @@ export class ToolPipeline {
               const dialogBlocked = evaluatePendingDialogGuard(targetPs, targetPage, def.name, args);
               if (dialogBlocked) return normalizeToolRunOutcome(dialogBlocked);
 
-              const lockSecretCtx =
-                resolvePageSecretContextId(
-                  sessionBucket,
-                  targetPage,
-                  resolvePageDriver(h.host),
-                  sessionId,
-                ) ?? secretCtxId;
-              if (lockSecretCtx && h.secretRegistry?.isContextTainted(lockSecretCtx)) {
-                secretCtxId = lockSecretCtx;
-                taintedCall = true;
-                syncTaintToExecution();
-                const lockTaintVerdict = evaluateTaintedToolPolicy(
-                  def.name,
-                  args,
-                  targetPage ? h.ledger.idOf(targetPage) : undefined,
-                );
-                if (!lockTaintVerdict.allowed) {
-                  return normalizeToolRunOutcome(lockTaintVerdict.result);
-                }
+              const lockTaint = evaluateInLockTaintTransition({
+                host: h.host,
+                pages: h.pages,
+                ledger: h.ledger,
+                sessionId,
+                toolName: def.name,
+                args,
+                explicitTargetPage: execution.explicitTarget?.page,
+                explicitTargetPageId: execution.explicitTarget?.pageId,
+                targetPage,
+                preLockSecretCtx: secretCtxId,
+                hasPreparedSecretFill: Boolean(execution.preparedSecretFill),
+                secretRegistry: h.secretRegistry,
+              });
+              secretCtxId = lockTaint.secretCtxId;
+              taintedCall = lockTaint.tainted;
+              syncTaintToExecution();
+              if (lockTaint.blockedResult) {
+                return normalizeToolRunOutcome(lockTaint.blockedResult);
               }
 
               if (pendingInlineUpload && !uploadRealPath) {

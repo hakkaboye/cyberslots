@@ -571,15 +571,17 @@ export async function onAttachedToTarget(
   tab: NetCaptureTab,
   params: Record<string, unknown>,
   opts?: {
-    beforeIframeResume?: (sessionId: string) => Promise<boolean>;
+    beforeIframeResume?: (sessionId: string, targetUrl?: string) => Promise<boolean>;
     isTainted?: () => boolean;
     onResumed?: (sessionId: string) => void;
+    onRejected?: (sessionId: string) => void;
   },
 ): Promise<boolean> {
-  const p = params as { sessionId?: string; targetInfo?: { type?: string } };
+  const p = params as { sessionId?: string; targetInfo?: { type?: string; url?: string } };
   if (!p.sessionId) return false;
   const sid = p.sessionId;
   const targetType = p.targetInfo?.type ?? 'unknown';
+  const targetUrl = typeof p.targetInfo?.url === 'string' ? p.targetInfo.url : undefined;
   tab.netSessions.set(sid, targetType);
   const dbg = tab.dbg;
   if (!dbg) {
@@ -598,12 +600,18 @@ export async function onAttachedToTarget(
       () => new Error(L(`${method} 超时`, `${method} timed out`)),
     );
   let skipResume = false;
+  let resumedOk = false;
   try {
     if (targetType === 'iframe' && opts?.beforeIframeResume) {
-      const guardOk = await opts.beforeIframeResume(sid).catch(() => false);
-      if (!guardOk && opts.isTainted?.()) {
-        // 已 tainted 隔离页的跨站 OOPIF 若剪贴板守卫安装失败：fail-closed 不放行脚本执行
+      const guardOk = await opts.beforeIframeResume(sid, targetUrl).catch(() => false);
+      if (!guardOk) {
+        // 隔离页签跨站 OOPIF 无论预 taint 还是已 tainted，只要剪贴板守卫安装失败一律 fail-closed：
+        // 不启用 Runtime/Network、不放行脚本、清除 netSessions 与上下文缓存，绝不暴露给 Playwright。
         skipResume = true;
+        tab.netSessions.delete(sid);
+        tab.netDisabledSessions.add(sid);
+        opts.onRejected?.(sid);
+        return false;
       }
     }
     if (enableConsoleDomains) {
@@ -626,19 +634,28 @@ export async function onAttachedToTarget(
     tab.netDisabledSessions.add(sid);
   } finally {
     if (!skipResume) {
+      let resumeTimedOut = false;
       try {
         await withDeadline(
           dbg.sendCommand('Runtime.runIfWaitingForDebugger', {}, sid),
           SUBTARGET_ENABLE_TIMEOUT_MS,
-          () => new Error(L('runIfWaitingForDebugger 超时', 'runIfWaitingForDebugger timed out')),
+          () => {
+            resumeTimedOut = true;
+            return new Error(L('runIfWaitingForDebugger 超时', 'runIfWaitingForDebugger timed out'));
+          },
         );
-      } catch { /* 未暂停：no-op */ }
-      if (tab.netSessions.has(sid)) {
+        resumedOk = true;
+      } catch {
+        // 非超时错误（未暂停 / 不支持）视为已放行；若真实超时（底层 CDP 命令仍在途），
+        // 绝不触发 onResumed 暴露给 Playwright，防止 Playwright 并发发出第二次 resume 导致错序/冻结。
+        if (!resumeTimedOut) resumedOk = true;
+      }
+      if (resumedOk && tab.netSessions.has(sid)) {
         opts?.onResumed?.(sid);
       }
     }
   }
-  return !skipResume;
+  return !skipResume && resumedOk;
 }
 
 export function onNetResponse(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {

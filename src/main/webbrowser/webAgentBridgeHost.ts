@@ -35,6 +35,8 @@ import {
   armIsolatedSubtargetClipboardGuard,
   buildAgentNewTabResult,
   buildTabIsolationFields,
+  isIsolatedSpecTainted,
+  isTabDebuggerReadyForSecretFill,
   isTabEligibleForAgentStorage,
   isTabIsolated,
   isTabReadStillClean,
@@ -416,13 +418,16 @@ export class WebAgentBridgeHost {
       // 触发 Chromium OOPIF 导航永久冻结，且会竞态绕过未完成的剪贴板守卫或 skipResume fail-closed。
       void onAttachedToTarget(tab, params, {
         beforeIframeResume: isTabIsolated(tab)
-          ? (sid) => armIsolatedSubtargetClipboardGuard(tab, tab.dbg, sid, reg)
+          ? (sid, targetUrl) => armIsolatedSubtargetClipboardGuard(tab, tab.dbg, sid, reg, targetUrl)
           : undefined,
         isTainted: () => isTabTainted(tab, reg),
         onResumed: () => {
           if (!isTabWebContentsLive(tab, wcId)) return;
           const oopif = this.oopifs.onAttached(wcId, params);
           if (oopif) this.emitOopif(wcId, { kind: 'attached', target: oopif });
+        },
+        onRejected: (sid) => {
+          if (wcId !== undefined) this.execCtxCache.clear(wcId, sid);
         },
       });
       return;
@@ -676,7 +681,7 @@ export class WebAgentBridgeHost {
   }
 
   agentIsDebuggerAttached(webContentsId: number): boolean {
-    return Boolean(this.findTabByWc(webContentsId)?.tab.dbg?.isAttached());
+    return isTabDebuggerReadyForSecretFill(this.findTabByWc(webContentsId)?.tab);
   }
 
   agentGetExecutionContexts(webContentsId: number, targetSessionId?: string) {
@@ -744,6 +749,7 @@ export class WebAgentBridgeHost {
     this.newTabSeqBySession.set(groupSessionId, seq);
     this.lastNewTabFailure.delete(groupSessionId);
     const iso = resolveIsolatedPartitionSpec(sessionId, opts?.isolatedContext, () => ++this.isoSeq);
+    if (isIsolatedSpecTainted(iso, this.registry())) return null;
     await this.env.awaitBeforePartitionReuse?.(iso.partitionOverride);
     let g = this.env.groups.get(groupSessionId);
     const createdNewGroup = !g;

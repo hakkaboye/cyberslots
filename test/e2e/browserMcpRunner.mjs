@@ -924,7 +924,7 @@ async function main() {
         : `LEAKED: ${clipAfterOopif.slice(0, 60)}`,
   );
 
-  // Test post-taint new_page into tainted context is hard-blocked, AND test synchronous main-frame document.open() on pre-opened tainted sibling tab!
+  // Test post-taint new_page into tainted context is hard-blocked BOTH when tainted tab is active AND after switching active tab to normal pageIdA!
   const postTaintNewPage = await browser.execute(SID, 'new_page', {
     url: testbed.urls.secretLogin,
     isolatedContext: 'secret-e2e',
@@ -935,6 +935,21 @@ async function main() {
     'C15g post-taint new_page into tainted context is blocked with TAINTED_CONTEXT_BLOCKED',
     isErr(postTaintNewPage) && textOf(postTaintNewPage).includes('TAINTED_CONTEXT_BLOCKED'),
     textOf(postTaintNewPage).slice(0, 80),
+  );
+  const selNormalWhileTainted = await browser.execute(SID, 'select_page', { pageId: pageIdA });
+  const postTaintNewPageFromNormal = await browser.execute(SID, 'new_page', {
+    url: testbed.urls.secretLogin,
+    isolatedContext: 'secret-e2e',
+    initScript: 'window.__SHOULD_NEVER_RUN = 1;',
+    width: 800,
+    height: 600,
+  });
+  check(
+    'C15g-r2 select_page(normal) succeeds while tainted AND new_page({ isolatedContext: tainted, initScript }) from normal active page is STILL blocked with TAINTED_CONTEXT_BLOCKED',
+    !isErr(selNormalWhileTainted) &&
+      isErr(postTaintNewPageFromNormal) &&
+      textOf(postTaintNewPageFromNormal).includes('TAINTED_CONTEXT_BLOCKED'),
+    `selErr=${isErr(selNormalWhileTainted)} newPage=${textOf(postTaintNewPageFromNormal).slice(0, 80)}`,
   );
 
   await writeClip(CANARY);
