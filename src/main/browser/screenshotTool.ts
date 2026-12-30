@@ -3,17 +3,23 @@
  */
 
 import { lstatSync, type Stats } from "node:fs";
-import { extname, isAbsolute, resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 
-import { pathBaseName } from "@shared/remote";
-import type { FsGuardRule } from "@shared/types";
 import type { CDPSession, Page } from "playwright-core";
 
 import { assertFsEditAllowed, realpathResolved } from "../fs/guard";
+import type { SaveTargetLike } from "../infra/approvalGate";
 import { withTimeout } from "../util/async";
 import { freshCaptureDiag, type BuiltinCaptureDiagnostics } from "../util/captureSurfacePolicy";
 import { isPathWithin } from "../util/pathFlavor";
 import { sanitizeTargetUrl } from "./actionTargetEcho";
+import {
+  saveDeniedText,
+  type SaveDenyReason,
+  type SavePathDeps,
+  type SaveVerdict,
+} from "./artifactBroker";
+export { saveDeniedText, type SaveDenyReason, type SavePathDeps, type SaveVerdict };
 import { resolveUidObjectId, SnapshotTargetStaleError } from "./browserDomTools";
 import { markSkipErrorEnvProbe, pageEnvironmentNote, probePageEnvironment } from "./pageEnvironment";
 import { invokePageFn } from "./pageEval";
@@ -36,7 +42,6 @@ import {
   mimeTypeForFormat,
   type CapturedImageResult,
   type ScreenshotCaptureOptions,
-  type ScreenshotFormat,
 } from "./screenshot";
 import {
   assessStaleScreenshot,
@@ -65,30 +70,9 @@ export {
   validateClipArg,
   validateTakeScreenshotArgs,
 };
-import { textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
+import { saveScreenshotToFile } from "./screenshotSave";
+import { textResult, type PageToolResult } from "./toolResult";
 import { L } from "../i18n";
-
-export type SaveDenyReason =
-  | "invalid"
-  | "no-roots"
-  | "outside-roots"
-  | "symlink"
-  | "not-regular"
-  | "not-directory"
-  | "guard-denied";
-
-export type SaveVerdict =
-  | { ok: true; realPath: string }
-  | { ok: false; reason: SaveDenyReason };
-
-export interface SavePathDeps {
-  /** 允许保存的根目录集合：roots[0] 为会话工作区根（相对路径基准，可为空）。 */
-  roots: readonly string[];
-  guardRules?: FsGuardRule[];
-  allowDirectory?: boolean;
-  /** frames 目录导出等场景：要求目标要么不存在、要么是真实目录（拒绝已存在的普通文件）。 */
-  requireDirectory?: boolean;
-}
 
 function validRoots(roots: readonly string[]): string[] {
   const out: string[] = [];
@@ -171,31 +155,6 @@ export function admitSavePath(rawPath: string, deps: SavePathDeps): SaveVerdict 
   }
 
   return { ok: true, realPath: realTarget };
-}
-
-export function saveDeniedText(reason: SaveDenyReason): string {
-  switch (reason) {
-    case "no-roots":
-      return L(
-        "拒绝保存截图：当前会话未配置可用工作区或保存根目录（相对路径需工作区根目录）",
-        "Screenshot save denied: no workspace or save root configured for this session (relative paths require a workspace root)",
-      );
-    case "outside-roots":
-      return L(
-        "拒绝保存截图：目标路径不在会话工作区、下载或浏览器载荷目录内",
-        "Screenshot save denied: target path is outside the session workspace, downloads, or browser payloads directory",
-      );
-    case "symlink":
-      return L("拒绝保存截图：不允许写入符号链接目标", "Screenshot save denied: refusing to overwrite a symbolic link");
-    case "not-regular":
-      return L("拒绝保存截图：目标路径已存在且不是普通文件", "Screenshot save denied: target exists and is not a regular file");
-    case "not-directory":
-      return L("拒绝保存：frames 格式要求目录路径，目标路径已存在普通文件", "Save denied: frames format requires a directory path, but target is an existing file");
-    case "guard-denied":
-      return L("拒绝保存截图：目标路径命中安全保护规则（fsGuard）", "Screenshot save denied: target path blocked by fsGuard policy");
-    default:
-      return L("拒绝保存截图：无效的文件路径参数", "Screenshot save denied: invalid file path");
-  }
 }
 
 export interface TakeScreenshotHost {
@@ -648,6 +607,7 @@ export async function runTakeScreenshotTool(
   approvedSavePath?: string,
   /** 由 browserToolRunner 显式接线；缺失时超预算只能明确失败，绝不写入 anon 跨会话目录。 */
   sessionId?: string,
+  saveTarget?: SaveTargetLike,
 ): Promise<PageToolResult> {
   const format = resolveScreenshotFormat(args);
   const quality = typeof args.quality === "number" ? args.quality : undefined;
@@ -1150,123 +1110,35 @@ export async function runTakeScreenshotTool(
         );
 
   if (approvedSavePath) {
-    let writeBuf = captured.buffer;
-    let writeFormat = captured.format;
-    let writeBase64 = captured.base64;
-    const ext = extname(approvedSavePath).toLowerCase();
-    const expectedExtFormat: ScreenshotFormat | undefined =
-      ext === ".png" ? "png" : ext === ".jpg" || ext === ".jpeg" ? "jpeg" : ext === ".webp" ? "webp" : undefined;
-    if (expectedExtFormat && expectedExtFormat !== writeFormat) {
-      let converted = false;
-      if (expectedExtFormat === "png" && h.decodeImage && h.encodePng) {
-        try {
-          const decoded = h.decodeImage(writeBuf);
-          const rawPixels = decoded.bitmap ?? decoded.data;
-          if (decoded.width > 0 && decoded.height > 0 && rawPixels) {
-            const bitmapBuf = Buffer.isBuffer(rawPixels)
-              ? rawPixels
-              : Buffer.from(rawPixels.buffer, rawPixels.byteOffset, rawPixels.byteLength);
-            const pngBuf = h.encodePng({ width: decoded.width, height: decoded.height, bitmap: bitmapBuf });
-            if (pngBuf.byteLength > 0) {
-              writeBuf = pngBuf;
-              writeFormat = "png";
-              writeBase64 = pngBuf.toString("base64");
-              converted = true;
-            }
-          }
-        } catch {
-          converted = false;
-        }
-      }
-      if (!converted) {
-        return markSkipErrorEnvProbe(
-          textResult(
-            JSON.stringify(
-              buildScreenshotErrorPayload({
-                code: "SCREENSHOT_FAILED",
-                message: L(
-                  `保存路径扩展名 (${ext}) 与实际截图编码格式 (${writeFormat}) 不匹配且无法无损转换，已拒绝写入错位文件`,
-                  `Save path extension (${ext}) does not match actual screenshot format (${writeFormat}) and conversion failed; refused to write mismatched file`,
-                ),
-                pageId: beforePageId,
-                targetId: builtinTargetId,
-                url: capturedUrl,
-                screenshotMode,
-                env,
-                diag,
-              }),
-            ),
-            true,
-          ),
-        );
-      }
-    }
-    const finalMd5 = writeFormat !== captured.format ? computeBufferMd5(writeBuf) : md5;
-    writeAtomicBinary(approvedSavePath, writeBuf);
-    ref.lastScreenshotProvenanceRecord = {
+    return saveScreenshotToFile({
+      h,
+      ref,
+      page,
+      args,
+      approvedSavePath,
+      saveTarget,
+      captured,
+      md5,
+      captureMd5,
+      captureFormat,
       targetKey,
-      // 保留原始采集帧的 md5 与 format，避免缩放或转存 .png/.webp 后下次采得原始帧无法命中 stale 判定
-      md5: captureMd5,
-      domSignature: env?.domSignature,
-      domSignatureComplete: env?.domSignatureComplete,
-      domSignatureTruncated: env?.domSignatureTruncated,
-      screenshotMode,
-      format: captureFormat,
-      url: capturedUrl,
+      beforePageId,
+      builtinTargetId,
+      capturedUrl,
       capturedAt,
-    };
-    if (
-      h.isCurrent(ref, page) &&
-      writeFormat === "jpeg" &&
-      !clip &&
-      !fullPage &&
-      !captureBeyondViewport
-    ) {
-      ref.screenshot = `data:image/jpeg;base64,${writeBase64}`;
-      ref.screenshotUrl = page.url();
-      ref.screenshotAt = Date.now();
-    }
-    const sc = ref.shotScale;
-    const regionZh = downgradedToViewport
-      ? "视口降级"
-      : typeof args.uid === "number"
-        ? `元素 uid=${args.uid}`
-        : fullPage
-          ? "整页"
-          : "区域";
-    const regionEn = downgradedToViewport
-      ? "viewport fallback"
-      : typeof args.uid === "number"
-        ? `element uid=${args.uid}`
-        : fullPage
-          ? "full-page"
-          : "region";
-    const note =
-      typeof args.uid === "number" || fullPage || clip || captureBeyondViewport
-        ? L(
-            `[screenshot] 已保存${regionZh}截图 [${writeFormat}, ${writeBuf.byteLength} bytes] 至 ${approvedSavePath}（${clipCoordHint}）。`,
-            `[screenshot] Saved ${regionEn} screenshot [${writeFormat}, ${writeBuf.byteLength} bytes] to ${approvedSavePath} (${clipCoordHint}).`,
-          )
-        : sc
-          ? L(
-              `[screenshot] 已保存截图 [${writeFormat}, ${writeBuf.byteLength} bytes] 至 ${approvedSavePath}（像素 ${sc.shotW}x${sc.shotH}，CSS 视口 ${sc.cssW}x${sc.cssH}）。`,
-              `[screenshot] Saved screenshot [${writeFormat}, ${writeBuf.byteLength} bytes] to ${approvedSavePath} (${sc.shotW}x${sc.shotH} px, CSS viewport ${sc.cssW}x${sc.cssH}).`,
-            )
-          : L(
-              `[screenshot] 已保存截图 [${writeFormat}, ${writeBuf.byteLength} bytes] 至 ${approvedSavePath}`,
-              `[screenshot] Saved screenshot [${writeFormat}, ${writeBuf.byteLength} bytes] to ${approvedSavePath}`,
-            );
-    const savedEvidence = buildStructuredEvidence({
-      md5: finalMd5,
-      delivery: "file",
-      size: writeBuf.byteLength,
-      format: writeFormat,
-      filePath: approvedSavePath,
-      artifactId: pathBaseName(approvedSavePath),
+      screenshotMode,
+      env,
+      diag,
+      fullPage,
+      clip,
+      captureBeyondViewport,
+      downgradedToViewport,
+      clipCoordHint,
+      fallbackWarnPrefix,
+      extraBlock,
+      buildEvidence,
+      buildStructuredEvidence,
     });
-    return textResult(
-      `${fallbackWarnPrefix}${note}\n${buildEvidence(finalMd5)}${extraBlock}\n[screenshotEvidence] ${JSON.stringify(savedEvidence)}`,
-    );
   }
 
   if (captured.base64.length > h.maxInlineChars) {
@@ -1284,7 +1156,7 @@ export async function runTakeScreenshotTool(
       const spiller = createPayloadSpiller({
         ...(h.writeBinaryPayload ? { writeBinary: h.writeBinaryPayload } : {}),
       });
-      const artifact = spiller.spillBinaryPayload(sessionId, "take_screenshot", captured.buffer, {
+      const artifact = await spiller.spillBinaryPayload(sessionId, "take_screenshot", captured.buffer, {
         ext: captured.format,
         ...(beforePageId ? { pageId: beforePageId } : {}),
       });

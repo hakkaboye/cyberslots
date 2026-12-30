@@ -3,12 +3,10 @@
  *
  * Electron WebContentsDebugger 页面级会话通常不开放 CDP `Tracing.start`，调用会报
  * 'Tracing' wasn't found / not supported；本模块围绕注入的 Electron `contentTracing` 驱动
- * 实现等价采样，强制互斥锁与临时 trace 文件事后 `rmSync(..., { force: true })` 清理。
+ * 与 `NativeTraceTempAllocator`（由 BuiltinBrowserHost 注入 `ArtifactBroker.allocateNativeTempFile`）
+ * 实现等价采样：彻底消除 `os.tmpdir()`，保持 `builtinTracing.test.ts` 零 Electron 可测；
+ * 若宿主返回的 `recordedPath` 归属校验失败，拒绝读取且 `finally` 仅清理本次分配的 `targetFile`（绝不误删外部文件）。
  */
-
-import { readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import { L } from "../i18n";
 import type { TraceEventRaw } from "./performanceTool";
@@ -16,6 +14,17 @@ import type { TraceEventRaw } from "./performanceTool";
 export interface ContentTracingDriver {
   startRecording(options: Record<string, unknown>): Promise<void>;
   stopRecording(resultFilePath?: string): Promise<string>;
+}
+
+export interface AllocatedTraceTempFile {
+  readonly filePath: string;
+  readonly tmpDirReal: string;
+}
+
+export interface NativeTraceTempAllocator {
+  allocate(sessionId: string): Promise<AllocatedTraceTempFile>;
+  readVerified(allocated: AllocatedTraceTempFile, reportedPath?: string): Promise<string>;
+  cleanup(allocated: AllocatedTraceTempFile): Promise<void>;
 }
 
 export interface BuiltinTraceOutput {
@@ -44,10 +53,12 @@ export function parseContentTracePayload(
 
 export class BuiltinTracingCoordinator {
   private activeSessionId: string | undefined;
-  private tempPath: string | undefined;
-  private seq = 0;
+  private activeTemp: AllocatedTraceTempFile | undefined;
 
-  constructor(private readonly driver: ContentTracingDriver) {}
+  constructor(
+    private readonly driver: ContentTracingDriver,
+    private readonly allocator: NativeTraceTempAllocator,
+  ) {}
 
   isRecording(): boolean {
     return this.activeSessionId !== undefined;
@@ -72,16 +83,19 @@ export class BuiltinTracingCoordinator {
       );
     }
     this.activeSessionId = sessionId;
-    const file = join(tmpdir(), `cyberslots-trace-${process.pid}-${++this.seq}-${Date.now()}.json`);
-    this.tempPath = file;
+    let allocated: AllocatedTraceTempFile | undefined;
     try {
+      allocated = await this.allocator.allocate(sessionId);
+      this.activeTemp = allocated;
       await this.driver.startRecording({
         included_categories: [...categories],
       });
     } catch (err) {
       this.activeSessionId = undefined;
-      this.tempPath = undefined;
-      rmSync(file, { force: true });
+      this.activeTemp = undefined;
+      if (allocated) {
+        await this.allocator.cleanup(allocated).catch(() => undefined);
+      }
       throw err;
     }
   }
@@ -98,17 +112,17 @@ export class BuiltinTracingCoordinator {
         ),
       );
     }
-    const targetFile = this.tempPath;
-    let outputFile = targetFile;
+    const allocated = this.activeTemp;
     try {
-      const recordedPath = await this.driver.stopRecording(targetFile);
-      if (typeof recordedPath === "string" && recordedPath.trim()) {
-        outputFile = recordedPath.trim();
-      }
-      if (!outputFile) {
+      if (!allocated) {
         return { events: [], truncated: false };
       }
-      const rawText = readFileSync(outputFile, "utf8");
+      const recordedPath = await this.driver.stopRecording(allocated.filePath);
+      const reported =
+        typeof recordedPath === "string" && recordedPath.trim()
+          ? recordedPath.trim()
+          : undefined;
+      const rawText = await this.allocator.readVerified(allocated, reported);
       const { events, truncated } = parseContentTracePayload(
         rawText,
         opts?.maxEvents ?? DEFAULT_MAX_EVENTS,
@@ -120,18 +134,23 @@ export class BuiltinTracingCoordinator {
       };
     } finally {
       this.activeSessionId = undefined;
-      this.tempPath = undefined;
-      if (targetFile) rmSync(targetFile, { force: true });
-      if (outputFile && outputFile !== targetFile) rmSync(outputFile, { force: true });
+      this.activeTemp = undefined;
+      // 严禁清理外部未知 outputFile：只清理本次分配的 targetFile。
+      if (allocated) {
+        await this.allocator.cleanup(allocated).catch(() => undefined);
+      }
     }
   }
 
   async cancelIfOwned(sessionId: string): Promise<void> {
     if (this.activeSessionId !== sessionId) return;
-    await this.stop(sessionId).catch(() => {
+    await this.stop(sessionId).catch(async () => {
       this.activeSessionId = undefined;
-      if (this.tempPath) rmSync(this.tempPath, { force: true });
-      this.tempPath = undefined;
+      const allocated = this.activeTemp;
+      this.activeTemp = undefined;
+      if (allocated) {
+        await this.allocator.cleanup(allocated).catch(() => undefined);
+      }
     });
   }
 }

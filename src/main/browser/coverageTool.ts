@@ -122,7 +122,7 @@ const COVERAGE_SOURCE_TOTAL_BUDGET_MS = 5_000;
 export interface CoverageToolHost {
   cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
   refreshPageInfo: (ref: PageRef, page: Page) => Promise<void>;
-  spill?: (tool: string, text: string) => string;
+  spill?: (tool: string, text: string) => string | Promise<string>;
 }
 
 function buildUtf16ToUtf8Map(src: string, sortedPts: readonly number[]): { map: Map<number, number>; totalUtf8: number } {
@@ -1089,7 +1089,7 @@ export async function runCodeCoverageTool(
         ...report,
       };
       const text = JSON.stringify(outReport, null, 2);
-      return textResult(host.spill ? host.spill("code_coverage", text) : text);
+      return textResult(host.spill ? await host.spill("code_coverage", text) : text);
     }
 
     if (ref.coverage) {
@@ -1130,7 +1130,7 @@ export async function runCodeCoverageTool(
       ...report,
     };
     const text = JSON.stringify(outReport, null, 2);
-    return textResult(host.spill ? host.spill("code_coverage", text) : text);
+    return textResult(host.spill ? await host.spill("code_coverage", text) : text);
   } catch (err) {
     if (err instanceof CoverageGuardError) {
       return textResult(err.message, true);

@@ -24,7 +24,9 @@ import {
   resolveUidElementClip,
 } from "./screenshotTool";
 export { validateVisualCompareArgs } from "./toolArgSpecs/visualArgs";
-import { textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
+import type { SaveTargetLike } from "../infra/approvalGate";
+import { writeAtomic } from "./artifactBroker";
+import { textResult, type PageToolResult } from "./toolResult";
 import { L, mainLang } from "../i18n";
 import {
   compareVisualImages,
@@ -194,6 +196,7 @@ export async function runVisualCompareTool(
   page: Page,
   args: Record<string, unknown>,
   approvedDiffPath?: string,
+  saveTarget?: SaveTargetLike,
 ): Promise<PageToolResult> {
   const baselinePath = String(args.baselinePath ?? "").trim();
   const verdict = h.admitReadPath(sessionId, baselinePath);
@@ -467,7 +470,10 @@ export async function runVisualCompareTool(
   if (comparison.diff && (approvedDiffPath || !comparison.matched)) {
     const encoded = h.encodePng(comparison.diff);
     if (approvedDiffPath) {
-      writeAtomicBinary(approvedDiffPath, encoded);
+      await writeAtomic(approvedDiffPath, encoded, {
+        ...(saveTarget ? { saveTarget } : {}),
+        tmpPrefix: ".cs-vdiff",
+      });
       diffPath = approvedDiffPath;
     } else {
       const base64 = encoded.toString("base64");

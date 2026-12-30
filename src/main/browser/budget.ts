@@ -36,10 +36,10 @@ export const BUDGET = {
   networkBodyMaxChars: 4_000,
   /** get_console_errors/get_network_errors 单条错误摘要字符上限。 */
   errorEntryMaxChars: 500,
-  /** 大载荷落盘阈值：extract_content/get_console/get_network 输出超过该字符数时
-   *  完整内容写文件、结果只回头部摘录+路径（明显高于各工具现有截断预算；
-   *  未超阈值的行为不变，写文件失败时回落既有截断兜底）。 */
-  payloadSpillMinChars: 60_000,
+  /** 大载荷落盘阈值：与 extractMaxChars(20k) 对齐以消除 20k–60k 静默截断死区；
+   *  extract_content/get_console/get_network 等超阈值时完整内容写文件、结果只回头部摘录+路径；
+   *  写文件失败时回落既有截断兜底。 */
+  payloadSpillMinChars: 20_000,
   /** 落盘模式下结果内联的头部摘录字符上限。 */
   payloadHeadMaxChars: 4_000,
 } as const;

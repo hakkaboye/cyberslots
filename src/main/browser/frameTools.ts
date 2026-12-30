@@ -347,11 +347,12 @@ export function extractContentInFrames(
   page: Page,
   selector: string,
 ): Promise<unknown> {
-  const parts = selector ? splitFrameSelector(selector) : [""];
-  if (!selector || (parts.length === 1 && pageFrames(page).length <= 1)) {
-    return evalExtractContent(page, selector ? parts[0]! : "");
+  const trimmed = selector.trim();
+  const parts = trimmed ? splitFrameSelector(trimmed) : [""];
+  if (!trimmed || (parts.length === 1 && pageFrames(page).length <= 1)) {
+    return evalExtractContent(page, trimmed ? parts[0]! : "");
   }
-  return extractContentInFramesMulti(page, selector);
+  return extractContentInFramesMulti(page, trimmed);
 }
 
 async function extractContentInFramesMulti(page: Page, selector: string): Promise<unknown> {

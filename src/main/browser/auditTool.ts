@@ -778,8 +778,8 @@ export async function runAuditPageTool(
 
   const text = JSON.stringify(outReport, null, 2);
   return textResult(
-    host.payloadSpill.spillPayloadResult(sessionId, "audit_page", text, host.headMaxChars ?? 16_000, {
+    (await host.payloadSpill.spillPayloadResult(sessionId, "audit_page", text, host.headMaxChars ?? 16_000, {
       pageId: opts?.pageId,
-    }) ?? text,
+    })) ?? text,
   );
 }

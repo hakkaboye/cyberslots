@@ -19,7 +19,9 @@ import { filterActiveMethodMismatches, isMockRuleActiveOnCurrentPage } from "./m
 import { markSkipErrorEnvProbe } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
-import { staleSessionText, textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
+import type { SaveTargetLike } from "../infra/approvalGate";
+import { writeAtomic } from "./artifactBroker";
+import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import type { PayloadSpiller } from "./payloadSpill";
 import { hostMatchesWhitelist } from "../infra/approvalGate";
 import { BUDGET } from "./budget";
@@ -45,6 +47,7 @@ export interface NetworkToolOptions {
   signal?: AbortSignal;
   pageId?: string;
   approvedResponseFilePath?: string;
+  saveTarget?: SaveTargetLike;
 }
 
 function isNetworkEntryAllowedByOrigin(rawUrl: string, filter: NetworkOriginFilter): boolean {
@@ -208,7 +211,10 @@ export async function runNetworkTool(
     const buf = outcome.base64Encoded
       ? Buffer.from(outcome.body, "base64")
       : Buffer.from(outcome.body, "utf8");
-    writeAtomicBinary(opts.approvedResponseFilePath, buf);
+    await writeAtomic(opts.approvedResponseFilePath, buf, {
+      ...(opts.saveTarget ? { saveTarget: opts.saveTarget } : {}),
+      tmpPrefix: ".cs-netbody",
+    });
     const contentTypeKey = Object.keys(targetEntry.resHeaders ?? {}).find((k) => k.toLowerCase() === "content-type");
     const contentType = contentTypeKey ? targetEntry.resHeaders?.[contentTypeKey] : undefined;
     const textPreviewShape = !outcome.base64Encoded ? shapeOf(outcome.body) : undefined;
@@ -307,7 +313,7 @@ export async function runNetworkTool(
     failures: countNetworkBodyFailures(bodies),
   });
   return textResult(
-    host.payloadSpill.spillPayloadResult(sessionId, "get_network", out.text, BUDGET.payloadHeadMaxChars) ?? out.text,
+    (await host.payloadSpill.spillPayloadResult(sessionId, "get_network", out.text, BUDGET.payloadHeadMaxChars)) ?? out.text,
   );
 }
 

@@ -887,7 +887,7 @@ export class BrowserService {
       disposeIssuesCollector(ref);
       ref.lastPerfReport = undefined;
       this.clearRefStagedUploads(sid, ref);
-      cleanupSessionUploads(sid);
+      void cleanupSessionUploads(sid);
     }
     clearAllInlineUploadTimers();
     this.pwDebug.detachAll();
@@ -989,7 +989,7 @@ export class BrowserService {
     }
     // 3c) claude --mcp-config 按会话物化文件及内联上传暂存随会话一并清理（重复开合不堆积）。
     this.mcp.forgetSession(sessionId);
-    cleanupSessionUploads(sessionId);
+    void cleanupSessionUploads(sessionId);
     if (this.focusSessionId === sessionId) this.focusSessionId = undefined;
     // 4) 串行锁：不在这里等待在途执行段；清锁登记不等于取消底层动作，
     //    未终态页面屏障仍由 SessionGate 持有到 actionSettled。
@@ -1093,7 +1093,7 @@ export class BrowserService {
     const dirs = [...ref.stagedUploadDirs];
     ref.stagedUploadDirs.clear();
     if (!sessionId) return;
-    for (const dir of dirs) cleanupStagedUpload(sessionId, dir);
+    for (const dir of dirs) void cleanupStagedUpload(sessionId, dir);
   }
 
   private resetRef(
@@ -1933,7 +1933,7 @@ export class BrowserService {
       clearStagedUploads: (sessionId) => {
         const ref = this.pages.get(sessionId);
         if (ref) this.clearRefStagedUploads(sessionId, ref);
-        cleanupSessionUploads(sessionId);
+        void cleanupSessionUploads(sessionId);
       },
       run: (
         sessionId,
@@ -1945,6 +1945,7 @@ export class BrowserService {
         signal,
         execution,
         expectedPage,
+        saveTarget,
       ) =>
         this.run(
           sessionId,
@@ -1956,6 +1957,7 @@ export class BrowserService {
           signal,
           execution,
           expectedPage,
+          saveTarget,
         ),
     };
   }
@@ -2261,6 +2263,7 @@ export class BrowserService {
     signal?: AbortSignal,
     execution: ExecutionContext = { write: true },
     expectedPage?: Page,
+    saveTarget?: SaveTargetLike,
   ): Promise<ToolResult> {
     return runBrowserToolBody(
       this.toolRunHost(),
@@ -2273,6 +2276,7 @@ export class BrowserService {
       signal,
       execution,
       expectedPage,
+      saveTarget,
     );
   }
 
@@ -2510,7 +2514,7 @@ export class BrowserService {
     sessionId: string,
     tool: string,
     text: string,
-  ): string | undefined {
+  ): Promise<string | undefined> | string | undefined {
     return writePayloadFile(sessionId, tool, text);
   }
 

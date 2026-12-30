@@ -188,7 +188,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
     expect(existsSync(mjpegPath)).toBe(true);
   });
 
-  it("mp4 编码缺少 ffmpeg 时优雅降级为同源 .html 并返回 fallbackReason", async () => {
+  it("mp4 编码缺少 ffmpeg 时：隔离目录优雅降级为同源 .html；非隔离工作区/缺审批上下文一律改落隔离目录不写工作区", async () => {
     const prevPath = process.env.PATH;
     process.env.PATH = "";
     try {
@@ -196,19 +196,60 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
       const page = makePage(cdp);
       const ref = makeRef();
       const host = makeHost();
-      const dir = mkdtempSync(join(tmpdir(), "cs-rec-"));
-      tempDirs.push(dir);
-      const mp4Path = join(dir, "demo.mp4");
+      const isoDir = mkdtempSync(join(tmpdir(), "cs-rec-iso-"));
+      tempDirs.push(isoDir);
+      const mp4Path = join(isoDir, "demo.mp4");
+      const isoSaveTarget = { canonicalRealPath: mp4Path, isolated: true, exists: false };
 
-      await runScreencastStart(host, "s1", ref, page, { format: "mp4" }, mp4Path);
+      // 1) 显式声明隔离目录：允许在隔离目录输出同源 .html
+      await runScreencastStart(host, "s1", ref, page, { format: "mp4" }, mp4Path, isoSaveTarget);
       ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 640, height: 480 });
-      const stopped = await runScreencastStop("s1", ref, { format: "mp4" }, mp4Path);
+      const stopped = await runScreencastStop("s1", ref, { format: "mp4" }, mp4Path, isoDir, undefined, isoSaveTarget);
       expect(stopped.isError).toBeUndefined();
       const meta = JSON.parse((stopped.content[0] as { text: string }).text);
       expect(meta.format).toBe("html");
-      expect(meta.filePath).toBe(join(dir, "demo.html"));
+      expect(meta.filePath).toBe(join(isoDir, "demo.html"));
       expect(meta.fallbackReason).toContain("ffmpeg");
-      expect(existsSync(join(dir, "demo.html"))).toBe(true);
+      expect(existsSync(join(isoDir, "demo.html"))).toBe(true);
+
+      // 2) 对抗 start(ws) -> stop({})：工作区 demo.html 绝不创建或覆写，降级改落隔离目录
+      const wsDir = mkdtempSync(join(tmpdir(), "cs-rec-ws-"));
+      tempDirs.push(wsDir);
+      const wsMp4 = join(wsDir, "demo.mp4");
+      const wsExistingHtml = join(wsDir, "demo.html");
+      writeFileSync(wsExistingHtml, "USER_OWNED_HTML", "utf8");
+      const wsSaveTarget = { canonicalRealPath: wsMp4, isolated: false, exists: false };
+      await runScreencastStart(host, "s1", ref, page, { format: "mp4" }, wsMp4, wsSaveTarget);
+      ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 640, height: 480 });
+      const stoppedStartWs = await runScreencastStop("s1", ref, {}, undefined, isoDir);
+      expect(stoppedStartWs.isError).toBeUndefined();
+      const metaStartWs = JSON.parse((stoppedStartWs.content[0] as { text: string }).text);
+      expect(metaStartWs.format).toBe("html");
+      expect(metaStartWs.filePath.startsWith(isoDir)).toBe(true);
+      expect(metaStartWs.fallbackReason).toContain("隔离目录");
+      expect(readFileSync(wsExistingHtml, "utf8")).toBe("USER_OWNED_HTML");
+
+      // 3) 对抗 start({}) -> stop(ws)（含缺审批上下文 fail-closed）：工作区 demo2.html 绝不创建
+      const wsMp4Stop = join(wsDir, "demo2.mp4");
+      const wsStopTarget = { canonicalRealPath: wsMp4Stop, isolated: false, exists: false };
+      await runScreencastStart(host, "s1", ref, page, { format: "mp4" });
+      ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 640, height: 480 });
+      const stoppedStopWs = await runScreencastStop("s1", ref, { format: "mp4" }, wsMp4Stop, isoDir, undefined, wsStopTarget);
+      expect(stoppedStopWs.isError).toBeUndefined();
+      const metaStopWs = JSON.parse((stoppedStopWs.content[0] as { text: string }).text);
+      expect(metaStopWs.format).toBe("html");
+      expect(metaStopWs.filePath.startsWith(isoDir)).toBe(true);
+      expect(existsSync(join(wsDir, "demo2.html"))).toBe(false);
+
+      // 4) 省略 saveTarget 上下文时也 fail-closed 不落工作区
+      const wsMp4Omit = join(wsDir, "demo3.mp4");
+      await runScreencastStart(host, "s1", ref, page, { format: "mp4" }, wsMp4Omit);
+      ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 640, height: 480 });
+      const stoppedOmit = await runScreencastStop("s1", ref, { format: "mp4" }, wsMp4Omit, isoDir);
+      expect(stoppedOmit.isError).toBeUndefined();
+      const metaOmit = JSON.parse((stoppedOmit.content[0] as { text: string }).text);
+      expect(metaOmit.filePath.startsWith(isoDir)).toBe(true);
+      expect(existsSync(join(wsDir, "demo3.html"))).toBe(false);
     } finally {
       process.env.PATH = prevPath;
     }
@@ -281,11 +322,12 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
       const mp4Epipe = join(dir, "odd.mp4");
       process.env.PATH = `${binDir}${delimiter}${prevPath ?? ""}`;
       try {
-        await runScreencastStart(makeHost(), "s1", ref, page, { format: "mp4" }, mp4Epipe);
+        const isoEpipeTarget = { canonicalRealPath: mp4Epipe, isolated: true, exists: false };
+        await runScreencastStart(makeHost(), "s1", ref, page, { format: "mp4" }, mp4Epipe, isoEpipeTarget);
         for (let i = 0; i < 6; i++) {
           ref.recording!.frames.push({ data: Buffer.alloc(16 * 1024, 0xff), ts: Date.now() + i, width: 101, height: 101 });
         }
-        const res = await runScreencastStop("s1", ref, { format: "mp4" }, mp4Epipe, dir);
+        const res = await runScreencastStop("s1", ref, { format: "mp4" }, mp4Epipe, dir, undefined, isoEpipeTarget);
         expect(res.isError).toBeUndefined();
         const meta = JSON.parse((res.content[0] as { text: string }).text);
         expect(meta.format).toBe("html");

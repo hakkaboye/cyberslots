@@ -12,7 +12,7 @@ import { buildTargetIdentity, formatTargetTag, sanitizeTargetTitle } from "./act
 import { BUDGET } from "./budget";
 import { computeFrameViewportOffset, probeFrameForSelector } from "./frameTools";
 import { invokePageFn } from "./pageEval";
-import { writePayloadFile, type PayloadWriter } from "./payloadSpill";
+import { writePayloadFile, type PayloadWriteOptions } from "./artifactBroker";
 import { textResult, type PageToolResult } from "./toolResult";
 
 let scrollProbeSeq = 0;
@@ -656,17 +656,60 @@ function sliceEvalResultSafely(source: string, offset: number, limit: number): {
   return { text, nextOffset };
 }
 
-/** `evaluate_script` 大返回值结构化落盘：支持 resultOffset/resultLimit 分片；超阈值合法 JSON 格式化为 .json 文件。 */
-export function formatEvalResultText(
+export type SyncEvalPayloadWriter = (
   sessionId: string,
+  tool: string,
+  text: string,
+  opts?: PayloadWriteOptions,
+) => string | undefined;
+
+export type AsyncEvalPayloadWriter = (
+  sessionId: string,
+  tool: string,
+  text: string,
+  opts?: PayloadWriteOptions,
+) => string | undefined | Promise<string | undefined>;
+
+function formatEvalSpilledEnvelope(
+  text: string,
+  spilledText: string,
+  prettyJson: string | undefined,
+  filePath: string | undefined,
+  outcomeSuffix: string,
+  cleanNote: string,
+  pageId?: string,
+): string {
+  if (!filePath) {
+    return truncateMain(text, BUDGET.evalResultMaxChars) + outcomeSuffix;
+  }
+  const previewLimit = Math.max(0, Math.min(2_000, BUDGET.evalResultMaxChars - 600));
+  const preview = cutText(spilledText, previewLimit);
+  return JSON.stringify({
+    truncated: true,
+    totalChars: spilledText.length,
+    ...evalResultMetadata(spilledText, prettyJson !== undefined ? "json" : "text"),
+    previewLimit,
+    previewChars: preview.length,
+    filePath,
+    artifactId: pathBaseName(filePath),
+    ...(pageId ? { pageId } : {}),
+    preview,
+    ...(cleanNote ? { outcomeNote: cleanNote } : {}),
+    hint: L(
+      "evaluate_script 返回值超出内联预算，完整内容已写入 filePath，请用文件读取工具按偏移读取",
+      "evaluate_script return value exceeded inline budget; full content was written to filePath — inspect it with file reading tools",
+    ),
+  });
+}
+
+function formatEvalInlineOrSliced(
   text: string,
   isDomProbe: boolean,
-  outcomeSuffix = "",
-  writer: PayloadWriter = writePayloadFile,
+  outcomeSuffix: string,
+  cleanNote: string,
   pageId?: string,
   sliceOpts?: { resultOffset?: number; resultLimit?: number },
-): string {
-  const cleanNote = outcomeSuffix.replace(/^[；;\s]+/, "");
+): string | undefined {
   if (isDomProbe) {
     if (!cleanNote && text.length <= BUDGET.evalResultMaxChars) {
       return text;
@@ -701,32 +744,51 @@ export function formatEvalResultText(
   if (text.length <= BUDGET.evalResultMaxChars) {
     return truncateMain(text, BUDGET.evalResultMaxChars) + outcomeSuffix;
   }
+  return undefined;
+}
+
+/** `evaluate_script` 大返回值结构化落盘（同步兼容入口，供直接单测消费）。 */
+export function formatEvalResultText(
+  sessionId: string,
+  text: string,
+  isDomProbe: boolean,
+  outcomeSuffix = "",
+  writer?: SyncEvalPayloadWriter,
+  pageId?: string,
+  sliceOpts?: { resultOffset?: number; resultLimit?: number },
+): string {
+  const cleanNote = outcomeSuffix.replace(/^[；;\s]+/, "");
+  const immediate = formatEvalInlineOrSliced(text, isDomProbe, outcomeSuffix, cleanNote, pageId, sliceOpts);
+  if (immediate !== undefined) return immediate;
   const prettyJson = tryPrettyJson(text);
   const spilledText = prettyJson ?? text;
   const spillOpts =
     prettyJson !== undefined || pageId
       ? { ...(prettyJson !== undefined ? { ext: "json" as const } : {}), ...(pageId ? { pageId } : {}) }
       : undefined;
-  const filePath = writer(sessionId, "evaluate_script", spilledText, spillOpts);
-  if (!filePath) {
-    return truncateMain(text, BUDGET.evalResultMaxChars) + outcomeSuffix;
-  }
-  const previewLimit = Math.max(0, Math.min(2_000, BUDGET.evalResultMaxChars - 600));
-  const preview = cutText(spilledText, previewLimit);
-  return JSON.stringify({
-    truncated: true,
-    totalChars: spilledText.length,
-    ...evalResultMetadata(spilledText, prettyJson !== undefined ? "json" : "text"),
-    previewLimit,
-    previewChars: preview.length,
-    filePath,
-    artifactId: pathBaseName(filePath),
-    ...(pageId ? { pageId } : {}),
-    preview,
-    ...(cleanNote ? { outcomeNote: cleanNote } : {}),
-    hint: L(
-      "evaluate_script 返回值超出内联预算，完整内容已写入 filePath，请用文件读取工具按偏移读取",
-      "evaluate_script return value exceeded inline budget; full content was written to filePath — inspect it with file reading tools",
-    ),
-  });
+  const filePath = writer ? writer(sessionId, "evaluate_script", spilledText, spillOpts) : undefined;
+  return formatEvalSpilledEnvelope(text, spilledText, prettyJson, filePath, outcomeSuffix, cleanNote, pageId);
+}
+
+/** `evaluate_script` 大返回值异步落盘（生产主链路：委托 ArtifactBroker.writePayloadFile）。 */
+export async function formatEvalResultTextAsync(
+  sessionId: string,
+  text: string,
+  isDomProbe: boolean,
+  outcomeSuffix = "",
+  writer: AsyncEvalPayloadWriter = writePayloadFile,
+  pageId?: string,
+  sliceOpts?: { resultOffset?: number; resultLimit?: number },
+): Promise<string> {
+  const cleanNote = outcomeSuffix.replace(/^[；;\s]+/, "");
+  const immediate = formatEvalInlineOrSliced(text, isDomProbe, outcomeSuffix, cleanNote, pageId, sliceOpts);
+  if (immediate !== undefined) return immediate;
+  const prettyJson = tryPrettyJson(text);
+  const spilledText = prettyJson ?? text;
+  const spillOpts =
+    prettyJson !== undefined || pageId
+      ? { ...(prettyJson !== undefined ? { ext: "json" as const } : {}), ...(pageId ? { pageId } : {}) }
+      : undefined;
+  const filePath = await writer(sessionId, "evaluate_script", spilledText, spillOpts);
+  return formatEvalSpilledEnvelope(text, spilledText, prettyJson, filePath, outcomeSuffix, cleanNote, pageId);
 }

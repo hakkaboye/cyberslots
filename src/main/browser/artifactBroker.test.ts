@@ -1,0 +1,210 @@
+/**
+ * artifactBroker 单测（契约 203 变异验证）：
+ * - 验证 5 条唯一原语（writeAtomic / createSafeWriteStream / stageUploadFile / allocateNativeTempFile / spillOrInline）；
+ * - 验证审批后漂移拒写（新建→已存在、父目录替换、symlink 目标）；
+ * - 验证 LRU 淘汰显式豁免 uploads/、tmp/ 与当次刚写文件；
+ * - 验证原生临时文件归属校验失败时拒读且不删除外部文件；
+ * - 验证 budget.ts 已消除 20k–60k 静默截断死区。
+ */
+
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const state = vi.hoisted(() => ({ userDataDir: "" }));
+
+vi.mock("electron", () => ({
+  app: { getPath: () => state.userDataDir },
+}));
+
+vi.mock("../log/logger", () => ({
+  log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
+
+import {
+  ArtifactDriftError,
+  PAYLOAD_KEEP_PER_SESSION,
+  admitSavePathAsync,
+  allocateNativeTempFile,
+  cleanupNativeTempFile,
+  createSafeWriteStream,
+  payloadDirOf,
+  prunePayloadDir,
+  readVerifiedNativeTempFile,
+  spillOrInline,
+  stageUploadFile,
+  writeAtomic,
+  writePayloadFile,
+} from "./artifactBroker";
+import { BUDGET } from "./budget";
+import { buildSaveTarget } from "./saveTarget";
+
+const tempDirs: string[] = [];
+
+beforeEach(() => {
+  state.userDataDir = mkdtempSync(join(tmpdir(), "cs-artifact-broker-ud-"));
+  tempDirs.push(state.userDataDir);
+  vi.clearAllMocks();
+});
+
+afterEach(() => {
+  while (tempDirs.length) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("ArtifactBroker — 唯一写盘网关安全不变式", () => {
+  it("writeAtomic：审批后若新建目标突然出现或变为 symlink / 父目录更换，必抛 ArtifactDriftError 绝不覆写", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "cs-broker-ws-"));
+    tempDirs.push(ws);
+    const file = join(ws, "shot.png");
+    const snap = await buildSaveTarget(file, payloadDirOf("s1"));
+    expect(snap.exists).toBe(false);
+    expect(snap.isolated).toBe(false);
+
+    // 模拟审批后并发创建目标文件（新建→覆写漂移）
+    writeFileSync(file, "pre-existing-content", "utf8");
+    await expect(writeAtomic(file, Buffer.from("new-bytes"), { saveTarget: snap })).rejects.toThrow(
+      ArtifactDriftError,
+    );
+    expect(readFileSync(file, "utf8")).toBe("pre-existing-content");
+
+    // 模拟父目录替换（dev:ino 漂移）
+    const sub = join(ws, "sub");
+    mkdirSync(sub);
+    const subFile = join(sub, "out.txt");
+    const subSnap = await buildSaveTarget(subFile, payloadDirOf("s1"));
+    rmSync(sub, { recursive: true, force: true });
+    mkdirSync(sub);
+    const driftedSnap = { ...subSnap, parentDevIno: "0:0" };
+    await expect(writeAtomic(subFile, "data", { saveTarget: driftedSnap })).rejects.toThrow(ArtifactDriftError);
+    expect(existsSync(subFile)).toBe(false);
+
+    // 模拟目标 symlink 拒绝写入
+    const outside = join(ws, "outside.txt");
+    writeFileSync(outside, "untouched", "utf8");
+    const linkTarget = join(ws, "link.txt");
+    symlinkSync(outside, linkTarget);
+    await expect(writeAtomic(linkTarget, "evil")).rejects.toThrow();
+    expect(readFileSync(outside, "utf8")).toBe("untouched");
+  });
+
+  it("createSafeWriteStream：流式写入并经 commit() 原子发布，abort() 彻底清理临时文件", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "cs-broker-stream-"));
+    tempDirs.push(ws);
+    const outFile = join(ws, "trace.json");
+    const snap = await buildSaveTarget(outFile, payloadDirOf("s1"));
+
+    const h1 = await createSafeWriteStream(outFile, { saveTarget: snap });
+    h1.stream.write('{"ok":true}');
+    await new Promise<void>((res) => h1.stream.end(res));
+    await h1.commit();
+    expect(readFileSync(outFile, "utf8")).toBe('{"ok":true}');
+    expect(existsSync(h1.tmpPath)).toBe(false);
+
+    // abort 路径不落目标文件且清理 tmp
+    const abortedFile = join(ws, "aborted.json");
+    const h2 = await createSafeWriteStream(abortedFile);
+    h2.stream.write("partial");
+    await h2.abort();
+    expect(existsSync(abortedFile)).toBe(false);
+    expect(existsSync(h2.tmpPath)).toBe(false);
+  });
+
+  it("allocateNativeTempFile：校验归属 <payloadDir>/tmp/，外部伪造 reportedPath 必拒读且绝不误删", async () => {
+    const allocated = await allocateNativeTempFile("s-trace", "trace", "json");
+    expect(allocated.filePath.startsWith(allocated.tmpDirReal)).toBe(true);
+    expect(allocated.tmpDirReal).toContain(join("browser-payloads", "s-trace", "tmp"));
+
+    // 正常路径可读回内容并清理
+    writeFileSync(allocated.filePath, '{"traceEvents":[1,2]}', "utf8");
+    const text = await readVerifiedNativeTempFile(allocated, allocated.filePath);
+    expect(text).toBe('{"traceEvents":[1,2]}');
+
+    // 外部文件伪造 reportedPath：拒绝读取且 cleanupNativeTempFile 绝不删除该外部文件
+    const outsideDir = mkdtempSync(join(tmpdir(), "cs-foreign-"));
+    tempDirs.push(outsideDir);
+    const foreignFile = join(outsideDir, "user-important.json");
+    writeFileSync(foreignFile, "DO_NOT_DELETE", "utf8");
+    await expect(readVerifiedNativeTempFile(allocated, foreignFile)).rejects.toThrow();
+    await cleanupNativeTempFile(allocated);
+    expect(existsSync(allocated.filePath)).toBe(false);
+    expect(existsSync(foreignFile)).toBe(true);
+    expect(readFileSync(foreignFile, "utf8")).toBe("DO_NOT_DELETE");
+  });
+
+  it("LRU 淘汰显式豁免 uploads/、tmp/ 与当次刚写产物（即使 mtime 更旧）", async () => {
+    const sid = "s-lru";
+    const staged = await stageUploadFile(sid, Buffer.from("upload-bytes").toString("base64"), "a.bin");
+    expect(staged.ok).toBe(true);
+    const nativeTmp = await allocateNativeTempFile(sid, "trace", "json");
+    writeFileSync(nativeTmp.filePath, "{}", "utf8");
+
+    const dir = payloadDirOf(sid);
+    // 先写入 PAYLOAD_KEEP_PER_SESSION + 3 份旧文件
+    const created: string[] = [];
+    for (let i = 0; i < PAYLOAD_KEEP_PER_SESSION + 3; i++) {
+      const f = join(dir, `old-${String(i).padStart(2, "0")}.txt`);
+      writeFileSync(f, `old-${i}`, "utf8");
+      const t = new Date(Date.now() - (50 - i) * 1000);
+      utimesSync(f, t, t);
+      created.push(f);
+    }
+
+    // 写一个新文件但显式把其 mtime 调得最旧，作为 exemptFile 传入 prunePayloadDir 必须豁免
+    const exemptFile = join(dir, "just-written.txt");
+    writeFileSync(exemptFile, "keep-me", "utf8");
+    const veryOld = new Date(Date.now() - 999_999);
+    utimesSync(exemptFile, veryOld, veryOld);
+
+    await prunePayloadDir(dir, exemptFile);
+    expect(existsSync(exemptFile)).toBe(true);
+    expect(existsSync(nativeTmp.filePath)).toBe(true);
+    if (staged.ok) expect(existsSync(staged.realPath)).toBe(true);
+    expect(existsSync(created[0]!)).toBe(false);
+    expect(existsSync(created[created.length - 1]!)).toBe(true);
+  });
+
+  it("消除 budget 20k–60k 死区：payloadSpillMinChars 与 extractMaxChars 对齐，30k 正文直接 spillOrInline 落盘", async () => {
+    expect(BUDGET.payloadSpillMinChars).toBeLessThanOrEqual(BUDGET.extractMaxChars);
+    const text30k = "A".repeat(30_000);
+    const res = await spillOrInline("s-spill", "extract_content", text30k);
+    expect(res).toBeDefined();
+    expect(res).toContain("[已落盘]");
+    const match = /已写入文件：\n(.+)\n/.exec(res!);
+    expect(match).toBeTruthy();
+    expect(readFileSync(match![1]!, "utf8")).toBe(text30k);
+
+    // 异步 admitSavePathAsync 拒绝越界与 symlink
+    const ws = mkdtempSync(join(tmpdir(), "cs-admit-async-"));
+    tempDirs.push(ws);
+    expect(await admitSavePathAsync(join(ws, "ok.png"), { roots: [ws] })).toEqual({
+      ok: true,
+      realPath: join(ws, "ok.png"),
+    });
+    expect(await admitSavePathAsync("/etc/passwd", { roots: [ws] })).toEqual({
+      ok: false,
+      reason: "outside-roots",
+    });
+
+    // writePayloadFile 返回路径遵循 <userData>/browser-payloads/<sid>
+    const wf = await writePayloadFile("s/clean", "get_console", "hello");
+    expect(wf).toBeDefined();
+    expect(basename(wf!)).toMatch(/^get_console-/);
+    if (process.platform !== "win32") {
+      expect(lstatSync(wf!).mode & 0o777).toBe(0o600);
+    }
+  });
+});

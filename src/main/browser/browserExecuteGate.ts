@@ -175,6 +175,7 @@ export interface BrowserExecuteHost {
     signal?: AbortSignal,
     execution?: ExecutionContext,
     expectedPage?: Page,
+    saveTarget?: SaveTargetLike,
   ) => Promise<PageToolResult>;
 }
 
@@ -255,10 +256,12 @@ export async function executeBrowserToolImpl(
       const deferredDir = stagedUploadDir;
       stagedUploadDir = undefined;
       uploadRealPath = undefined;
-      execution.barrier.onSettled(() => cleanupStagedUpload(sessionId, deferredDir));
+      execution.barrier.onSettled(() => {
+        void cleanupStagedUpload(sessionId, deferredDir);
+      });
       return;
     }
-    cleanupStagedUpload(sessionId, stagedUploadDir);
+    void cleanupStagedUpload(sessionId, stagedUploadDir);
     stagedUploadDir = undefined;
     uploadRealPath = undefined;
   };
@@ -687,7 +690,7 @@ export async function executeBrowserToolImpl(
             h.sessionGate.assertWriteAllowed(sessionId, def.name, args);
             if (sessionId) h.setFocusSessionId(sessionId);
             if (pendingInlineUpload && !uploadRealPath) {
-              const staged = stageInlineUpload(
+              const staged = await stageInlineUpload(
                 sessionId,
                 pendingInlineUpload.contentBase64,
                 pendingInlineUpload.fileName,
@@ -729,6 +732,7 @@ export async function executeBrowserToolImpl(
                 abortCtl.signal,
                 execution,
                 retryTarget?.page ?? inspectSnap?.page,
+                liveSaveTarget ?? saveTarget,
               );
             const sessionRef = h.pages.get(sessionId);
             const targetPage =
@@ -799,7 +803,7 @@ export async function executeBrowserToolImpl(
           }
           if (def.name === "upload_file" && args.clear === true) {
             if (h.clearStagedUploads) h.clearStagedUploads(sessionId);
-            else cleanupSessionUploads(sessionId);
+            else void cleanupSessionUploads(sessionId);
           }
         }
         return receiptDecision.result.isError

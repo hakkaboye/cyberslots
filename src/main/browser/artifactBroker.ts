@@ -1,0 +1,1199 @@
+/**
+ * artifactBroker —— 浏览器全模块唯一文件落盘、安全流写盘、上传暂存、原生临时文件与大载荷 Spill 网关（L1）。
+ *
+ * 硬约束（由 scripts/browser-arch-guard.mjs B5 与 perf-hygiene-guard.mjs 共同守卫）：
+ * - 全模块全部文件写盘与临时文件分配统一收敛于本文件，彻底清零所有 os.tmpdir() 兜底；
+ * - 全部磁盘操作均采用 `node:fs/promises` + 异步流（零同步 `*Sync` 阻塞主进程事件循环）；
+ * - 沿用 `<userData>/browser-payloads/<sanitize(sessionId)>`（0o700），零破坏 SessionManager 清理与 localLinks 渲染；
+ * - LRU 淘汰显式豁免 `uploads/`、`tmp/` 子目录与当次刚写产物；
+ * - 严格保持 L1 依赖边界：零 L3 工具导入（物理断 D7 环）。
+ *
+ * 纯 Node `fs` 威胁边界显式声明：
+ * - Node.js `fs` 未暴露 POSIX `openat`/`renameat2` 目录句柄级原子重命名原语；在共享工作区目录中，
+ *   理论上仍存在攻击者并发替换祖先目录段的极窄 TOCTOU 窗口。
+ * - 因此：自动化/批量落盘一律强制落入应用独享 `0o700` 隔离目录 `<userData>/browser-payloads/<sid>`
+ *   （同目录 `O_CREAT|O_EXCL|O_NOFOLLOW` + `link()` 原子非覆写发布）；用户显式指定工作区/下载路径
+ *   由 Step 1.1 强制人工 `per_call` 审批（`auto`/`yolo` 亦不得绕过），并在锁内执行二次 `admitSavePathAsync`
+ *   + 父目录 `(dev, ino)` 身份校验 + 存在性漂移校验 + Windows `lstat`+`realpath`+`fstat` ReparsePoint/symlink 拦截
+ *   + 新建文件 `link()` 非覆写发布 + Windows `EBUSY`/`EPERM` 有界退避重试。
+ */
+
+import { randomBytes } from "node:crypto";
+import { constants, createWriteStream, type Stats, type WriteStream } from "node:fs";
+import {
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  realpath,
+  rename,
+  rm,
+} from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+
+import { app } from "electron";
+
+import { cutDetachedText } from "@shared/text";
+import type { FsGuardRule } from "@shared/types";
+
+import { assertFsEditAllowed, realpathResolved } from "../fs/guard";
+import { L } from "../i18n";
+import type { SaveTargetLike } from "../infra/approvalGate";
+import { log } from "../log/logger";
+import { sleep } from "../util/async";
+import { isPathWithin } from "../util/pathFlavor";
+import { BUDGET } from "./budget";
+import { decodeInlineUploadBase64, validateInlineFileName } from "./inlineUploadArgs";
+
+/** 每会话落盘目录保留份数（超量按 mtime 淘汰最旧，防无限堆积）。 */
+export const PAYLOAD_KEEP_PER_SESSION = 20;
+
+/** 暂存上传文件最长保留窗口（30 分钟）；到期由 unref() 定时器自动回收并在下次暂存兜底修剪。 */
+export const INLINE_UPLOAD_TTL_MS = 30 * 60 * 1000;
+
+const RETRY_DELAYS_MS = [25, 75, 150] as const;
+
+export type SaveDenyReason =
+  | "invalid"
+  | "no-roots"
+  | "outside-roots"
+  | "symlink"
+  | "not-regular"
+  | "not-directory"
+  | "guard-denied";
+
+export type SaveVerdict =
+  | { ok: true; realPath: string }
+  | { ok: false; reason: SaveDenyReason };
+
+export interface SavePathDeps {
+  /** 允许保存的根目录集合：roots[0] 为会话工作区根（相对路径基准，可为空）。 */
+  roots: readonly string[];
+  guardRules?: FsGuardRule[];
+  allowDirectory?: boolean;
+  /** frames 目录导出等场景：要求目标要么不存在、要么是真实目录（拒绝已存在的普通文件）。 */
+  requireDirectory?: boolean;
+}
+
+/** 审批至落盘期间发生父目录替换或新建→覆写漂移时抛出的哨兵错误。 */
+export class ArtifactDriftError extends Error {
+  readonly code = "ARTIFACT_DRIFT";
+  constructor(message: string) {
+    super(message);
+    this.name = "ArtifactDriftError";
+  }
+}
+
+export interface PayloadWriteOptions {
+  ext?: "txt" | "json";
+  pageId?: string;
+}
+
+export type MaybePromise<T> = T | Promise<T>;
+
+export type PayloadWriter = (
+  sessionId: string,
+  tool: string,
+  text: string,
+  opts?: PayloadWriteOptions,
+) => MaybePromise<string | undefined>;
+
+export type PayloadBinaryExtension = "png" | "jpeg" | "webp";
+
+export interface BinaryPayloadWriteOptions {
+  /** 扩展名必须由图像 buffer 魔数识别后的实际格式决定。 */
+  ext: PayloadBinaryExtension;
+  pageId?: string;
+}
+
+export type BinaryPayloadWriter = (
+  sessionId: string,
+  tool: string,
+  data: Buffer,
+  opts: BinaryPayloadWriteOptions,
+) => MaybePromise<string | undefined>;
+
+export interface BinaryPayloadSpill {
+  filePath: string;
+  artifactId: string;
+  size: number;
+  format: PayloadBinaryExtension;
+}
+
+export interface WriteAtomicOptions {
+  /** 审批期捕获的目标安全快照；存在时锁内强制校验父目录 (dev,ino) 与存在性零漂移。 */
+  saveTarget?: SaveTargetLike;
+  /** 若传入则在落盘前于锁内重跑 `admitSavePathAsync`。 */
+  admitDeps?: SavePathDeps;
+  /** 显式指定是否允许覆盖既有普通文件；缺省时由 `saveTarget` 推导（新建/隔离默认 false 走 link()）。 */
+  allowOverwrite?: boolean;
+  /** 是否属于应用隔离目录（0o700 目录 + 0o600 文件权限）。 */
+  isolated?: boolean;
+  /** 隔离根目录约束：当 isolated=true 且传入时验证最终目录不逃逸该根。 */
+  isolatedRoot?: string;
+  /** 临时文件名前缀。 */
+  tmpPrefix?: string;
+}
+
+export interface SafeWriteStreamOptions extends WriteAtomicOptions {
+  encoding?: BufferEncoding;
+}
+
+export interface SafeWriteStreamHandle {
+  readonly stream: WriteStream;
+  readonly tmpPath: string;
+  readonly targetPath: string;
+  commit: () => Promise<void>;
+  abort: () => Promise<void>;
+}
+
+export interface AllocatedNativeTempFile {
+  readonly sessionId: string;
+  readonly filePath: string;
+  readonly tmpDirReal: string;
+}
+
+export interface AllocatedSameDirTempFile {
+  readonly tmpPath: string;
+  readonly targetPath: string;
+  readonly targetDirReal: string;
+  readonly opts?: WriteAtomicOptions;
+}
+
+export type StageUploadResult =
+  | { ok: true; realPath: string; stagingDir: string; bytes: number }
+  | { ok: false; error: string };
+
+/** 落盘目录（`<userData>/browser-payloads/<sanitize(sessionId)>`；与 SessionManager 清理及 localLinks 同源）。 */
+export function payloadDirOf(sessionId: string): string {
+  return join(
+    app.getPath("userData"),
+    "browser-payloads",
+    sessionId.replace(/[^A-Za-z0-9_-]/g, "_") || "anon",
+  );
+}
+
+export function saveDeniedText(reason: SaveDenyReason): string {
+  switch (reason) {
+    case "no-roots":
+      return L(
+        "拒绝保存截图：当前会话未配置可用工作区或保存根目录（相对路径需工作区根目录）",
+        "Screenshot save denied: no workspace or save root configured for this session (relative paths require a workspace root)",
+      );
+    case "outside-roots":
+      return L(
+        "拒绝保存截图：目标路径不在会话工作区、下载或浏览器载荷目录内",
+        "Screenshot save denied: target path is outside the session workspace, downloads, or browser payloads directory",
+      );
+    case "symlink":
+      return L("拒绝保存截图：不允许写入符号链接目标", "Screenshot save denied: refusing to overwrite a symbolic link");
+    case "not-regular":
+      return L("拒绝保存截图：目标路径已存在且不是普通文件", "Screenshot save denied: target exists and is not a regular file");
+    case "not-directory":
+      return L("拒绝保存：frames 格式要求目录路径，目标路径已存在普通文件", "Save denied: frames format requires a directory path, but target is an existing file");
+    case "guard-denied":
+      return L("拒绝保存截图：目标路径命中安全保护规则（fsGuard）", "Screenshot save denied: target path blocked by fsGuard policy");
+    default:
+      return L("拒绝保存截图：无效的文件路径参数", "Screenshot save denied: invalid file path");
+  }
+}
+
+function validRoots(roots: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const r of roots) {
+    if (typeof r !== "string" || !r.trim()) continue;
+    try {
+      out.push(realpathResolved(r));
+    } catch {
+      /* 忽略异常根 */
+    }
+  }
+  return out;
+}
+
+/** 异步路径安全准入（锁内二次复核与 ArtifactBroker 共用，零同步 fs 阻塞）。 */
+export async function admitSavePathAsync(rawPath: string, deps: SavePathDeps): Promise<SaveVerdict> {
+  if (!rawPath || typeof rawPath !== "string") return { ok: false, reason: "invalid" };
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0") || /^(?:file|https?):/i.test(trimmed)) {
+    return { ok: false, reason: "invalid" };
+  }
+
+  let candidate: string;
+  if (isAbsolute(trimmed)) {
+    candidate = resolve(trimmed);
+  } else {
+    const wsRoot = deps.roots[0]?.trim();
+    if (!wsRoot) return { ok: false, reason: "no-roots" };
+    candidate = resolve(wsRoot, trimmed);
+  }
+
+  const roots = validRoots(deps.roots);
+  if (roots.length === 0) return { ok: false, reason: "no-roots" };
+
+  const checkTargetType = (lst: Stats): SaveDenyReason | undefined => {
+    if (deps.requireDirectory) return lst.isDirectory() ? undefined : "not-directory";
+    if (lst.isFile() || (deps.allowDirectory === true && lst.isDirectory())) return undefined;
+    return "not-regular";
+  };
+
+  try {
+    const lst = await lstat(candidate);
+    if (lst.isSymbolicLink()) return { ok: false, reason: "symlink" };
+    const typeErr = checkTargetType(lst);
+    if (typeErr) return { ok: false, reason: typeErr };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      return { ok: false, reason: "invalid" };
+    }
+  }
+
+  let realTarget: string;
+  try {
+    realTarget = realpathResolved(candidate);
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+
+  if (!roots.some((r) => isPathWithin(realTarget, r))) {
+    return { ok: false, reason: "outside-roots" };
+  }
+
+  try {
+    const realLst = await lstat(realTarget);
+    if (realLst.isSymbolicLink()) return { ok: false, reason: "symlink" };
+    const typeErr = checkTargetType(realLst);
+    if (typeErr) return { ok: false, reason: typeErr };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      return { ok: false, reason: "invalid" };
+    }
+  }
+
+  if (deps.guardRules?.length) {
+    try {
+      assertFsEditAllowed(deps.guardRules, realTarget);
+    } catch {
+      return { ok: false, reason: "guard-denied" };
+    }
+  }
+
+  return { ok: true, realPath: realTarget };
+}
+
+function isRetryableFsError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EBUSY" || code === "EPERM" || code === "EACCES";
+}
+
+async function retryFsOp<T>(fn: () => Promise<T>): Promise<T> {
+  let lastErr: unknown;
+  for (let i = 0; i <= RETRY_DELAYS_MS.length; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableFsError(err) || i === RETRY_DELAYS_MS.length) throw err;
+      await sleep(RETRY_DELAYS_MS[i]!);
+    }
+  }
+  throw lastErr;
+}
+
+async function assertTargetRegularOrAbsent(targetPath: string): Promise<boolean> {
+  try {
+    const lst = await lstat(targetPath);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new Error(L("目标路径存在符号链接或非普通文件，拒绝写入", "Target path is a symlink or non-regular file; write rejected"));
+    }
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+async function verifySaveTargetDrift(
+  targetPath: string,
+  saveTarget: SaveTargetLike | undefined,
+): Promise<boolean> {
+  const existsNow = await assertTargetRegularOrAbsent(targetPath);
+  if (!saveTarget) return existsNow;
+  if (!saveTarget.exists && existsNow) {
+    throw new ArtifactDriftError(
+      L(
+        "目标文件在审批后已存在，拒绝静默覆写；请重新核对并审批",
+        "Target file appeared after approval; refusing silent overwrite — please re-verify and approve",
+      ),
+    );
+  }
+  if (saveTarget.parentDevIno) {
+    try {
+      const parentSt = await lstat(dirname(targetPath));
+      if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
+        throw new ArtifactDriftError(
+          L("目标父目录已变为符号链接或非目录，拒绝写入", "Target parent directory became a symlink or non-directory"),
+        );
+      }
+      const liveDevIno = `${parentSt.dev}:${parentSt.ino}`;
+      if (liveDevIno !== saveTarget.parentDevIno) {
+        throw new ArtifactDriftError(
+          L("目标父目录在审批后发生变化，拒绝写入；请重新核对并审批", "Target parent directory changed after approval; refusing write"),
+        );
+      }
+    } catch (err) {
+      if (err instanceof ArtifactDriftError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    }
+  }
+  return existsNow;
+}
+
+/** 确保会话隔离目录存在且为非 symlink 的 0o700 目录（纯异步）。 */
+export async function ensureSafePayloadDir(dir: string): Promise<string> {
+  const parent = dirname(dir);
+  const userDataDir = dirname(parent);
+  try {
+    await lstat(userDataDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    await mkdir(userDataDir, { recursive: true });
+  }
+  for (const d of [parent, dir]) {
+    try {
+      const st = await lstat(d);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(
+          L("payload 目录存在符号链接或非目录，拒绝写入", "Payload directory is a symlink or non-directory; write rejected"),
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+      await mkdir(d, { mode: 0o700 });
+      const created = await lstat(d);
+      if (created.isSymbolicLink() || !created.isDirectory()) {
+        throw new Error(
+          L("payload 目录存在符号链接或非目录，拒绝写入", "Payload directory is a symlink or non-directory; write rejected"),
+        );
+      }
+    }
+    try {
+      await chmod(d, 0o700);
+    } catch {
+      /* Windows 等不支持 POSIX mode 的平台静默跳过 */
+    }
+  }
+  const realParent = await realpath(parent);
+  const realDir = await realpath(dir);
+  if (!isPathWithin(realDir, realParent)) {
+    throw new Error(L("payload 目录越界，拒绝写入", "Payload directory escapes allowed root; write rejected"));
+  }
+  return realDir;
+}
+
+/** 确保隔离目录下的安全子目录（如 uploads/、tmp/、frames 目录）存在且无 symlink 逃逸。 */
+export async function ensureSafeChildDir(parentReal: string, name: string): Promise<string> {
+  const dir = resolve(parentReal, name);
+  if (!isPathWithin(dir, parentReal)) {
+    throw new Error(L("子目录路径越界，拒绝创建", "Child directory escaped parent root"));
+  }
+  try {
+    const st = await lstat(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(L("子目录存在符号链接或非目录，拒绝写入", "Child directory is a symlink or non-directory"));
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    await mkdir(dir, { mode: 0o700 });
+    const created = await lstat(dir);
+    if (created.isSymbolicLink() || !created.isDirectory()) {
+      throw new Error(L("子目录存在符号链接或非目录，拒绝写入", "Child directory is a symlink or non-directory"));
+    }
+  }
+  try {
+    await chmod(dir, 0o700);
+  } catch {
+    /* Windows 静默跳过 */
+  }
+  const realDir = await realpath(dir);
+  if (!isPathWithin(realDir, parentReal)) {
+    throw new Error(L("子目录真实路径越界，拒绝使用", "Child directory realpath escaped parent root"));
+  }
+  return realDir;
+}
+
+/** 确保任意已准入输出目录（如 frames 导出目录）安全存在，拒绝 symlink。 */
+export async function ensureOutputDirectory(
+  targetDir: string,
+  opts?: { isolated?: boolean; admitDeps?: SavePathDeps },
+): Promise<string> {
+  if (opts?.admitDeps) {
+    const v = await admitSavePathAsync(targetDir, { ...opts.admitDeps, allowDirectory: true, requireDirectory: true });
+    if (!v.ok) throw new Error(saveDeniedText(v.reason));
+  }
+  try {
+    const st = await lstat(targetDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(L("目标目录存在符号链接或非目录，拒绝写入", "Target directory is a symlink or non-directory"));
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    await mkdir(targetDir, { recursive: true, ...(opts?.isolated ? { mode: 0o700 } : {}) });
+  }
+  if (opts?.isolated) {
+    try {
+      await chmod(targetDir, 0o700);
+    } catch {
+      /* ignore */
+    }
+  }
+  const realDir = await realpath(targetDir);
+  return realDir;
+}
+
+async function ensureParentDirForTarget(
+  targetPath: string,
+  opts?: WriteAtomicOptions,
+): Promise<string> {
+  const dir = dirname(targetPath);
+  const isolated = opts?.isolated === true || opts?.saveTarget?.isolated === true;
+  await mkdir(dir, { recursive: true, ...(isolated ? { mode: 0o700 } : {}) });
+  const dirLst = await lstat(dir);
+  if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) {
+    throw new Error(L("目标父目录存在符号链接或非目录，拒绝写入", "Target parent directory is a symlink or non-directory"));
+  }
+  if (isolated) {
+    try {
+      await chmod(dir, 0o700);
+    } catch {
+      /* ignore */
+    }
+  }
+  const realDir = await realpath(dir);
+  if (isolated && opts?.isolatedRoot) {
+    const realIso = realpathResolved(opts.isolatedRoot);
+    if (!isPathWithin(realDir, realIso)) {
+      throw new Error(L("目标目录越出隔离根目录，拒绝写入", "Target directory escaped isolated root"));
+    }
+  }
+  return realDir;
+}
+
+async function publishTempFile(
+  tmpPath: string,
+  targetPath: string,
+  opts: { allowOverwrite: boolean; saveTarget?: SaveTargetLike; isolated?: boolean },
+): Promise<void> {
+  await verifySaveTargetDrift(targetPath, opts.saveTarget);
+  if (!opts.allowOverwrite) {
+    // 非覆写模式严格用 hard-link 原子发布：并发创建或 symlink 必抛 EEXIST，绝不静默覆盖。
+    await retryFsOp(() => link(tmpPath, targetPath));
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    return;
+  }
+  await retryFsOp(() => rename(tmpPath, targetPath));
+}
+
+// =========================================================================
+// 原语 1：writeAtomic（原子落盘：锁内复核 + O_CREAT|O_EXCL|O_NOFOLLOW + link/rename）
+// =========================================================================
+
+export async function writeAtomic(
+  targetPath: string,
+  data: Buffer | string,
+  opts?: WriteAtomicOptions,
+): Promise<string> {
+  let effectivePath = targetPath;
+  if (opts?.admitDeps) {
+    const verdict = await admitSavePathAsync(targetPath, opts.admitDeps);
+    if (!verdict.ok) throw new Error(saveDeniedText(verdict.reason));
+    effectivePath = verdict.realPath;
+  }
+
+  const isolated = opts?.isolated === true || opts?.saveTarget?.isolated === true;
+  const existsBefore = await verifySaveTargetDrift(effectivePath, opts?.saveTarget);
+  const allowOverwrite =
+    opts?.allowOverwrite !== undefined
+      ? opts.allowOverwrite
+      : opts?.saveTarget
+        ? opts.saveTarget.exists
+        : existsBefore;
+
+  const realDir = await ensureParentDirForTarget(effectivePath, opts);
+  const tmpPrefix = opts?.tmpPrefix ?? ".cs-artifact";
+  const tmpPath = join(
+    realDir,
+    `${tmpPrefix}-${process.pid}-${Date.now()}-${randomBytes(8).toString("hex")}.tmp`,
+  );
+  const openFlags =
+    constants.O_CREAT |
+    constants.O_EXCL |
+    constants.O_WRONLY |
+    (constants.O_NOFOLLOW ?? 0);
+
+  let fh: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    fh = await open(tmpPath, openFlags, 0o600);
+    // Windows 上 O_NOFOLLOW 为 0，补充 lstat + realpath + fstat 校验拒 ReparsePoint/symlink
+    const [tmpLst, tmpFst, tmpReal] = await Promise.all([
+      lstat(tmpPath),
+      fh.stat(),
+      realpath(tmpPath),
+    ]);
+    if (
+      tmpLst.isSymbolicLink() ||
+      !tmpLst.isFile() ||
+      !tmpFst.isFile() ||
+      !isPathWithin(tmpReal, realDir)
+    ) {
+      throw new Error(L("临时文件安全校验失败，拒绝写入", "Temp file safety check failed; write rejected"));
+    }
+    if (isolated) {
+      try {
+        await fh.chmod(0o600);
+      } catch {
+        /* best-effort POSIX 0600 */
+      }
+    }
+    await fh.writeFile(data);
+    await fh.close();
+    fh = undefined;
+    await publishTempFile(tmpPath, effectivePath, {
+      allowOverwrite,
+      saveTarget: opts?.saveTarget,
+      isolated,
+    });
+    return effectivePath;
+  } catch (err) {
+    if (fh) {
+      await fh.close().catch(() => undefined);
+    }
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+// =========================================================================
+// 原语 2：createSafeWriteStream（大文件流式原子落盘：trace / heap snapshot）
+// =========================================================================
+
+export async function createSafeWriteStream(
+  targetPath: string,
+  opts?: SafeWriteStreamOptions,
+): Promise<SafeWriteStreamHandle> {
+  let effectivePath = targetPath;
+  if (opts?.admitDeps) {
+    const verdict = await admitSavePathAsync(targetPath, opts.admitDeps);
+    if (!verdict.ok) throw new Error(saveDeniedText(verdict.reason));
+    effectivePath = verdict.realPath;
+  }
+
+  const isolated = opts?.isolated === true || opts?.saveTarget?.isolated === true;
+  const existsBefore = await verifySaveTargetDrift(effectivePath, opts?.saveTarget);
+  const allowOverwrite =
+    opts?.allowOverwrite !== undefined
+      ? opts.allowOverwrite
+      : opts?.saveTarget
+        ? opts.saveTarget.exists
+        : existsBefore;
+
+  const realDir = await ensureParentDirForTarget(effectivePath, opts);
+  const tmpPrefix = opts?.tmpPrefix ?? ".cs-stream";
+  const tmpPath = join(
+    realDir,
+    `${tmpPrefix}-${process.pid}-${Date.now()}-${randomBytes(8).toString("hex")}.tmp`,
+  );
+  const stream = createWriteStream(tmpPath, {
+    encoding: opts?.encoding ?? "utf8",
+    flags: "wx",
+    mode: 0o600,
+  });
+
+  let finished = false;
+  return {
+    stream,
+    tmpPath,
+    targetPath: effectivePath,
+    async commit(): Promise<void> {
+      if (finished) return;
+      finished = true;
+      try {
+        try {
+          await chmod(tmpPath, 0o600);
+        } catch {
+          /* best-effort POSIX 0600 */
+        }
+        const [tmpLst, tmpReal] = await Promise.all([lstat(tmpPath), realpath(tmpPath)]);
+        if (tmpLst.isSymbolicLink() || !tmpLst.isFile() || !isPathWithin(tmpReal, realDir)) {
+          throw new Error(L("临时流文件安全校验失败", "Temp stream file safety check failed"));
+        }
+        await publishTempFile(tmpPath, effectivePath, {
+          allowOverwrite,
+          saveTarget: opts?.saveTarget,
+          isolated,
+        });
+      } catch (err) {
+        await rm(tmpPath, { force: true }).catch(() => undefined);
+        throw err;
+      }
+    },
+    async abort(): Promise<void> {
+      if (finished) return;
+      finished = true;
+      try {
+        stream.destroy();
+      } catch {
+        /* ignore */
+      }
+      await rm(tmpPath, { force: true }).catch(() => undefined);
+    },
+  };
+}
+
+// =========================================================================
+// 原语 3：stageUploadFile + 生命周期清理（uploads/ 豁免 LRU）
+// =========================================================================
+
+const stagedTimers = new Map<string, { sessionId: string; timer: ReturnType<typeof setTimeout> }>();
+
+function cancelStagedTimer(dirPath: string | undefined): void {
+  if (!dirPath) return;
+  const entry = stagedTimers.get(dirPath);
+  if (entry) {
+    clearTimeout(entry.timer);
+    stagedTimers.delete(dirPath);
+  }
+}
+
+function scheduleUploadTtlCleanup(sessionId: string, stagingDir: string): void {
+  cancelStagedTimer(stagingDir);
+  const timer = setTimeout(() => {
+    stagedTimers.delete(stagingDir);
+    void cleanupStagedUpload(sessionId, stagingDir);
+  }, INLINE_UPLOAD_TTL_MS);
+  (timer as { unref?: () => void }).unref?.();
+  stagedTimers.set(stagingDir, { sessionId, timer });
+}
+
+/** 停止服务或测试收尾时取消所有未触发的暂存清理定时器。 */
+export function clearAllStagedUploadTimers(): void {
+  for (const entry of stagedTimers.values()) {
+    clearTimeout(entry.timer);
+  }
+  stagedTimers.clear();
+}
+
+async function pruneStagedUploadDirs(uploadsRootReal: string, exemptDir?: string): Promise<void> {
+  try {
+    const now = Date.now();
+    const entries: Array<{ name: string; full: string; mtime: number }> = [];
+    for (const name of await readdir(uploadsRootReal)) {
+      const full = join(uploadsRootReal, name);
+      if (exemptDir && full === exemptDir) continue;
+      try {
+        const st = await lstat(full);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        if (now - st.mtimeMs > INLINE_UPLOAD_TTL_MS) {
+          cancelStagedTimer(full);
+          await rm(full, { recursive: true, force: true });
+          continue;
+        }
+        entries.push({ name, full, mtime: st.mtimeMs });
+      } catch {
+        /* ignore vanished */
+      }
+    }
+    entries.sort((a, b) => b.mtime - a.mtime);
+    for (const old of entries.slice(PAYLOAD_KEEP_PER_SESSION)) {
+      cancelStagedTimer(old.full);
+      await rm(old.full, { recursive: true, force: true });
+    }
+  } catch {
+    /* best-effort 清理 */
+  }
+}
+
+/** 安全删除单次内联上传暂存子目录（严格限定在 `<payloadDirOf(sessionId)>/uploads/` 内）。 */
+export async function cleanupStagedUpload(
+  sessionId: string,
+  stagingDir: string | undefined,
+): Promise<void> {
+  if (!sessionId || !stagingDir) return;
+  cancelStagedTimer(stagingDir);
+  try {
+    const baseReal = await realpath(payloadDirOf(sessionId));
+    const uploadsRoot = resolve(baseReal, "uploads");
+    const uploadsSt = await lstat(uploadsRoot);
+    if (uploadsSt.isSymbolicLink() || !uploadsSt.isDirectory()) return;
+    const uploadsRootReal = await realpath(uploadsRoot);
+    const targetSt = await lstat(stagingDir);
+    if (targetSt.isSymbolicLink()) return;
+    const targetReal = await realpath(stagingDir);
+    cancelStagedTimer(targetReal);
+    if (targetReal === uploadsRootReal || !isPathWithin(targetReal, uploadsRootReal)) return;
+    await rm(targetReal, { recursive: true, force: true });
+  } catch {
+    /* ENOENT 或路径已不存在时静默忽略 */
+  }
+}
+
+/** 会话结束 / reset / clear 时清理整桶内联上传暂存目录 `<payloadDirOf(sessionId)>/uploads`。 */
+export async function cleanupSessionUploads(sessionId: string): Promise<void> {
+  if (!sessionId) return;
+  for (const [dir, entry] of stagedTimers) {
+    if (entry.sessionId === sessionId) {
+      clearTimeout(entry.timer);
+      stagedTimers.delete(dir);
+    }
+  }
+  try {
+    const baseReal = await realpath(payloadDirOf(sessionId));
+    const uploadsRoot = resolve(baseReal, "uploads");
+    const st = await lstat(uploadsRoot);
+    if (st.isSymbolicLink() || !st.isDirectory()) return;
+    const uploadsRootReal = await realpath(uploadsRoot);
+    if (uploadsRootReal === baseReal || !isPathWithin(uploadsRootReal, baseReal)) return;
+    await rm(uploadsRootReal, { recursive: true, force: true });
+  } catch {
+    /* ENOENT 或未创建时静默忽略 */
+  }
+}
+
+/** 将 base64 内联上传文件安全暂存至 `<payloadDirOf(sessionId)>/uploads/<randomHex>/<safeName>`。 */
+export async function stageUploadFile(
+  sessionId: string,
+  contentBase64: string,
+  fileName: string,
+): Promise<StageUploadResult> {
+  const nameVerdict = validateInlineFileName(fileName);
+  if (!nameVerdict.ok) return nameVerdict;
+  const dataVerdict = decodeInlineUploadBase64(contentBase64);
+  if (!dataVerdict.ok) return dataVerdict;
+
+  let subReal: string | undefined;
+  try {
+    const baseReal = await ensureSafePayloadDir(payloadDirOf(sessionId));
+    const uploadsRootReal = await ensureSafeChildDir(baseReal, "uploads");
+    subReal = await ensureSafeChildDir(uploadsRootReal, randomBytes(16).toString("hex"));
+    const target = resolve(subReal, nameVerdict.safeName);
+    if (!isPathWithin(target, subReal)) {
+      await rm(subReal, { recursive: true, force: true }).catch(() => undefined);
+      return {
+        ok: false,
+        error: L("上传暂存文件名越界，拒绝写入", "Inline upload target escaped staging directory"),
+      };
+    }
+    const flags =
+      constants.O_CREAT |
+      constants.O_EXCL |
+      constants.O_WRONLY |
+      (constants.O_NOFOLLOW ?? 0);
+    let fh: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      fh = await open(target, flags, 0o600);
+      try {
+        await fh.chmod(0o600);
+      } catch {
+        /* best-effort */
+      }
+      await fh.writeFile(dataVerdict.buffer);
+    } finally {
+      if (fh) await fh.close().catch(() => undefined);
+    }
+    const [targetLst, realPath] = await Promise.all([lstat(target), realpath(target)]);
+    if (targetLst.isSymbolicLink() || !targetLst.isFile() || !isPathWithin(realPath, subReal)) {
+      await rm(subReal, { recursive: true, force: true }).catch(() => undefined);
+      return {
+        ok: false,
+        error: L("上传暂存文件真实路径越界，拒绝使用", "Inline upload real path escaped staging directory"),
+      };
+    }
+    await pruneStagedUploadDirs(uploadsRootReal, subReal);
+    scheduleUploadTtlCleanup(sessionId, subReal);
+    log.info("browser", "inline upload staged", {
+      sessionId,
+      bytes: dataVerdict.buffer.byteLength,
+      file: realPath,
+    });
+    return { ok: true, realPath, stagingDir: subReal, bytes: dataVerdict.buffer.byteLength };
+  } catch (err) {
+    if (subReal) {
+      await rm(subReal, { recursive: true, force: true }).catch(() => undefined);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    log.warn("browser", "inline upload staging failed", {
+      sessionId,
+      bytes: dataVerdict.buffer.byteLength,
+      error: msg,
+    });
+    return {
+      ok: false,
+      error: L(`上传文件暂存失败：${msg}`, `Inline upload staging failed: ${msg}`),
+    };
+  }
+}
+
+// =========================================================================
+// 原语 4：allocateNativeTempFile（Electron contentTracing / ffmpeg 独占临时文件）
+// =========================================================================
+
+/** 为原生外部进程/宿主 API 在 `<payloadDirOf(sessionId)>/tmp/` 下分配唯一临时文件路径（零 os.tmpdir()）。 */
+export async function allocateNativeTempFile(
+  sessionId: string,
+  prefix: string,
+  ext: string,
+): Promise<AllocatedNativeTempFile> {
+  const baseReal = await ensureSafePayloadDir(payloadDirOf(sessionId));
+  const tmpDirReal = await ensureSafeChildDir(baseReal, "tmp");
+  const safePrefix = prefix.replace(/[^A-Za-z0-9_-]/g, "_") || "tmp";
+  const safeExt = ext.replace(/[^A-Za-z0-9]/g, "") || "tmp";
+  const filePath = resolve(
+    tmpDirReal,
+    `${safePrefix}-${process.pid}-${Date.now()}-${randomBytes(8).toString("hex")}.${safeExt}`,
+  );
+  if (!isPathWithin(filePath, tmpDirReal)) {
+    throw new Error(L("临时文件路径越界", "Temp file path escaped isolated tmp directory"));
+  }
+  return { sessionId, filePath, tmpDirReal };
+}
+
+/**
+ * 校验原生外部写盘返回的 `reportedPath` 归属 `<payloadDir>/tmp/` 且为非 symlink 普通文件后读取 UTF-8 内容。
+ * 若归属或身份校验失败立即拒绝，绝不读取、绝不删除任何外部路径。
+ */
+export async function readVerifiedNativeTempFile(
+  allocated: AllocatedNativeTempFile,
+  reportedPath?: string,
+): Promise<string> {
+  const candidate =
+    typeof reportedPath === "string" && reportedPath.trim()
+      ? reportedPath.trim()
+      : allocated.filePath;
+  const lst = await lstat(candidate);
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new Error(
+      L("原生临时产物存在符号链接或非普通文件，拒绝读取", "Native temp artifact is a symlink or non-regular file; read rejected"),
+    );
+  }
+  const realCandidate = await realpath(candidate);
+  if (!isPathWithin(realCandidate, allocated.tmpDirReal)) {
+    throw new Error(
+      L("原生临时产物路径越出隔离目录，拒绝读取", "Native temp artifact path escaped isolated tmp directory; read rejected"),
+    );
+  }
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+  const fh = await open(realCandidate, flags);
+  try {
+    const fst = await fh.stat();
+    if (!fst.isFile() || fst.dev !== lst.dev || fst.ino !== lst.ino) {
+      throw new Error(
+        L("原生临时产物读取前身份漂移，拒绝读取", "Native temp artifact identity drifted before read; read rejected"),
+      );
+    }
+    return await fh.readFile({ encoding: "utf8" });
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+}
+
+/** 仅清理本次分配的 `allocated.filePath`（严禁清理外部未知路径）。 */
+export async function cleanupNativeTempFile(allocated: AllocatedNativeTempFile): Promise<void> {
+  try {
+    if (!isPathWithin(allocated.filePath, allocated.tmpDirReal)) return;
+    await rm(allocated.filePath, { force: true });
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 为同文件系统外部编码器（如 ffmpeg）在目标目录分配同目录临时文件，并校验父目录与目标安全。 */
+export async function allocateSameDirTempFile(
+  targetPath: string,
+  prefix: string,
+  ext: string,
+  opts?: WriteAtomicOptions,
+): Promise<AllocatedSameDirTempFile> {
+  let effectivePath = targetPath;
+  if (opts?.admitDeps) {
+    const verdict = await admitSavePathAsync(targetPath, opts.admitDeps);
+    if (!verdict.ok) throw new Error(saveDeniedText(verdict.reason));
+    effectivePath = verdict.realPath;
+  }
+  await verifySaveTargetDrift(effectivePath, opts?.saveTarget);
+  const targetDirReal = await ensureParentDirForTarget(effectivePath, opts);
+  const safePrefix = prefix.replace(/[^A-Za-z0-9._-]/g, "_") || ".cs-tmp";
+  const safeExt = ext.replace(/[^A-Za-z0-9]/g, "") || "tmp";
+  const tmpPath = join(
+    targetDirReal,
+    `${safePrefix}-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}.${safeExt}`,
+  );
+  return { tmpPath, targetPath: effectivePath, targetDirReal, opts };
+}
+
+/** 将同目录外部进程生成的临时文件经漂移与非 symlink 复核后原子发布至目标路径。 */
+export async function publishSameDirTempFile(handle: AllocatedSameDirTempFile): Promise<string> {
+  const { tmpPath, targetPath, targetDirReal, opts } = handle;
+  const isolated = opts?.isolated === true || opts?.saveTarget?.isolated === true;
+  try {
+    const [tmpLst, tmpReal] = await Promise.all([lstat(tmpPath), realpath(tmpPath)]);
+    if (tmpLst.isSymbolicLink() || !tmpLst.isFile() || !isPathWithin(tmpReal, targetDirReal)) {
+      throw new Error(L("编码临时产物安全校验失败，拒绝发布", "Encoded temp artifact safety check failed"));
+    }
+    const existsBefore = await verifySaveTargetDrift(targetPath, opts?.saveTarget);
+    const allowOverwrite =
+      opts?.allowOverwrite !== undefined
+        ? opts.allowOverwrite
+        : opts?.saveTarget
+          ? opts.saveTarget.exists
+          : existsBefore;
+    await publishTempFile(tmpPath, targetPath, {
+      allowOverwrite,
+      saveTarget: opts?.saveTarget,
+      isolated,
+    });
+    return targetPath;
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+export async function cleanupSameDirTempFile(handle: AllocatedSameDirTempFile): Promise<void> {
+  await rm(handle.tmpPath, { force: true }).catch(() => undefined);
+}
+
+/** 生成隔离目录内唯一的默认产物路径（替代全部 os.tmpdir() 兜底）。 */
+export async function allocateIsolatedOutputPath(
+  sessionId: string,
+  prefix: string,
+  ext: string,
+  baseDir?: string,
+): Promise<{ filePath: string; isolatedRoot: string }> {
+  const isolatedRoot = baseDir
+    ? await ensureOutputDirectory(baseDir, { isolated: true })
+    : await ensureSafePayloadDir(payloadDirOf(sessionId));
+  const safePrefix = prefix.replace(/[^A-Za-z0-9_-]/g, "_") || "artifact";
+  const safeExt = ext.replace(/[^A-Za-z0-9]/g, "") || "bin";
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const rand = randomBytes(4).toString("hex");
+  return {
+    filePath: join(isolatedRoot, `${safePrefix}-${stamp}-${rand}.${safeExt}`),
+    isolatedRoot,
+  };
+}
+
+/** 为样本帧等 sidecar 产物生成不与已有文件碰撞的唯一路径（纯异步 lstat）。 */
+export async function uniqueNonCollidingPath(candidatePath: string): Promise<string> {
+  const pathExists = async (p: string): Promise<boolean> => {
+    try {
+      await lstat(p);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code !== "ENOENT";
+    }
+  };
+  if (!(await pathExists(candidatePath))) return candidatePath;
+  const dot = candidatePath.lastIndexOf(".");
+  const stem = dot > 0 ? candidatePath.slice(0, dot) : candidatePath;
+  const ext = dot > 0 ? candidatePath.slice(dot) : "";
+  for (let i = 1; i <= 32; i++) {
+    const next = `${stem}-${i}${ext}`;
+    if (!(await pathExists(next))) return next;
+  }
+  return `${stem}-${Date.now()}-${randomBytes(4).toString("hex")}${ext}`;
+}
+
+// =========================================================================
+// 原语 5：spillOrInline / spillBinary / writePayloadFile / prunePayloadDir
+// =========================================================================
+
+/** 落盘目录只保留最近 PAYLOAD_KEEP_PER_SESSION 份（mtime 淘汰最旧；显式豁免 uploads/、tmp/ 与当次刚写产物）。 */
+export async function prunePayloadDir(dir: string, exemptFile?: string): Promise<void> {
+  try {
+    const exemptBase = exemptFile ? basename(exemptFile) : undefined;
+    const files: Array<{ f: string; mtime: number }> = [];
+    for (const f of await readdir(dir)) {
+      // 显式豁免子目录（uploads/、tmp/）与当次刚写文件
+      if (f === "uploads" || f === "tmp" || (exemptBase && f === exemptBase)) continue;
+      if (!/\.(?:txt|json|png|jpe?g|webp)$/i.test(f)) continue;
+      try {
+        const st = await lstat(join(dir, f));
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        files.push({ f, mtime: st.mtimeMs });
+      } catch {
+        /* ignore vanished file */
+      }
+    }
+    files.sort((a, b) => b.mtime - a.mtime);
+    const keepCount = exemptBase ? Math.max(0, PAYLOAD_KEEP_PER_SESSION - 1) : PAYLOAD_KEEP_PER_SESSION;
+    for (const old of files.slice(keepCount)) {
+      await rm(join(dir, old.f), { force: true }).catch(() => undefined);
+    }
+  } catch {
+    /* best-effort 清理，不阻塞 */
+  }
+}
+
+async function writePayloadData(
+  sessionId: string,
+  tool: string,
+  data: string | Buffer,
+  opts: { ext: string; pageId?: string },
+): Promise<string | undefined> {
+  const size = typeof data === "string" ? Buffer.byteLength(data, "utf8") : data.byteLength;
+  const chars = typeof data === "string" ? data.length : undefined;
+  try {
+    const dir = payloadDirOf(sessionId);
+    const safeDir = await ensureSafePayloadDir(dir);
+    const safeTool = String(tool).replace(/[^A-Za-z0-9_-]/g, "_") || "tool";
+    const safePageId =
+      typeof opts.pageId === "string"
+        ? opts.pageId.trim().replace(/[^A-Za-z0-9_-]/g, "").slice(0, 16)
+        : "";
+    const ext = opts.ext.replace(/[^A-Za-z0-9]/g, "") || "bin";
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    let file = "";
+    const flags =
+      constants.O_CREAT |
+      constants.O_EXCL |
+      constants.O_WRONLY |
+      (constants.O_NOFOLLOW ?? 0);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const candidate = resolve(
+        safeDir,
+        `${safeTool}${safePageId ? `-${safePageId}` : ""}-${stamp}-${randomBytes(16).toString("hex")}.${ext}`,
+      );
+      const tmp = resolve(
+        safeDir,
+        `.cs-payload-${process.pid}-${randomBytes(16).toString("hex")}.tmp`,
+      );
+      if (!isPathWithin(candidate, safeDir) || !isPathWithin(tmp, safeDir)) {
+        throw new Error(L("payload 文件路径越界，拒绝写入", "Payload file path escapes allowed directory; write rejected"));
+      }
+      let fh: Awaited<ReturnType<typeof open>> | undefined;
+      try {
+        fh = await open(tmp, flags, 0o600);
+        try {
+          await fh.chmod(0o600);
+        } catch {
+          /* best-effort POSIX 0600 */
+        }
+        await fh.writeFile(data);
+        await fh.close();
+        fh = undefined;
+        // link 而非 rename：已存在的 final（含并发创建与 symlink）必抛 EEXIST，绝不覆写。
+        await retryFsOp(() => link(tmp, candidate));
+        file = candidate;
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "EEXIST" && attempt < 2) continue;
+        throw err;
+      } finally {
+        if (fh) {
+          await fh.close().catch(() => undefined);
+        }
+        await rm(tmp, { force: true }).catch(() => undefined);
+      }
+    }
+    if (!file) return undefined;
+    await prunePayloadDir(safeDir, file);
+    log.info("browser", "payload spilled to file", {
+      sessionId,
+      tool,
+      ...(chars !== undefined ? { chars } : {}),
+      bytes: size,
+      file,
+    });
+    return file;
+  } catch (err) {
+    log.warn("browser", "payload 落盘失败，调用方回落既有出口", {
+      sessionId,
+      tool,
+      ...(chars !== undefined ? { chars } : {}),
+      bytes: size,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  }
+}
+
+/** 完整文本载荷写盘（异步）；成功返回绝对路径，失败返回 undefined。 */
+export function writePayloadFile(
+  sessionId: string,
+  tool: string,
+  text: string,
+  opts?: PayloadWriteOptions,
+): Promise<string | undefined> {
+  return writePayloadData(sessionId, tool, text, {
+    ext: opts?.ext === "json" ? "json" : "txt",
+    ...(opts?.pageId !== undefined ? { pageId: opts.pageId } : {}),
+  });
+}
+
+/** 原生图像二进制写盘（异步）：调用方必须先按魔数确定 ext，绝不写 base64 文本冒充图片。 */
+export function writeBinaryPayloadFile(
+  sessionId: string,
+  tool: string,
+  data: Buffer,
+  opts: BinaryPayloadWriteOptions,
+): Promise<string | undefined> {
+  return writePayloadData(sessionId, tool, data, opts);
+}
+
+export interface SpillOrInlineOptions extends PayloadWriteOptions {
+  headMaxChars?: number;
+  thresholdChars?: number;
+  writer?: PayloadWriter;
+}
+
+/**
+ * 统一大载荷落盘判定（唯一原语）：超阈值时写盘并返回头部摘录+路径+分页提示，
+ * 未超阈值或写盘失败返回 undefined 由调用方走既有出口兜底。
+ */
+export async function spillOrInline(
+  sessionId: string,
+  tool: string,
+  text: string,
+  opts: SpillOrInlineOptions = {},
+): Promise<string | undefined> {
+  const threshold = opts.thresholdChars ?? BUDGET.payloadSpillMinChars;
+  if (text.length <= threshold) return undefined;
+  const write = opts.writer ?? writePayloadFile;
+  const hasWriteOpts = opts.ext !== undefined || Boolean(opts.pageId);
+  const file = await (hasWriteOpts
+    ? write(sessionId, tool, text, {
+        ...(opts.ext !== undefined ? { ext: opts.ext } : {}),
+        ...(opts.pageId ? { pageId: opts.pageId } : {}),
+      })
+    : write(sessionId, tool, text));
+  if (!file) return undefined;
+  const headMaxChars = opts.headMaxChars ?? BUDGET.payloadHeadMaxChars;
+  const head = cutDetachedText(text, headMaxChars);
+  return L(
+    `${head}\n\n[已落盘] 完整内容共 ${text.length} 字符（本结果只含开头 ${head.length} 字符摘录），已写入文件：\n${file}\n` +
+      `请用文件读取工具按行/偏移分页查看该文件；不要重复调用本工具取全量。`,
+    `${head}\n\n[spilled] Full content (${text.length} chars; excerpt contains first ${head.length} chars) written to:\n${file}\n` +
+      `Use file-reading tools with line/offset pagination to inspect it; do not re-call this tool for the full payload.`,
+  );
+}
+
+/** 统一二进制超预算落盘判定（失败返回 undefined，绝不伪造 artifact）。 */
+export async function spillBinary(
+  sessionId: string,
+  tool: string,
+  data: Buffer,
+  opts: BinaryPayloadWriteOptions,
+  writer: BinaryPayloadWriter = writeBinaryPayloadFile,
+): Promise<BinaryPayloadSpill | undefined> {
+  if (data.byteLength <= 0) return undefined;
+  const filePath = await writer(sessionId, tool, data, opts);
+  if (!filePath) return undefined;
+  return {
+    filePath,
+    artifactId: basename(filePath),
+    size: data.byteLength,
+    format: opts.ext,
+  };
+}

@@ -780,15 +780,21 @@ describe('大载荷落盘（extract_content / get_console / get_network）', () 
     expect(readFileSync(file, 'utf8')).toBe(big); // 文件里是未截断全量
   });
 
-  it('extract_content 介于截断与落盘阈值之间：既有截断行为不变（不落盘）', async () => {
+  it('extract_content 消除 20k–60k 死区：30k 正文直接落盘，15k 以内内联返回不落盘', async () => {
     const { svc } = harness();
     const anySvc = realRun(svc);
-    const page = new FakePage('a', { url: 'https://a.example/', evaluate: async () => 'x'.repeat(30_000) });
-    anySvc.sessionPage = vi.fn(async () => page);
+    const page30k = new FakePage('a', { url: 'https://a.example/', evaluate: async () => 'x'.repeat(30_000) });
+    anySvc.sessionPage = vi.fn(async () => page30k);
 
-    const text = resultText(await svc.execute('s1', 'extract_content', {}));
-    expect(text).toContain('…[已截断');
-    expect(text).not.toContain('[已落盘]');
+    const text30k = resultText(await svc.execute('s1', 'extract_content', {}));
+    expect(text30k).toContain('[已落盘]');
+    expect(readFileSync(spilledPath(text30k), 'utf8')).toBe('x'.repeat(30_000));
+
+    const page15k = new FakePage('b', { url: 'https://a.example/', evaluate: async () => 'y'.repeat(15_000) });
+    anySvc.sessionPage = vi.fn(async () => page15k);
+    const text15k = resultText(await svc.execute('s1', 'extract_content', {}));
+    expect(text15k).toBe('y'.repeat(15_000));
+    expect(text15k).not.toContain('[已落盘]');
   });
 
   it('落盘写文件失败：回落既有截断兜底，不硬错', async () => {

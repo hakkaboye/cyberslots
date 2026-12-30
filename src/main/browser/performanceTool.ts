@@ -9,14 +9,13 @@
  *    只在传 `filePath`（经 `admitSavePath`）或 `saveRawTrace=true` 时写入。
  */
 
-import { randomBytes } from "node:crypto";
-import { createWriteStream, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import type { WriteStream } from "node:fs";
 
 import type { CDPSession, Page } from "playwright-core";
 
+import type { SaveTargetLike } from "../infra/approvalGate";
 import { withTimeout } from "../util/async";
+import { allocateIsolatedOutputPath, createSafeWriteStream } from "./artifactBroker";
 import { settleDomQuiet } from "./domQuiet";
 import { textResult, type PageToolResult } from "./toolResult";
 import { L } from "../i18n";
@@ -94,7 +93,7 @@ export const DEFAULT_TRACE_CATEGORIES = [
 export interface PerformanceToolHost {
   cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
   refreshPageInfo: (ref: PageRef, page: Page) => Promise<void>;
-  spill?: (tool: string, text: string) => string;
+  spill?: (tool: string, text: string) => string | Promise<string>;
   builtinTracing?: BuiltinTracingHooks;
 }
 
@@ -254,18 +253,7 @@ const LIVE_VITALS_PROBE_EXPR = `(() => {
   return out;
 })()`;
 
-function assertTargetNotSymlink(targetPath: string): void {
-  try {
-    const st = lstatSync(targetPath);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      throw new Error(L("目标路径存在符号链接或非普通文件，拒绝覆盖", "Target path is a symlink or non-regular file; refusing to overwrite"));
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-  }
-}
-
-async function writeChunkWithDrain(stream: ReturnType<typeof createWriteStream>, chunk: string): Promise<void> {
+async function writeChunkWithDrain(stream: WriteStream, chunk: string): Promise<void> {
   if (stream.write(chunk, "utf8")) return;
   await new Promise<void>((resolve, reject) => {
     const onDrain = (): void => {
@@ -285,11 +273,18 @@ async function writeChunkWithDrain(stream: ReturnType<typeof createWriteStream>,
   });
 }
 
-async function writeRawTraceAtomic(targetPath: string, events: readonly TraceEventRaw[]): Promise<void> {
-  mkdirSync(dirname(targetPath), { recursive: true });
-  assertTargetNotSymlink(targetPath);
-  const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
-  const stream = createWriteStream(tmpPath, { encoding: "utf8", flags: "wx", mode: 0o600 });
+async function writeRawTraceAtomic(
+  targetPath: string,
+  events: readonly TraceEventRaw[],
+  opts?: { isolated?: boolean; saveTarget?: SaveTargetLike },
+): Promise<void> {
+  const handle = await createSafeWriteStream(targetPath, {
+    encoding: "utf8",
+    isolated: opts?.isolated,
+    saveTarget: opts?.saveTarget,
+    tmpPrefix: ".cs-trace",
+  });
+  const { stream } = handle;
   let streamErr: Error | undefined;
   stream.once("error", (err) => {
     streamErr = err;
@@ -319,11 +314,9 @@ async function writeRawTraceAtomic(targetPath: string, events: readonly TraceEve
       stream.once("error", reject);
       stream.end(resolve);
     });
-    assertTargetNotSymlink(targetPath);
-    renameSync(tmpPath, targetPath);
+    await handle.commit();
   } catch (err) {
-    stream.destroy();
-    rmSync(tmpPath, { force: true });
+    await handle.abort();
     throw err;
   }
 }
@@ -332,7 +325,7 @@ async function stopActiveTraceAndAnalyze(
   sessionId: string,
   ref: PageRef,
   active: ActivePerfTrace,
-  opts: { approvedSavePath?: string; saveRawTrace?: boolean; defaultSaveDir?: string },
+  opts: { approvedSavePath?: string; saveRawTrace?: boolean; defaultSaveDir?: string; saveTarget?: SaveTargetLike },
 ): Promise<PerfTraceReport | null> {
   const { cdp, page } = active;
   if (active.builtinStop) {
@@ -356,12 +349,14 @@ async function stopActiveTraceAndAnalyze(
       warning,
     });
     if (opts.approvedSavePath || opts.saveRawTrace) {
-      const safeSid = sessionId.replace(/[^A-Za-z0-9_-]/g, "_") || "anon";
-      const baseDir = opts.defaultSaveDir ?? join(tmpdir(), "cyberslots-browser-traces", safeSid);
+      const usingIsolated = !opts.approvedSavePath;
       const targetPath =
         opts.approvedSavePath ??
-        join(baseDir, `trace-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(2).toString("hex")}.json`);
-      await writeRawTraceAtomic(targetPath, out.events);
+        (await allocateIsolatedOutputPath(sessionId, "trace", "json", opts.defaultSaveDir)).filePath;
+      await writeRawTraceAtomic(targetPath, out.events, {
+        isolated: usingIsolated,
+        saveTarget: opts.saveTarget,
+      });
       report.rawTracePath = targetPath;
     }
     ref.lastPerfReport = report;
@@ -472,17 +467,27 @@ async function stopActiveTraceAndAnalyze(
   });
 
   if (opts.approvedSavePath || opts.saveRawTrace) {
-    const safeSid = sessionId.replace(/[^A-Za-z0-9_-]/g, "_") || "anon";
-    const baseDir = opts.defaultSaveDir ?? join(tmpdir(), "cyberslots-browser-traces", safeSid);
+    const usingIsolated = !opts.approvedSavePath;
     const targetPath =
       opts.approvedSavePath ??
-      join(baseDir, `trace-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(2).toString("hex")}.json`);
-    await writeRawTraceAtomic(targetPath, events);
+      (await allocateIsolatedOutputPath(sessionId, "trace", "json", opts.defaultSaveDir)).filePath;
+    await writeRawTraceAtomic(targetPath, events, {
+      isolated: usingIsolated,
+      saveTarget: opts.saveTarget,
+    });
     report.rawTracePath = targetPath;
   }
 
   ref.lastPerfReport = report;
   return report;
+}
+
+async function spillPerfTextAsync(
+  tool: string,
+  text: string,
+  spill?: (tool: string, text: string) => string | Promise<string>,
+): Promise<string> {
+  return spill ? await spill(tool, text) : text;
 }
 
 function spillPerfText(
@@ -652,7 +657,7 @@ export async function runPerformanceStartTrace(
           );
         }
         const outText = JSON.stringify({ ok: true, autoStopped: true, ...report }, null, 2);
-        return textResult(spillPerfText("performance_start_trace", outText, host.spill));
+        return textResult(await spillPerfTextAsync("performance_start_trace", outText, host.spill));
       } finally {
         if (ref.perfTrace === active) ref.perfTrace = undefined;
       }
@@ -702,7 +707,8 @@ export async function runPerformanceStopTrace(
   args: Record<string, unknown>,
   approvedSavePath?: string,
   defaultSaveDir?: string,
-  spillResult?: (tool: string, text: string) => string,
+  spillResult?: (tool: string, text: string) => string | Promise<string>,
+  saveTarget?: SaveTargetLike,
 ): Promise<PageToolResult> {
   const active = ref.perfTrace;
   if (!active) {
@@ -730,6 +736,7 @@ export async function runPerformanceStopTrace(
       approvedSavePath,
       saveRawTrace: args.saveRawTrace === true,
       defaultSaveDir,
+      saveTarget,
     });
     if (!report) {
       return textResult(
@@ -738,7 +745,7 @@ export async function runPerformanceStopTrace(
       );
     }
     const outText = JSON.stringify({ ok: true, ...report }, null, 2);
-    return textResult(spillPerfText("performance_stop_trace", outText, spillResult));
+    return textResult(await spillPerfTextAsync("performance_stop_trace", outText, spillResult));
   } finally {
     if (ref.perfTrace === active) ref.perfTrace = undefined;
   }

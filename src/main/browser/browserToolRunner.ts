@@ -70,6 +70,7 @@ import { markSkipErrorEnvProbe, probePageEnvironment } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
 import { clearSnapshotBoxes, clearSnapshotCaches, getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
 import type { PageExecutionGuard } from "./pageTools";
+import type { SaveTargetLike } from "../infra/approvalGate";
 import { payloadDirOf, type createPayloadSpiller } from "./payloadSpill";
 import { truncate } from "@shared/text";
 import { BUDGET } from "./budget";
@@ -79,7 +80,7 @@ import { SensitiveWriteApprovalRequired, sensitiveWriteBlocked } from "./probePa
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
 import { runTakeScreenshotTool } from "./screenshotTool";
 import {
-  formatEvalResultText,
+  formatEvalResultTextAsync,
   runScrollPageTool,
   waitForLateEvalNavigation,
 } from "./scrollPageTool";
@@ -404,14 +405,14 @@ export interface BrowserToolRunHost {
 function sessionSpill(
   h: BrowserToolRunHost,
   sessionId: string,
-): (tool: string, text: string) => string {
-  return (tool, text) =>
-    h.payloadSpill.spillPayloadResult(
+): (tool: string, text: string) => Promise<string> {
+  return async (tool, text) =>
+    (await h.payloadSpill.spillPayloadResult(
       sessionId,
       tool,
       text,
       BUDGET.payloadHeadMaxChars,
-    ) ?? text;
+    )) ?? text;
 }
 
 async function annotateRecordingAndRemote(
@@ -455,6 +456,7 @@ async function runBrowserToolBodyDispatch(
   signal?: AbortSignal,
   execution: ExecutionContext = { write: true },
   expectedPage?: Page,
+  saveTarget?: SaveTargetLike,
 ): Promise<PageToolResult> {
   execution.actionScope = undefined;
   execution.actionSettled = false;
@@ -537,7 +539,12 @@ async function runBrowserToolBodyDispatch(
     );
   }
   if (def.name === "performance_analyze_insight") {
-    return runPerformanceAnalyzeInsight(ref, args, sessionSpill(h, sessionId));
+    const res = runPerformanceAnalyzeInsight(ref, args);
+    const first = res.content[0];
+    if (!res.isError && first?.type === "text") {
+      return textResult(await sessionSpill(h, sessionId)("performance_analyze_insight", first.text));
+    }
+    return res;
   }
   if (def.name === "screencast_stop") {
     const admitFinalSave: SavePathAdmitter | undefined = h.admitSavePath
@@ -550,6 +557,7 @@ async function runBrowserToolBodyDispatch(
       uploadRealPath,
       payloadDirOf(sessionId),
       admitFinalSave,
+      saveTarget,
     );
   }
   if (def.name === "performance_stop_trace") {
@@ -560,6 +568,7 @@ async function runBrowserToolBodyDispatch(
       uploadRealPath,
       payloadDirOf(sessionId),
       sessionSpill(h, sessionId),
+      saveTarget,
     );
   }
   if (def.name === "code_coverage" && args.action === "stop") {
@@ -798,7 +807,7 @@ async function runBrowserToolBodyDispatch(
         if (typeof text !== "string")
           return textResult(L("extract_content：未找到目标内容", "extract_content: target content not found"), true);
         if (!text) return textResult(L("extract_content：目标区域没有可见文本", "extract_content: no visible text in target area"));
-        const spilled = h.payloadSpill.spillPayloadResult(
+        const spilled = await h.payloadSpill.spillPayloadResult(
           sessionId,
           "extract_content",
           text,
@@ -1362,13 +1371,13 @@ async function runBrowserToolBodyDispatch(
       return runGetCssStylesTool(
         {
           cdpSession: (r, p) => h.cdpSession(r, p),
-          spillText: (text) =>
-            h.payloadSpill.spillPayloadResult(
+          spillText: async (text) =>
+            (await h.payloadSpill.spillPayloadResult(
               sessionId,
               "get_css_styles",
               text,
               BUDGET.payloadHeadMaxChars,
-            ) ?? text,
+            )) ?? text,
         },
         ref,
         page,
@@ -1452,6 +1461,7 @@ async function runBrowserToolBodyDispatch(
         page,
         args,
         uploadRealPath,
+        saveTarget,
       );
     }
     case "take_screenshot": {
@@ -1483,6 +1493,7 @@ async function runBrowserToolBodyDispatch(
         args,
         uploadRealPath,
         sessionId,
+        saveTarget,
       );
     }
     case "evaluate_script": {
@@ -1671,7 +1682,7 @@ async function runBrowserToolBodyDispatch(
         resultOffset !== undefined || resultLimit !== undefined
           ? { resultOffset, resultLimit }
           : undefined;
-      const formatted = formatEvalResultText(
+      const formatted = await formatEvalResultTextAsync(
         sessionId,
         text,
         args.mode === "dom-probe",
@@ -1708,6 +1719,7 @@ async function runBrowserToolBodyDispatch(
         originFilter: execution.networkOriginFilter,
         signal,
         ...(uploadRealPath ? { approvedResponseFilePath: uploadRealPath } : {}),
+        ...(saveTarget ? { saveTarget } : {}),
       });
     case "get_storage":
       return h.runGetStorage(sessionId, ref, page, args, {
@@ -1728,7 +1740,7 @@ async function runBrowserToolBodyDispatch(
         createMockBodyPathReader(h.admitSavePath ? (p) => h.admitSavePath!(sessionId, p) : undefined),
       );
     case "screencast_start":
-      return runScreencastStart(h, sessionId, ref, page, args, uploadRealPath);
+      return runScreencastStart(h, sessionId, ref, page, args, uploadRealPath, saveTarget);
     case "performance_start_trace": {
       const host = h.host;
       const builtinTracing =
@@ -1778,6 +1790,7 @@ async function runBrowserToolBodyDispatch(
         {
           assertContext: () => inspectGuardError(page),
           signal,
+          ...(saveTarget ? { saveTarget } : {}),
         },
       );
     case "code_coverage":
@@ -1815,6 +1828,7 @@ export async function runBrowserToolBody(
   signal?: AbortSignal,
   execution: ExecutionContext = { write: true },
   expectedPage?: Page,
+  saveTarget?: SaveTargetLike,
 ): Promise<PageToolResult> {
   return runBrowserToolBodyDispatch(
     h,
@@ -1827,5 +1841,6 @@ export async function runBrowserToolBody(
     signal,
     execution,
     expectedPage,
+    saveTarget,
   );
 }

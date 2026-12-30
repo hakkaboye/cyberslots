@@ -81,9 +81,9 @@ describe("inlineUpload (B-18)", () => {
     expect(decodeInlineUploadBase64(over)).toMatchObject({ ok: false });
   });
 
-  it("stageInlineUpload 原子落盘 0600 文件且拒绝符号链接 uploads 目录", () => {
+  it("stageInlineUpload 原子落盘 0600 文件且拒绝符号链接 uploads 目录", async () => {
     const raw = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0xff]);
-    const res = stageInlineUpload("sess-upload", raw.toString("base64"), "badge.png");
+    const res = await stageInlineUpload("sess-upload", raw.toString("base64"), "badge.png");
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(res.bytes).toBe(raw.byteLength);
@@ -99,43 +99,43 @@ describe("inlineUpload (B-18)", () => {
     const outside = mkdtempSync(join(tmpdir(), "cs-sym-outside-"));
     hoisted.tempDirs.push(outside);
     symlinkSync(outside, join(rootDir, "uploads"));
-    const blocked = stageInlineUpload(symSession, raw.toString("base64"), "evil.png");
+    const blocked = await stageInlineUpload(symSession, raw.toString("base64"), "evil.png");
     expect(blocked.ok).toBe(false);
   });
 
-  it("Major #7：prevalidateInlineUpload 不落盘，cleanupStagedUpload/cleanupSessionUploads 与 TTL 过期正常回收", () => {
+  it("Major #7：prevalidateInlineUpload 不落盘，cleanupStagedUpload/cleanupSessionUploads 与 TTL 过期正常回收", async () => {
     const raw = Buffer.from("inline-lifecycle");
     const b64 = raw.toString("base64");
     const pre = prevalidateInlineUpload(b64, "draft.txt");
     expect(pre).toEqual({ ok: true, safeName: "draft.txt", bytes: raw.byteLength });
     expect(existsSync(join(payloadDirOf("sess-pre"), "uploads"))).toBe(false);
 
-    const stagedA = stageInlineUpload("sess-clean", b64, "a.txt");
+    const stagedA = await stageInlineUpload("sess-clean", b64, "a.txt");
     expect(stagedA.ok).toBe(true);
     if (!stagedA.ok) return;
     expect(existsSync(stagedA.realPath)).toBe(true);
-    cleanupStagedUpload("sess-clean", stagedA.stagingDir);
+    await cleanupStagedUpload("sess-clean", stagedA.stagingDir);
     expect(existsSync(stagedA.stagingDir)).toBe(false);
 
     // 超过 30min TTL 的旧暂存目录在下次 staging 时被自动清除
-    const expired = stageInlineUpload("sess-ttl", b64, "old.txt");
+    const expired = await stageInlineUpload("sess-ttl", b64, "old.txt");
     expect(expired.ok).toBe(true);
     if (!expired.ok) return;
     const oldTime = new Date(Date.now() - INLINE_UPLOAD_TTL_MS - 10_000);
     utimesSync(expired.stagingDir, oldTime, oldTime);
-    const fresh = stageInlineUpload("sess-ttl", b64, "new.txt");
+    const fresh = await stageInlineUpload("sess-ttl", b64, "new.txt");
     expect(fresh.ok).toBe(true);
     expect(existsSync(expired.stagingDir)).toBe(false);
     if (fresh.ok) expect(existsSync(fresh.stagingDir)).toBe(true);
 
-    cleanupSessionUploads("sess-ttl");
+    await cleanupSessionUploads("sess-ttl");
     expect(existsSync(join(payloadDirOf("sess-ttl"), "uploads"))).toBe(false);
   });
 
-  it("Major #4 (复核)：成功暂存后即使不再发起新上传，推进假时钟超过 30 分钟仍自动清理，并在清理时取消计时器", () => {
-    vi.useFakeTimers();
+  it("Major #4 (复核)：成功暂存后即使不再发起新上传，推进假时钟超过 30 分钟仍自动清理，并在清理时取消计时器", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const b64 = Buffer.from("auto-ttl-payload").toString("base64");
-    const staged = stageInlineUpload("sess-auto-ttl", b64, "auto.txt");
+    const staged = await stageInlineUpload("sess-auto-ttl", b64, "auto.txt");
     expect(staged.ok).toBe(true);
     if (!staged.ok) return;
     expect(existsSync(staged.realPath)).toBe(true);
@@ -146,14 +146,16 @@ describe("inlineUpload (B-18)", () => {
 
     // 推进超过 30min（不发起新上传），定时回收器必须自动删除暂存文件与目录
     vi.advanceTimersByTime(2_000);
-    expect(existsSync(staged.realPath)).toBe(false);
-    expect(existsSync(staged.stagingDir)).toBe(false);
+    await vi.waitFor(() => {
+      expect(existsSync(staged.realPath)).toBe(false);
+      expect(existsSync(staged.stagingDir)).toBe(false);
+    });
 
     // 主动 cleanupStagedUpload / cleanupSessionUploads 后再推进计时器也不异常
-    const manual = stageInlineUpload("sess-cancel-ttl", b64, "cancel.txt");
+    const manual = await stageInlineUpload("sess-cancel-ttl", b64, "cancel.txt");
     expect(manual.ok).toBe(true);
     if (!manual.ok) return;
-    cleanupSessionUploads("sess-cancel-ttl");
+    await cleanupSessionUploads("sess-cancel-ttl");
     expect(existsSync(manual.stagingDir)).toBe(false);
     vi.advanceTimersByTime(INLINE_UPLOAD_TTL_MS + 5_000);
     expect(existsSync(manual.stagingDir)).toBe(false);

@@ -132,7 +132,7 @@ export async function runConsoleTool(
     count: out.count,
   });
   return textResult(
-    host.payloadSpill.spillPayloadResult(sessionId, "get_console", out.text, BUDGET.payloadHeadMaxChars) ?? out.text,
+    (await host.payloadSpill.spillPayloadResult(sessionId, "get_console", out.text, BUDGET.payloadHeadMaxChars)) ?? out.text,
   );
 }
 

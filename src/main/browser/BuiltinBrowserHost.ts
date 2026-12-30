@@ -23,8 +23,19 @@ import { L } from '../i18n';
 import { log } from '../log/logger';
 import type { AgentCaptureOptions, AgentViewportOptions } from '../webbrowser/webAgentBridgeHost';
 import type { WebBrowserService } from '../webbrowser/WebBrowserService';
+import {
+  allocateNativeTempFile,
+  cleanupNativeTempFile,
+  readVerifiedNativeTempFile,
+  type AllocatedNativeTempFile,
+} from './artifactBroker';
 import { BuiltinCdpBridge, type BuiltinBridgeBackend, type BuiltinOopifBridgeEvent } from './builtinCdpBridge';
-import { BuiltinTracingCoordinator, type BuiltinTraceOutput, type ContentTracingDriver } from './builtinTracing';
+import {
+  BuiltinTracingCoordinator,
+  type BuiltinTraceOutput,
+  type ContentTracingDriver,
+  type NativeTraceTempAllocator,
+} from './builtinTracing';
 import type { BuiltinAgentNewTabOptions, BuiltinAgentTabTarget, BuiltinBrowserHostLike } from './hostTypes';
 
 async function resolveElectronContentTracing(): Promise<ContentTracingDriver | undefined> {
@@ -241,7 +252,13 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
             'TRACE_UNAVAILABLE: Electron contentTracing is unavailable',
           ),
         );
-      this.tracing = new BuiltinTracingCoordinator(driver);
+      const allocator: NativeTraceTempAllocator = {
+        allocate: (sid) => allocateNativeTempFile(sid, 'trace', 'json'),
+        readVerified: (allocated, reportedPath) =>
+          readVerifiedNativeTempFile(allocated as AllocatedNativeTempFile, reportedPath),
+        cleanup: (allocated) => cleanupNativeTempFile(allocated as AllocatedNativeTempFile),
+      };
+      this.tracing = new BuiltinTracingCoordinator(driver, allocator);
     }
     await this.tracing.start(sessionId, categories);
   }

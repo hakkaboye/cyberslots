@@ -13,16 +13,25 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, extname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, delimiter, dirname, join } from "node:path";
 
 import type { Page } from "playwright-core";
 
+import type { SaveTargetLike } from "../infra/approvalGate";
+import {
+  allocateIsolatedOutputPath,
+  allocateSameDirTempFile,
+  cleanupSameDirTempFile,
+  ensureOutputDirectory,
+  publishSameDirTempFile,
+  uniqueNonCollidingPath,
+  writeAtomic,
+  type WriteAtomicOptions,
+} from "./artifactBroker";
 import { BrowserScreencast, jpegSize, redactUrlForMeta, type ScreencastProfile } from "./browserScreencast";
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
-import { textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
+import { textResult, type PageToolResult } from "./toolResult";
 import type { PageRef } from "./pageRef";
 import { L } from "../i18n";
 import { killProcessTree } from "../platform/processTree";
@@ -70,6 +79,7 @@ export interface AgentRecordingSession {
   totalBytes: number;
   droppedFrames: number;
   defaultFilePath?: string;
+  defaultSaveApproval?: SaveTargetLike;
   defaultFormat: RecordingFormat;
   explicitStartFormat?: boolean;
   captureImage?: ScreencastToolHost["captureImage"];
@@ -111,17 +121,6 @@ function pngOrJpegSize(buf: Buffer): { width: number; height: number } | undefin
     return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
   }
   return jpegSize(buf);
-}
-
-function uniqueSampleFramePath(candidate: string): string {
-  if (!existsSync(candidate)) return candidate;
-  const extension = extname(candidate);
-  const stem = candidate.slice(0, -extension.length);
-  for (let index = 1; index < 100; index++) {
-    const next = `${stem}-${index}${extension}`;
-    if (!existsSync(next)) return next;
-  }
-  throw new Error(L(`样本帧路径均已占用：${basename(candidate)}`, `Sample frame paths all occupied: ${basename(candidate)}`));
 }
 
 function decimateFrames(frames: AgentRecordingFrame[]): { kept: AgentRecordingFrame[]; bytes: number; dropped: number } {
@@ -285,25 +284,20 @@ function resolveFfmpegSpawn(): { command: string; shell: boolean } {
   return { command: "ffmpeg", shell: false };
 }
 
-function encodeWithFfmpeg(
+async function encodeWithFfmpeg(
   session: AgentRecordingSession,
   frames: readonly AgentRecordingFrame[],
   format: "mp4" | "webm",
   targetPath: string,
   fps: number,
+  writeOpts?: WriteAtomicOptions,
 ): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const tmpOut = join(
-      dirname(targetPath),
-      `.cs-rec-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.${format}`,
-    );
-    const cleanupTmp = (): void => {
-      try {
-        rmSync(tmpOut, { force: true });
-      } catch {
-        /* ignore */
-      }
-    };
+  const tempHandle = await allocateSameDirTempFile(targetPath, ".cs-rec", format, writeOpts);
+  const tmpOut = tempHandle.tmpPath;
+  const cleanupTmp = (): void => {
+    void cleanupSameDirTempFile(tempHandle);
+  };
+  await new Promise<void>((resolve, reject) => {
     const codecArgs =
       format === "mp4"
         ? ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
@@ -388,27 +382,7 @@ function encodeWithFfmpeg(
         return;
       }
       if (code === 0) {
-        try {
-          const lst = lstatSync(targetPath);
-          if (lst.isSymbolicLink() || !lst.isFile()) {
-            cleanupTmp();
-            reject(new Error(L("目标路径不是普通文件", "Target path is not a regular file")));
-            return;
-          }
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-            cleanupTmp();
-            reject(err);
-            return;
-          }
-        }
-        try {
-          renameSync(tmpOut, targetPath);
-          resolve();
-        } catch (err) {
-          cleanupTmp();
-          reject(err);
-        }
+        publishSameDirTempFile(tempHandle).then(() => resolve(), reject);
       } else {
         cleanupTmp();
         reject(new Error(stderr.trim() || `ffmpeg exited with code ${code}`));
@@ -418,13 +392,9 @@ function encodeWithFfmpeg(
   });
 }
 
-function defaultOutputPath(sessionId: string, format: RecordingFormat, defaultSaveDir?: string): string {
-  const safeSid = sessionId.replace(/[^A-Za-z0-9_-]/g, "_") || "anon";
-  const dir = defaultSaveDir ?? join(tmpdir(), "cyberslots-browser-recordings", safeSid);
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const rand = randomBytes(2).toString("hex");
+async function defaultOutputPath(sessionId: string, format: RecordingFormat, defaultSaveDir?: string): Promise<string> {
   const ext = format === "frames" ? "frames" : format;
-  return join(dir, `screencast-${stamp}-${rand}.${ext}`);
+  return (await allocateIsolatedOutputPath(sessionId, "screencast", ext, defaultSaveDir)).filePath;
 }
 
 export async function runScreencastStart(
@@ -434,6 +404,7 @@ export async function runScreencastStart(
   page: Page,
   args: Record<string, unknown>,
   approvedSavePath?: string,
+  saveTarget?: SaveTargetLike,
 ): Promise<PageToolResult> {
   if (ref.recording) {
     return textResult(
@@ -462,6 +433,7 @@ export async function runScreencastStart(
     totalBytes: 0,
     droppedFrames: 0,
     defaultFilePath: approvedSavePath,
+    defaultSaveApproval: saveTarget,
     defaultFormat: format,
     explicitStartFormat,
     captureImage: host.captureImage,
@@ -550,6 +522,7 @@ export async function runScreencastStop(
   approvedSavePath?: string,
   defaultSaveDir?: string,
   admitFinalSave?: SavePathAdmitter,
+  stopSaveTarget?: SaveTargetLike,
 ): Promise<PageToolResult> {
   const session = ref.recording;
   if (!session) {
@@ -637,7 +610,13 @@ export async function runScreencastStop(
       return v.ok ? { ok: true, path: v.realPath } : { ok: false, reason: v.reason };
     };
 
-    let outPath = chosenPath ?? defaultOutputPath(sessionId, format, defaultSaveDir);
+    const effectiveSaveTarget = approvedSavePath ? stopSaveTarget : session.defaultSaveApproval;
+    // 缺省审批上下文一律 fail-closed 视为非隔离路径（绝不以 undefined 推断安全）。
+    let usingIsolatedOutput = !chosenPath || effectiveSaveTarget?.isolated === true;
+    let outputSaveTarget: SaveTargetLike | undefined = chosenPath ? effectiveSaveTarget : undefined;
+    let forceNonOverwriteOutput = !chosenPath || effectiveSaveTarget?.isolated === true;
+
+    let outPath = chosenPath ?? (await defaultOutputPath(sessionId, format, defaultSaveDir));
     if (chosenPath) {
       const check = admitOrFallback(outPath, format === "frames", true, format === "frames");
       if (!check.ok) {
@@ -654,9 +633,12 @@ export async function runScreencastStop(
     const fps = Math.max(1, Math.min(30, Math.round(1000 / Math.max(33, session.profile.intervalMs))));
 
     if (format === "mp4" || format === "webm") {
-      mkdirSync(dirname(outPath), { recursive: true });
       try {
-        await encodeWithFfmpeg(session, session.frames, format, outPath, fps);
+        await encodeWithFfmpeg(session, session.frames, format, outPath, fps, {
+          isolated: usingIsolatedOutput,
+          ...(outputSaveTarget ? { saveTarget: outputSaveTarget } : {}),
+          ...(forceNonOverwriteOutput ? { allowOverwrite: false } : {}),
+        });
       } catch (err) {
         if (session.disposed) return abortedScreencastResult();
         fallbackReason = L(
@@ -666,6 +648,7 @@ export async function runScreencastStop(
         format = "html";
         const htmlCandidate = /\.(mp4|webm)$/i.test(outPath) ? outPath.replace(/\.(mp4|webm)$/i, ".html") : `${outPath}.html`;
         if (chosenPath) {
+          // 1) 先保留 admitFinalSave 显式拒绝语义（如 fsGuard/越界直接返回错误）
           const htmlCheck = admitOrFallback(htmlCandidate, false, true);
           if (!htmlCheck.ok) {
             return textResult(
@@ -676,9 +659,28 @@ export async function runScreencastStop(
               true,
             );
           }
-          outPath = htmlCheck.path;
+          // 2) 仅当有效审批目标明确为隔离目录时，才允许在原目录按非覆写规则落 .html；
+          //    非隔离路径（工作区/下载/省略上下文）一律改落 <payloadDir> 隔离目录，严禁静默写工作区未审批 .html。
+          if (effectiveSaveTarget?.isolated === true) {
+            outPath = await uniqueNonCollidingPath(htmlCheck.path);
+            usingIsolatedOutput = true;
+            outputSaveTarget = undefined;
+            forceNonOverwriteOutput = true;
+          } else {
+            outPath = (await allocateIsolatedOutputPath(sessionId, "screencast-fallback", "html", defaultSaveDir)).filePath;
+            usingIsolatedOutput = true;
+            outputSaveTarget = undefined;
+            forceNonOverwriteOutput = true;
+            fallbackReason += L(
+              "（因目标非隔离目录且未单独审批 .html，已安全改存至会话隔离目录）",
+              " (redirected to isolated session directory because non-isolated .html output was not separately approved)",
+            );
+          }
         } else {
-          outPath = htmlCandidate;
+          outPath = await uniqueNonCollidingPath(htmlCandidate);
+          usingIsolatedOutput = true;
+          outputSaveTarget = undefined;
+          forceNonOverwriteOutput = true;
         }
       }
     }
@@ -694,10 +696,17 @@ export async function runScreencastStop(
       captureModes[f.source ?? "cast"] += 1;
     }
 
+    const mainWriteOpts: WriteAtomicOptions = {
+      isolated: usingIsolatedOutput,
+      ...(outputSaveTarget ? { saveTarget: outputSaveTarget } : {}),
+      ...(forceNonOverwriteOutput ? { allowOverwrite: false } : {}),
+      tmpPrefix: ".cs-rec",
+    };
+
     if (format === "html") {
-      writeAtomicBinary(outPath, Buffer.from(renderHtmlReplay(session.frames, session.startedAt), "utf8"));
+      await writeAtomic(outPath, Buffer.from(renderHtmlReplay(session.frames, session.startedAt), "utf8"), mainWriteOpts);
     } else if (format === "mjpeg") {
-      writeAtomicBinary(outPath, buildMjpegBuffer(session.frames));
+      await writeAtomic(outPath, buildMjpegBuffer(session.frames), mainWriteOpts);
     } else if (format === "png") {
       const lastCandidate = session.frames[session.frames.length - 1]!;
       let pngBuf: Buffer = lastCandidate.data;
@@ -749,9 +758,9 @@ export async function runScreencastStop(
         );
       }
       pngSizeOverride = pngOrJpegSize(pngBuf);
-      writeAtomicBinary(outPath, pngBuf);
+      await writeAtomic(outPath, pngBuf, mainWriteOpts);
     } else if (format === "frames") {
-      mkdirSync(outPath, { recursive: true });
+      await ensureOutputDirectory(outPath, { isolated: usingIsolatedOutput });
       writtenFramePaths = [];
       const manifest: Array<{
         file: string;
@@ -775,7 +784,10 @@ export async function runScreencastStop(
           }
           framePath = v.path;
         }
-        writeAtomicBinary(framePath, f.data);
+        await writeAtomic(framePath, f.data, {
+          isolated: usingIsolatedOutput,
+          tmpPrefix: ".cs-frame",
+        });
         writtenFramePaths.push(framePath);
         manifest.push({
           file: name,
@@ -798,7 +810,7 @@ export async function runScreencastStop(
         manifestPath = mv.path;
       }
       exportedManifestPath = manifestPath;
-      writeAtomicBinary(
+      await writeAtomic(
         manifestPath,
         Buffer.from(
           JSON.stringify(
@@ -814,6 +826,7 @@ export async function runScreencastStop(
           ),
           "utf8",
         ),
+        { isolated: usingIsolatedOutput, tmpPrefix: ".cs-manifest" },
       );
     }
 
@@ -835,10 +848,11 @@ export async function runScreencastStop(
       lastFramePath = `${base}.last.jpg`;
       const sidecarFailure = (message: string): PageToolResult =>
         textResult(JSON.stringify({ error: message, filePath: outPath, partialSuccess: true }), true);
+      const shouldAdmitSidecar = Boolean(chosenPath) && !usingIsolatedOutput;
       for (const [index, candidate, frame] of [[0, firstFramePath, first], [1, lastFramePath, last]] as const) {
         try {
-          let target = uniqueSampleFramePath(candidate);
-          if (chosenPath) {
+          let target = await uniqueNonCollidingPath(candidate);
+          if (shouldAdmitSidecar) {
             const checked = admitOrFallback(target, false, true);
             if (!checked.ok) {
               return sidecarFailure(
@@ -847,7 +861,11 @@ export async function runScreencastStop(
             }
             target = checked.path;
           }
-          writeAtomicBinary(target, frame.data);
+          await writeAtomic(target, frame.data, {
+            allowOverwrite: false,
+            isolated: usingIsolatedOutput,
+            tmpPrefix: ".cs-sample",
+          });
           if (index === 0) firstFramePath = target;
           else lastFramePath = target;
         } catch (err) {

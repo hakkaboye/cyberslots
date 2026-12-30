@@ -651,9 +651,9 @@ export async function runVerifyPageTool(
     };
     const text = JSON.stringify(payload, null, 2);
     return textResult(
-      host.payloadSpill?.spillPayloadResult(sessionId, "verify_page", text, BUDGET.evalResultMaxChars, {
+      (await host.payloadSpill?.spillPayloadResult(sessionId, "verify_page", text, BUDGET.evalResultMaxChars, {
         pageId: opts?.pageId,
-      }) ?? text,
+      })) ?? text,
     );
   }
 
@@ -739,8 +739,8 @@ export async function runVerifyPageTool(
   };
   const text = JSON.stringify(payload, null, 2);
   return textResult(
-    host.payloadSpill?.spillPayloadResult(sessionId, "verify_page", text, BUDGET.evalResultMaxChars, {
+    (await host.payloadSpill?.spillPayloadResult(sessionId, "verify_page", text, BUDGET.evalResultMaxChars, {
       pageId: opts?.pageId,
-    }) ?? text,
+    })) ?? text,
   );
 }

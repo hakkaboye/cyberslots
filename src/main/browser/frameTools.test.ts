@@ -118,6 +118,15 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
     const extracted = await extractContentInFrames(page as unknown as Page, "iframe#pay >> .receipt");
     expect(extracted).toBe("frame receipt text");
 
+    // 纯空格 selector 在多帧页面下必须按空 selector（document.body）处理，不得走多帧探针或传空串进 querySelector
+    const wsPage = new FakePage("ws-host", {
+      url: "https://shop.example/",
+      evaluate: (fn) => (String(fn).includes('""') || String(fn).includes("document.body") ? "body text" : null),
+    });
+    wsPage.addChildFrame(childFrame);
+    const wsExtracted = await extractContentInFrames(wsPage as unknown as Page, "   ");
+    expect(wsExtracted).toBe("body text");
+
     // 3. click_at({ selector }) 子 iframe 偏移（boundingBox().x=100 + relX=5）
     const pt = await resolveSelectorPointInFrames(page as unknown as Page, "iframe#pay >> #inside-anchor");
     expect(pt).toEqual({ x: 105, y: 205, width: 20, height: 10 });

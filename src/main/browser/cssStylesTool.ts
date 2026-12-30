@@ -611,7 +611,7 @@ export function formatCssStylesOutput(args: {
 
 export interface CssStylesToolDeps {
   cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
-  spillText?: (text: string) => string;
+  spillText?: (text: string) => string | Promise<string>;
 }
 
 function formatNodeLabel(desc: {
@@ -746,7 +746,7 @@ export async function runGetCssStylesTool(
       `CSS Styles for uid=${uid} [page ${pageIdx + 1}/${totalPages}, lines ${start + 1}-${end}/${lines.length}]` +
       (end < lines.length ? ` (next: pageIdx=${pageIdx + 1})` : "");
     const raw = `${header}\n${slice.join("\n")}`;
-    return textResult(deps.spillText ? deps.spillText(raw) : raw);
+    return textResult(deps.spillText ? await deps.spillText(raw) : raw);
   } finally {
     cdp.off?.("CSS.styleSheetAdded", onSheetAdded);
   }

@@ -5,18 +5,15 @@
  *  3. SourceMap v3（Base64-VLQ 零依赖解码）堆栈还原：供 `get_console` / `get_console_errors` 按需使用
  */
 
-import { randomBytes } from "node:crypto";
-import { chmodSync, createWriteStream, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-
 import type { CDPSession, Page } from "playwright-core";
 
 import { cutText } from "@shared/text";
 import { L } from "../i18n";
+import type { SaveTargetLike } from "../infra/approvalGate";
 import { redactUrlForTool, stripUrlSensitive } from "../util/urlRedact";
 import { sleep, withTimeout } from "../util/async";
 import type { WebConsoleEntry } from "@shared/webBrowser";
+import { allocateIsolatedOutputPath, createSafeWriteStream } from "./artifactBroker";
 import type { PageRef } from "./pageRef";
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 export { GET_ISSUES_TOOL_DEF, MEMORY_SNAPSHOT_TOOL_DEF } from "./toolDefs";
@@ -137,7 +134,7 @@ export async function runGetIssuesTool(
   ref: PageRef,
   page: Page,
   args: Record<string, unknown>,
-  spillResult?: (tool: string, text: string) => string,
+  spillResult?: (tool: string, text: string) => string | Promise<string>,
 ): Promise<PageToolResult> {
   const cdp = await getCdp(ref, page);
   let state = ref.cdpIssues;
@@ -198,7 +195,7 @@ export async function runGetIssuesTool(
     null,
     2,
   );
-  return textResult(spillResult ? spillResult("get_issues", text) : text);
+  return textResult(spillResult ? await spillResult("get_issues", text) : text);
 }
 
 export function disposeIssuesCollector(ref: PageRef): void {
@@ -309,6 +306,7 @@ async function readMemoryMetrics(cdp: CDPSession, page: Page): Promise<Record<st
 export interface MemorySnapshotOptions {
   assertContext?: () => string | undefined;
   signal?: AbortSignal;
+  saveTarget?: SaveTargetLike;
 }
 
 export async function runMemorySnapshotTool(
@@ -419,48 +417,30 @@ export async function runMemorySnapshotTool(
     }
   }
 
-  // mode === 'heap': 流式写临时文件后原子 rename，绝不把原始堆字符串塞回上下文
-  const safeSid = sessionId.replace(/[^A-Za-z0-9_-]/g, "_") || "anon";
-  const fallbackDir = defaultSaveDir ?? join(tmpdir(), "cyberslots-browser-heaps", safeSid);
+  // mode === 'heap': 经 ArtifactBroker.createSafeWriteStream 流式原子落盘，绝不把原始堆字符串塞回上下文
   const usingAppOwnedDir = !approvedSavePath;
-  const targetPath =
-    approvedSavePath ??
-    join(
-      fallbackDir,
-      `heap-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(2).toString("hex")}.heapsnapshot`,
-    );
-  const checkTargetPath = (): void => {
-    try {
-      const lst = lstatSync(targetPath);
-      if (lst.isSymbolicLink() || !lst.isFile()) {
-        throw new Error(L("目标路径不是普通文件", "Target path is not a regular file"));
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-    }
-  };
-  checkTargetPath();
-  const targetDir = dirname(targetPath);
-  if (usingAppOwnedDir) {
-    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(targetDir, 0o700);
-    } catch {
-      /* Windows 等不支持 POSIX mode 的平台静默跳过 */
-    }
-  } else {
-    mkdirSync(targetDir, { recursive: true });
-  }
-  const tmpPath = join(
-    targetDir,
-    `.cs-heap-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.tmp`,
-  );
-  const stream = createWriteStream(tmpPath, { encoding: "utf8", flags: "wx", mode: 0o600 });
+  let targetPath: string;
+  let streamHandle: Awaited<ReturnType<typeof createSafeWriteStream>>;
   try {
-    chmodSync(tmpPath, 0o600);
-  } catch {
-    /* best-effort POSIX 0600 */
+    targetPath =
+      approvedSavePath ??
+      (await allocateIsolatedOutputPath(sessionId, "heap", "heapsnapshot", defaultSaveDir)).filePath;
+    streamHandle = await createSafeWriteStream(targetPath, {
+      encoding: "utf8",
+      isolated: usingAppOwnedDir,
+      saveTarget: opts?.saveTarget,
+      tmpPrefix: ".cs-heap",
+    });
+  } catch (err) {
+    return textResult(
+      L(
+        `堆快照导出失败：${err instanceof Error ? err.message : String(err)}`,
+        `Heap snapshot export failed: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+      true,
+    );
   }
+  const { stream } = streamHandle;
   let streamErr: Error | undefined;
   let drainWait: Promise<void> | undefined;
   let queuedBytes = 0;
@@ -567,13 +547,7 @@ export async function runMemorySnapshotTool(
     );
     const finalErr = ctxErr();
     if (finalErr) throw new Error(finalErr);
-    checkTargetPath();
-    try {
-      chmodSync(tmpPath, 0o600);
-    } catch {
-      /* best-effort POSIX 0600 */
-    }
-    renameSync(tmpPath, targetPath);
+    await streamHandle.commit();
     return textResult(
       JSON.stringify({
         ok: true,
@@ -598,11 +572,7 @@ export async function runMemorySnapshotTool(
         sleep(200),
       ]);
     }
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      /* noop */
-    }
+    await streamHandle.abort();
     return textResult(
       L(
         `堆快照导出失败：${err instanceof Error ? err.message : String(err)}`,

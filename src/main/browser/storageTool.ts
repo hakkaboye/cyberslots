@@ -830,7 +830,7 @@ export async function runStorageTool(
     ...(prefix ? { prefixChars: prefix.length } : {}),
   });
   const finalText =
-    host.payloadSpill?.spillPayloadResult(sessionId, "get_storage", out.text, BUDGET.payloadHeadMaxChars) ??
+    (await host.payloadSpill?.spillPayloadResult(sessionId, "get_storage", out.text, BUDGET.payloadHeadMaxChars)) ??
     out.text;
   return textResult(finalText);
 }
