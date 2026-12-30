@@ -20,6 +20,8 @@ import type { Page } from "playwright-core";
 
 import type { SaveTargetLike } from "../infra/approvalGate";
 import {
+  ArtifactDriftError,
+  ArtifactSecurityError,
   allocateIsolatedOutputPath,
   allocateSameDirTempFile,
   cleanupSameDirTempFile,
@@ -27,6 +29,7 @@ import {
   publishSameDirTempFile,
   uniqueNonCollidingPath,
   writeAtomic,
+  type SavePathDeps,
   type WriteAtomicOptions,
 } from "./artifactBroker";
 import { BrowserScreencast, jpegSize, redactUrlForMeta, type ScreencastProfile } from "./browserScreencast";
@@ -80,6 +83,8 @@ export interface AgentRecordingSession {
   droppedFrames: number;
   defaultFilePath?: string;
   defaultSaveApproval?: SaveTargetLike;
+  defaultSaveAdmitDeps?: SavePathDeps;
+  defaultSaveIsolatedRoot?: string;
   defaultFormat: RecordingFormat;
   explicitStartFormat?: boolean;
   captureImage?: ScreencastToolHost["captureImage"];
@@ -328,6 +333,7 @@ async function encodeWithFfmpeg(
     session.activeChild = child;
     child.stdin?.on("error", () => undefined);
     let stderr = "";
+    let published = false;
     const finishAbort = (): void => {
       if (settled) return;
       settled = true;
@@ -371,7 +377,11 @@ async function encodeWithFfmpeg(
       reject(err);
     });
     child.on("close", (code) => {
-      if (settled) return;
+      if (settled) {
+        // Windows 下强杀子进程后首次 cleanup 可能撞句柄 EBUSY，待子进程真正退出后再补清理一次。
+        if (!published) cleanupTmp();
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       session.activeChild = undefined;
@@ -382,7 +392,13 @@ async function encodeWithFfmpeg(
         return;
       }
       if (code === 0) {
-        publishSameDirTempFile(tempHandle).then(() => resolve(), reject);
+        publishSameDirTempFile(tempHandle).then(
+          () => {
+            published = true;
+            resolve();
+          },
+          reject,
+        );
       } else {
         cleanupTmp();
         reject(new Error(stderr.trim() || `ffmpeg exited with code ${code}`));
@@ -405,6 +421,8 @@ export async function runScreencastStart(
   args: Record<string, unknown>,
   approvedSavePath?: string,
   saveTarget?: SaveTargetLike,
+  saveAdmitDeps?: SavePathDeps,
+  saveIsolatedRoot?: string,
 ): Promise<PageToolResult> {
   if (ref.recording) {
     return textResult(
@@ -434,6 +452,8 @@ export async function runScreencastStart(
     droppedFrames: 0,
     defaultFilePath: approvedSavePath,
     defaultSaveApproval: saveTarget,
+    defaultSaveAdmitDeps: saveAdmitDeps,
+    defaultSaveIsolatedRoot: saveIsolatedRoot,
     defaultFormat: format,
     explicitStartFormat,
     captureImage: host.captureImage,
@@ -523,6 +543,8 @@ export async function runScreencastStop(
   defaultSaveDir?: string,
   admitFinalSave?: SavePathAdmitter,
   stopSaveTarget?: SaveTargetLike,
+  stopSaveAdmitDeps?: SavePathDeps,
+  stopSaveIsolatedRoot?: string,
 ): Promise<PageToolResult> {
   const session = ref.recording;
   if (!session) {
@@ -611,10 +633,14 @@ export async function runScreencastStop(
     };
 
     const effectiveSaveTarget = approvedSavePath ? stopSaveTarget : session.defaultSaveApproval;
-    // 缺省审批上下文一律 fail-closed 视为非隔离路径（绝不以 undefined 推断安全）。
+    const effectiveAdmitDeps = approvedSavePath ? stopSaveAdmitDeps : session.defaultSaveAdmitDeps;
+    const effectiveIsolatedRoot = approvedSavePath ? stopSaveIsolatedRoot : session.defaultSaveIsolatedRoot;
+    // 缺省审批上下文一律 fail-closed 视为非隔离且禁止静默覆写（绝不以 undefined 推断安全）。
     let usingIsolatedOutput = !chosenPath || effectiveSaveTarget?.isolated === true;
     let outputSaveTarget: SaveTargetLike | undefined = chosenPath ? effectiveSaveTarget : undefined;
-    let forceNonOverwriteOutput = !chosenPath || effectiveSaveTarget?.isolated === true;
+    let outputAdmitDeps: SavePathDeps | undefined = chosenPath ? effectiveAdmitDeps : undefined;
+    let outputIsolatedRoot: string | undefined = chosenPath ? effectiveIsolatedRoot : defaultSaveDir;
+    let forceNonOverwriteOutput = !chosenPath || !effectiveSaveTarget || effectiveSaveTarget.isolated === true;
 
     let outPath = chosenPath ?? (await defaultOutputPath(sessionId, format, defaultSaveDir));
     if (chosenPath) {
@@ -637,10 +663,16 @@ export async function runScreencastStop(
         await encodeWithFfmpeg(session, session.frames, format, outPath, fps, {
           isolated: usingIsolatedOutput,
           ...(outputSaveTarget ? { saveTarget: outputSaveTarget } : {}),
+          ...(outputAdmitDeps ? { admitDeps: outputAdmitDeps } : {}),
+          ...(outputIsolatedRoot ? { isolatedRoot: outputIsolatedRoot } : {}),
           ...(forceNonOverwriteOutput ? { allowOverwrite: false } : {}),
         });
       } catch (err) {
         if (session.disposed) return abortedScreencastResult();
+        // 目标漂移或安全拒写严禁伪装成 ffmpeg 不可用静默降级落 .html！
+        if (err instanceof ArtifactDriftError || err instanceof ArtifactSecurityError) {
+          return textResult(err.message, true);
+        }
         fallbackReason = L(
           `ffmpeg 编码不可用（${err instanceof Error ? err.message : String(err)}），已自动降级为独立 HTML 回放器`,
           `ffmpeg encoding unavailable (${err instanceof Error ? err.message : String(err)}); fell back to standalone HTML replay`,
@@ -665,11 +697,15 @@ export async function runScreencastStop(
             outPath = await uniqueNonCollidingPath(htmlCheck.path);
             usingIsolatedOutput = true;
             outputSaveTarget = undefined;
+            outputAdmitDeps = effectiveAdmitDeps;
+            outputIsolatedRoot = effectiveIsolatedRoot ?? defaultSaveDir;
             forceNonOverwriteOutput = true;
           } else {
             outPath = (await allocateIsolatedOutputPath(sessionId, "screencast-fallback", "html", defaultSaveDir)).filePath;
             usingIsolatedOutput = true;
             outputSaveTarget = undefined;
+            outputAdmitDeps = undefined;
+            outputIsolatedRoot = defaultSaveDir;
             forceNonOverwriteOutput = true;
             fallbackReason += L(
               "（因目标非隔离目录且未单独审批 .html，已安全改存至会话隔离目录）",
@@ -680,6 +716,8 @@ export async function runScreencastStop(
           outPath = await uniqueNonCollidingPath(htmlCandidate);
           usingIsolatedOutput = true;
           outputSaveTarget = undefined;
+          outputAdmitDeps = undefined;
+          outputIsolatedRoot = defaultSaveDir;
           forceNonOverwriteOutput = true;
         }
       }
@@ -699,6 +737,8 @@ export async function runScreencastStop(
     const mainWriteOpts: WriteAtomicOptions = {
       isolated: usingIsolatedOutput,
       ...(outputSaveTarget ? { saveTarget: outputSaveTarget } : {}),
+      ...(outputAdmitDeps ? { admitDeps: outputAdmitDeps } : {}),
+      ...(outputIsolatedRoot ? { isolatedRoot: outputIsolatedRoot } : {}),
       ...(forceNonOverwriteOutput ? { allowOverwrite: false } : {}),
       tmpPrefix: ".cs-rec",
     };
@@ -760,7 +800,16 @@ export async function runScreencastStop(
       pngSizeOverride = pngOrJpegSize(pngBuf);
       await writeAtomic(outPath, pngBuf, mainWriteOpts);
     } else if (format === "frames") {
-      await ensureOutputDirectory(outPath, { isolated: usingIsolatedOutput });
+      await ensureOutputDirectory(outPath, {
+        isolated: usingIsolatedOutput,
+        ...(outputSaveTarget ? { saveTarget: outputSaveTarget } : {}),
+        ...(outputAdmitDeps ? { admitDeps: outputAdmitDeps } : {}),
+        ...(outputIsolatedRoot ? { isolatedRoot: outputIsolatedRoot } : {}),
+      });
+      const allowFrameOverwrite = !forceNonOverwriteOutput && outputSaveTarget?.exists === true;
+      const frameFileAdmitDeps = outputAdmitDeps
+        ? { ...outputAdmitDeps, allowDirectory: false, requireDirectory: false }
+        : undefined;
       writtenFramePaths = [];
       const manifest: Array<{
         file: string;
@@ -786,6 +835,9 @@ export async function runScreencastStop(
         }
         await writeAtomic(framePath, f.data, {
           isolated: usingIsolatedOutput,
+          allowOverwrite: allowFrameOverwrite,
+          ...(frameFileAdmitDeps ? { admitDeps: frameFileAdmitDeps } : {}),
+          ...(outputIsolatedRoot ? { isolatedRoot: outputIsolatedRoot } : {}),
           tmpPrefix: ".cs-frame",
         });
         writtenFramePaths.push(framePath);
@@ -826,7 +878,13 @@ export async function runScreencastStop(
           ),
           "utf8",
         ),
-        { isolated: usingIsolatedOutput, tmpPrefix: ".cs-manifest" },
+        {
+          isolated: usingIsolatedOutput,
+          allowOverwrite: allowFrameOverwrite,
+          ...(frameFileAdmitDeps ? { admitDeps: frameFileAdmitDeps } : {}),
+          ...(outputIsolatedRoot ? { isolatedRoot: outputIsolatedRoot } : {}),
+          tmpPrefix: ".cs-manifest",
+        },
       );
     }
 
@@ -864,6 +922,8 @@ export async function runScreencastStop(
           await writeAtomic(target, frame.data, {
             allowOverwrite: false,
             isolated: usingIsolatedOutput,
+            ...(outputAdmitDeps ? { admitDeps: { ...outputAdmitDeps, allowDirectory: false, requireDirectory: false } } : {}),
+            ...(outputIsolatedRoot ? { isolatedRoot: outputIsolatedRoot } : {}),
             tmpPrefix: ".cs-sample",
           });
           if (index === 0) firstFramePath = target;

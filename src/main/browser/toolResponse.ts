@@ -12,7 +12,7 @@
 import type { Page } from "playwright-core";
 
 import { L } from "../i18n";
-import { appendEvidenceDeltaToResult, type ActionEvidenceDiff } from "./actionEvidence";
+import { appendEvidenceDeltaToResult, type ActionEvidenceDiff } from "./actionDeltaHeader";
 import { isOutcomeUnknownResult } from "./actionReceipt";
 import {
   buildErrorEnvelope,
@@ -20,16 +20,17 @@ import {
   type BrowserErrorEnvelopeInput,
   type ErrorEnvelopeDiagnostics,
 } from "./errorEnvelope";
-import { hasSkipErrorEnvProbe, markSkipErrorEnvProbe } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
-import type { PageToolResult } from "./toolResult";
-import { isDialogBlockedToolSpec } from "./toolSpec";
-
-const DIALOG_GUARD_EARLY_BYPASS_TOOLS = new Set([
-  "new_page",
-  "screencast_stop",
-  "performance_stop_trace",
-]);
+import {
+  hasSkipErrorEnvProbe,
+  markSkipErrorEnvProbe,
+  type PageToolResult,
+} from "./toolResult";
+import {
+  isDialogBlockedToolSpec,
+  isDialogGuardBypassToolSpec,
+  supportsInlineDialogActionSpec,
+} from "./toolSpec";
 
 function parseStructuredErrorEnvelope(
   result: PageToolResult,
@@ -202,8 +203,8 @@ export class BrowserToolResponse {
 /**
  * 统一 pendingDialog 阻断守卫（ToolPipeline 与 browserToolRunner 共享唯一真源）：
  * - 放行 dialogSafe 工具（handle_dialog / list_pages / get_console / ...）；
- * - 放行无 DOM 阻塞的新建/停采动作（new_page / screencast_stop / performance_stop_trace / code_coverage(stop)）；
- * - 豁免显式声明内联 `dialogAction: "accept" | "dismiss"` 的导航/动作调用；
+ * - 放行无 DOM 阻塞的新建/停采动作（由 ToolSpec `isDialogGuardBypassToolSpec` 声明）；
+ * - 仅对实际支持内联 `dialogOpts` 的工具（`supportsInlineDialogActionSpec`）在显式传 `dialogAction` 时豁免；
  * - 命中时返回结构化 `PENDING_DIALOG` ErrorEnvelope 且标记跳过 `[env]`（防暂停页挂起）。
  */
 export function evaluatePendingDialogGuard(
@@ -216,13 +217,8 @@ export function evaluatePendingDialogGuard(
   if (!pending) return undefined;
   if (page && pending.page !== page) return undefined;
   if (!isDialogBlockedToolSpec(toolName)) return undefined;
-  if (
-    DIALOG_GUARD_EARLY_BYPASS_TOOLS.has(toolName) ||
-    (toolName === "code_coverage" && args.action === "stop")
-  ) {
-    return undefined;
-  }
-  if (hasInlineDialogAction(args)) return undefined;
+  if (isDialogGuardBypassToolSpec(toolName, args)) return undefined;
+  if (supportsInlineDialogActionSpec(toolName) && hasInlineDialogAction(args)) return undefined;
   return BrowserToolResponse.error({
     errorCode: "PENDING_DIALOG",
     category: "runtime",
@@ -235,4 +231,24 @@ export function evaluatePendingDialogGuard(
   })
     .skipEnvProbe()
     .finalize();
+}
+
+/**
+ * 若调用方携带内联 `dialogOpts`（且已通过守卫豁免），在进入动作前先同步摘除并处理已挂起的旧对话框，
+ * 避免动作直接打到处于 JS 暂停态的 Chromium 渲染进程上挂死至 30s 超时。
+ */
+export async function resolvePreexistingPendingDialog(
+  ref: Pick<PageRef, "pendingDialog">,
+  page: Page,
+  dialogOpts: { action: "accept" | "dismiss"; promptText?: string } | undefined,
+): Promise<void> {
+  if (!dialogOpts) return;
+  const pending = ref.pendingDialog;
+  if (!pending || pending.page !== page) return;
+  ref.pendingDialog = undefined;
+  if (dialogOpts.action === "accept") {
+    await pending.dialog.accept(dialogOpts.promptText).catch(() => undefined);
+  } else {
+    await pending.dialog.dismiss().catch(() => undefined);
+  }
 }

@@ -31,24 +31,26 @@ import {
   isOutcomeUnknownResult,
   resolveActionReceiptDecision,
 } from "./actionReceipt";
-import { approvalPageChangedText } from "./browserToolRunner";
+import { approvalPageChangedText } from "./approvalText";
+import {
+  admitSavePathAsync,
+  cleanupSessionUploads,
+  cleanupStagedUpload,
+  saveDeniedText,
+  stageUploadFile,
+  type SavePathDeps,
+} from "./artifactBroker";
+import { INIT_SCRIPT_MAX_BYTES } from "./budget";
 import {
   formatBuiltinNewPageError,
   sameBuiltinTargetIdentity,
   type BuiltinTargetIdentity,
 } from "./builtinTargetPlan";
 import type { ErrorEnvelopeDiagnostics } from "./errorEnvelope";
-import { INIT_SCRIPT_MAX_BYTES } from "./frameTools";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
-import {
-  cleanupSessionUploads,
-  cleanupStagedUpload,
-  prevalidateInlineUpload,
-  stageInlineUpload,
-} from "./inlineUpload";
+import { prevalidateInlineUpload } from "./inlineUploadArgs";
+import { parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
 import { isMockToolName } from "./mockRouteSpec";
-import { earlyMockToolResult, mockToolErrorText } from "./mockTools";
-import { appendEnvironmentToErrorResult, hasSkipErrorEnvProbe } from "./pageEnvironment";
 import type { PageLedger } from "./pageIdentity";
 import type { PageRef } from "./pageRef";
 import {
@@ -65,13 +67,8 @@ import {
   type BrowserToolDef,
   type SaveTargetLike,
 } from "./policy";
-import {
-  SensitiveWriteApprovalRequired,
-  type InspectContextSnapshot,
-} from "./probePage";
+import type { InspectContextSnapshot } from "./probePage";
 import { buildSaveTarget, refreshSaveTarget } from "./saveTarget";
-import { inferRecordingFormat } from "./screencastTool";
-import { admitSavePath, saveDeniedText } from "./screenshotTool";
 import {
   isNonScopeWriteTool,
   isWriteBarrierBlockedError,
@@ -80,12 +77,19 @@ import {
   type SessionGate,
 } from "./sessionGate";
 import { originKeyOfUrl } from "./snapshotWire";
+import { inferRecordingFormat } from "./toolArgSpecs/mediaPerfArgs";
 import {
   BrowserToolResponse,
   canAttachDiagnosticsToErrorResult,
   evaluatePendingDialogGuard,
 } from "./toolResponse";
-import { staleSessionResult, staleSessionText, type PageToolResult } from "./toolResult";
+import {
+  hasSkipErrorEnvProbe,
+  SensitiveWriteApprovalRequired,
+  staleSessionResult,
+  staleSessionText,
+  type PageToolResult,
+} from "./toolResult";
 import { SAVE_PATH_TOOL_NAMES } from "./toolSpec";
 import {
   admitAuthorizedScriptFile,
@@ -227,8 +231,30 @@ export type DiagnosticSampler = (
   page: Page | undefined,
 ) => Promise<ErrorEnvelopeDiagnostics | undefined>;
 
+/** 非 `mock_route` 只读/空控 mock 早退分发回调（由组合根注入，保持 L1-Gate 零 L3 依赖）。 */
+export type EarlyMockDispatcher = (
+  tool: string,
+  ref: PageRef | undefined,
+  args: Record<string, unknown>,
+) => PageToolResult | undefined;
+
+/** 错误回执实时 `[env]` 探针附加回调（由组合根注入，保持 L1-Gate 零 L3 依赖）。 */
+export type ErrorEnvAttacher = (
+  result: PageToolResult,
+  page: Page | undefined,
+  opts?: { skip?: boolean; pageId?: string },
+) => Promise<PageToolResult>;
+
 export interface ToolPipelineOptions {
   readonly sampleDiagnostics?: DiagnosticSampler;
+  readonly earlyMockResult?: EarlyMockDispatcher;
+  readonly attachErrorEnvironment?: ErrorEnvAttacher;
+}
+
+function mockEarlyErrorText(result: PageToolResult): string | undefined {
+  if (!result.isError) return undefined;
+  const first = result.content[0];
+  return first?.type === "text" ? first.text : L("执行失败", "Execution failed");
 }
 
 function precheckCapability(
@@ -331,9 +357,21 @@ export class ToolPipeline {
     if (argError) {
       return BrowserToolResponse.text(argError, true).skipEnvProbe().finalize();
     }
+    // press_key 非法键名在启动浏览器与审批卡之前即快速结构化失败（防默认档非法按键先弹审批卡）
+    if (def.name === "press_key") {
+      const parsedKeys = parseKeySequence(String(args.keys ?? ""));
+      if (!parsedKeys.ok) {
+        return BrowserToolResponse.fromResult(unsupportedKeyEnvelope(parsedKeys))
+          .skipEnvProbe()
+          .finalize();
+      }
+    }
 
     let uploadRealPath: string | undefined;
     let saveTarget: SaveTargetLike | undefined;
+    let pendingSaveAdmit:
+      | { rawPath: string; deps: SavePathDeps; isolatedRoot: string }
+      | undefined;
     let pendingInlineUpload: { contentBase64: string; fileName: string } | undefined;
     let pendingScriptRead: { kind: "init" | "eval"; rawPath: string } | undefined;
     let stagedUploadDir: string | undefined;
@@ -429,12 +467,13 @@ export class ToolPipeline {
         (def.name === "screencast_start" || def.name === "screencast_stop") &&
         inferRecordingFormat(args.filePath, args.format) === "frames";
       const sessionPayloadDir = h.payloadDir(sessionId);
-      const verdict = admitSavePath(args.filePath, {
+      const admitDeps: SavePathDeps = {
         roots: [...h.uploadRoots(sessionId), sessionPayloadDir],
         guardRules: h.settings.get().fsGuard,
         allowDirectory: isFramesDir,
         requireDirectory: isFramesDir,
-      });
+      };
+      const verdict = await admitSavePathAsync(args.filePath, admitDeps);
       if (!verdict.ok) {
         log.warn("browser", "save path denied", {
           tool: def.name,
@@ -458,16 +497,18 @@ export class ToolPipeline {
       }
       uploadRealPath = verdict.realPath;
       saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir);
+      pendingSaveAdmit = { rawPath: args.filePath, deps: admitDeps, isolatedRoot: sessionPayloadDir };
     } else if (
       def.name === "get_network" &&
       typeof args.responseFilePath === "string" &&
       args.responseFilePath.trim()
     ) {
       const sessionPayloadDir = h.payloadDir(sessionId);
-      const verdict = admitSavePath(args.responseFilePath, {
+      const admitDeps: SavePathDeps = {
         roots: [...h.uploadRoots(sessionId), sessionPayloadDir],
         guardRules: h.settings.get().fsGuard,
-      });
+      };
+      const verdict = await admitSavePathAsync(args.responseFilePath, admitDeps);
       if (!verdict.ok) {
         log.warn("browser", "save path denied", {
           tool: def.name,
@@ -491,6 +532,11 @@ export class ToolPipeline {
       }
       uploadRealPath = verdict.realPath;
       saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir);
+      pendingSaveAdmit = {
+        rawPath: args.responseFilePath,
+        deps: admitDeps,
+        isolatedRoot: sessionPayloadDir,
+      };
     }
 
     const startedAt = Date.now();
@@ -510,6 +556,10 @@ export class ToolPipeline {
       sessionId,
       isWriteLikeBrowserTool(def, args),
     );
+    if (pendingSaveAdmit) {
+      execution.saveAdmitDeps = pendingSaveAdmit.deps;
+      execution.saveIsolatedRoot = pendingSaveAdmit.isolatedRoot;
+    }
     if (externalSignal?.aborted) abortCtl.abort();
     const isSessionStale = (): boolean =>
       sessionAbortCtl.signal.aborted || h.sessionGate.epochOf(sessionId) !== sessionEpoch;
@@ -521,16 +571,16 @@ export class ToolPipeline {
     let actingGeneration: number | undefined;
     let inFlightToken: number | undefined;
     try {
-      if (isMockToolName(def.name) && def.name !== "mock_route") {
+      if (isMockToolName(def.name) && def.name !== "mock_route" && this.opts?.earlyMockResult) {
         const earlyMock = await h.sessionGate.withLock(
           sessionId,
-          async () => earlyMockToolResult(def.name, h.pages.get(sessionId), args),
+          async () => this.opts!.earlyMockResult!(def.name, h.pages.get(sessionId), args),
           abortCtl.signal,
           execution,
         );
         if (earlyMock) {
           ok = !earlyMock.isError;
-          error = mockToolErrorText(earlyMock);
+          error = mockEarlyErrorText(earlyMock);
           return BrowserToolResponse.fromResult(earlyMock).finalize();
         }
       }
@@ -766,17 +816,40 @@ export class ToolPipeline {
                   .skipEnvProbe()
                   .finalize();
               }
-              const liveSaveTarget = saveTarget ? await refreshSaveTarget(saveTarget) : undefined;
-              if (
-                saveTarget &&
-                liveSaveTarget &&
-                !saveTarget.exists &&
-                liveSaveTarget.exists &&
-                saveTarget.isolated
-              ) {
-                return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
-                  .skipEnvProbe()
-                  .finalize();
+              let liveSaveTarget: SaveTargetLike | undefined;
+              if (saveTarget) {
+                if (pendingSaveAdmit) {
+                  const reVerdict = await admitSavePathAsync(
+                    pendingSaveAdmit.rawPath,
+                    pendingSaveAdmit.deps,
+                  );
+                  if (!reVerdict.ok) {
+                    return BrowserToolResponse.text(saveDeniedText(reVerdict.reason), true)
+                      .skipEnvProbe()
+                      .finalize();
+                  }
+                  if (reVerdict.realPath !== saveTarget.canonicalRealPath) {
+                    return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                      .skipEnvProbe()
+                      .finalize();
+                  }
+                  liveSaveTarget = await buildSaveTarget(
+                    reVerdict.realPath,
+                    pendingSaveAdmit.isolatedRoot,
+                  );
+                } else {
+                  liveSaveTarget = await refreshSaveTarget(saveTarget);
+                }
+                const isolatedDrifted = liveSaveTarget.isolated !== saveTarget.isolated;
+                const appearedAfterApproval = !saveTarget.exists && liveSaveTarget.exists;
+                const parentDrifted =
+                  saveTarget.parentDevIno !== undefined &&
+                  liveSaveTarget.parentDevIno !== saveTarget.parentDevIno;
+                if (isolatedDrifted || appearedAfterApproval || parentDrifted) {
+                  return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                    .skipEnvProbe()
+                    .finalize();
+                }
               }
               if (tier === "inspect" && inspectSnap) {
                 const liveSnap = h.inspectContextSnapshot
@@ -878,7 +951,7 @@ export class ToolPipeline {
               if (dialogBlocked) return dialogBlocked;
 
               if (pendingInlineUpload && !uploadRealPath) {
-                const staged = await stageInlineUpload(
+                const staged = await stageUploadFile(
                   sessionId,
                   pendingInlineUpload.contentBase64,
                   pendingInlineUpload.fileName,
@@ -921,7 +994,8 @@ export class ToolPipeline {
                 signal: abortCtl.signal,
                 execution,
                 expectedPage: retryTarget?.page ?? inspectSnap?.page,
-                saveTarget: liveSaveTarget ?? saveTarget,
+                // 严禁传 liveSaveTarget 覆写审批期不可变快照，否则下游 ArtifactBroker 的漂移/非覆写防线将被洗白。
+                saveTarget,
               };
               const invokeRun = (): Promise<PageToolResult> => this.handlers.dispatch(call);
               if (targetPage && isNonScopeWriteTool(def, args)) {
@@ -970,6 +1044,7 @@ export class ToolPipeline {
             let diagnostics: ErrorEnvelopeDiagnostics | undefined;
             if (
               !skipEnv &&
+              browserUse.devtoolsReadPolicy !== "off" &&
               this.opts?.sampleDiagnostics &&
               resultPage &&
               !resultPage.isClosed() &&
@@ -986,10 +1061,12 @@ export class ToolPipeline {
               finalized.content[0]?.type === "text"
                 ? finalized.content[0].text
                 : L("执行失败", "Execution failed");
-            return appendEnvironmentToErrorResult(finalized, resultPage, {
-              skip: skipEnv,
-              pageId: resultPage ? h.ledger.idOf(resultPage) : undefined,
-            });
+            return this.opts?.attachErrorEnvironment
+              ? this.opts.attachErrorEnvironment(finalized, resultPage, {
+                  skip: skipEnv,
+                  pageId: resultPage ? h.ledger.idOf(resultPage) : undefined,
+                })
+              : finalized;
           } else {
             // 成功路径：DOM.setFileInputFiles 仅登记路径，页面通常在后续 submit 才真正读盘；
             // 统一交 trackStagedUpload 保留至会话清理/clear，绝不在 actionSettled 瞬间早删。
@@ -1118,10 +1195,12 @@ export class ToolPipeline {
               .skipEnvProbe()
               .finalize()
           : BrowserToolResponse.text(receipt.text, receipt.isError).finalize();
-      return appendEnvironmentToErrorResult(result, errPage, {
-        skip: skipEnvProbe,
-        pageId: errPageId,
-      });
+      return this.opts?.attachErrorEnvironment
+        ? this.opts.attachErrorEnvironment(result, errPage, {
+            skip: skipEnvProbe,
+            pageId: errPageId,
+          })
+        : result;
     } finally {
       await cleanupPendingStagedUpload();
       sessionAbortCtl.signal.removeEventListener("abort", onSessionAbort);

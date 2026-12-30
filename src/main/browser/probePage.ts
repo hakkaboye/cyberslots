@@ -27,7 +27,8 @@ import type { PageRef } from "./pageRef";
 import { isSensitiveTarget } from "./policyRedaction";
 import type { BrowserToolDef } from "./toolDefs";
 import { isBlankPage, originKeyOfUrl } from "./snapshotWire";
-export { originKeyOfUrl };
+import { SensitiveWriteApprovalRequired } from "./toolResult";
+export { originKeyOfUrl, SensitiveWriteApprovalRequired };
 
 /** `BrowserService` 的结构注入面（只列本模块用到的成员）。 */
 export interface ProbePageHost {
@@ -324,23 +325,6 @@ export function sensitiveSelectorsOf(
     }
   }
   return selectors;
-}
-
-/** 仅在执行页上发现未审批敏感写入时抛出；由 execute 在锁外转成审批。 */
-export class SensitiveWriteApprovalRequired extends Error {
-  override readonly name = "SensitiveWriteApprovalRequired";
-
-  constructor(
-    readonly page: Page,
-    readonly url: string,
-  ) {
-    super(
-      L(
-        "敏感字段（password/支付）必须逐次审批：本次未获敏感审批，已拒绝写入",
-        "Sensitive fields (password/payment) require per-call approval: write rejected without sensitive approval",
-      ),
-    );
-  }
 }
 
 /**

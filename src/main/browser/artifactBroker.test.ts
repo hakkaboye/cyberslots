@@ -35,6 +35,7 @@ vi.mock("../log/logger", () => ({
 
 import {
   ArtifactDriftError,
+  ArtifactSecurityError,
   PAYLOAD_KEEP_PER_SESSION,
   admitSavePathAsync,
   allocateNativeTempFile,
@@ -43,6 +44,7 @@ import {
   payloadDirOf,
   prunePayloadDir,
   readVerifiedNativeTempFile,
+  uniqueNonCollidingPath,
   spillOrInline,
   stageUploadFile,
   writeAtomic,
@@ -206,5 +208,50 @@ describe("ArtifactBroker — 唯一写盘网关安全不变式", () => {
     if (process.platform !== "win32") {
       expect(lstatSync(wf!).mode & 0o777).toBe(0o600);
     }
+  });
+
+  it("缺审批上下文恒 fail-closed 禁覆写、父目录删除 ENOENT 抛漂移、publish 重跑 admitDeps 且含点父目录不破坏路径", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "cs-broker-fc."));
+    const outside = mkdtempSync(join(tmpdir(), "cs-broker-out-"));
+    tempDirs.push(ws, outside);
+
+    // 1) 未传 saveTarget 且未显式 allowOverwrite:true → 拒绝静默覆写既有文件
+    const existing = join(ws, "keep.txt");
+    writeFileSync(existing, "ORIGINAL", "utf8");
+    await expect(writeAtomic(existing, "OVERWRITTEN")).rejects.toThrow();
+    expect(readFileSync(existing, "utf8")).toBe("ORIGINAL");
+
+    // 2) 父目录在审批后被删除（ENOENT）→ 抛 ArtifactDriftError 而非静默重建
+    const sub = join(ws, "vanish-dir");
+    mkdirSync(sub);
+    const subTarget = join(sub, "f.txt");
+    const snap = await buildSaveTarget(subTarget, payloadDirOf("s1"));
+    expect(snap.parentDevIno).toBeDefined();
+    rmSync(sub, { recursive: true, force: true });
+    await expect(writeAtomic(subTarget, "data", { saveTarget: snap })).rejects.toThrow(ArtifactDriftError);
+    expect(existsSync(sub)).toBe(false);
+
+    // 3) createSafeWriteStream.commit 发布前重跑 admitDeps（流写入期间目录变 symlink 逃逸，即便攻击者在外部伪造同名 tmp 亦必拒）
+    if (process.platform !== "win32") {
+      const aDir = join(ws, "live-dir");
+      mkdirSync(aDir);
+      const streamTarget = join(aDir, "trace.json");
+      const h = await createSafeWriteStream(streamTarget, {
+        admitDeps: { roots: [ws] },
+      });
+      await new Promise<void>((resolve) => h.stream.end('{"ok":true}', resolve));
+      const spoofedTmp = join(outside, basename(h.tmpPath));
+      writeFileSync(spoofedTmp, '{"spoofed":true}', "utf8");
+      rmSync(aDir, { recursive: true, force: true });
+      symlinkSync(outside, aDir);
+      await expect(h.commit()).rejects.toThrow(ArtifactSecurityError);
+      expect(existsSync(join(outside, "trace.json"))).toBe(false);
+    }
+
+    // 4) uniqueNonCollidingPath 对无扩展名文件 + 含点父目录名（cs-broker-fc.*）保持在同一父目录
+    const noExt = join(ws, "output");
+    writeFileSync(noExt, "v0", "utf8");
+    const nextPath = await uniqueNonCollidingPath(noExt);
+    expect(nextPath).toBe(join(ws, "output-1"));
   });
 });

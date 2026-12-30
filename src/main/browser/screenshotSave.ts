@@ -12,7 +12,7 @@ import type { Page } from "playwright-core";
 import { L } from "../i18n";
 import type { SaveTargetLike } from "../infra/approvalGate";
 import type { BuiltinCaptureDiagnostics } from "../util/captureSurfacePolicy";
-import { writeAtomic } from "./artifactBroker";
+import { writeAtomic, type SavePathDeps } from "./artifactBroker";
 import { markSkipErrorEnvProbe, type PageEnvironment } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
 import type { CapturedImageResult, ScreenshotFormat } from "./screenshot";
@@ -36,6 +36,8 @@ export interface SaveScreenshotToFileParams {
   args: Record<string, unknown>;
   approvedSavePath: string;
   saveTarget?: SaveTargetLike;
+  admitDeps?: SavePathDeps;
+  isolatedRoot?: string;
   captured: CapturedImageResult;
   md5: string;
   captureMd5: string;
@@ -128,6 +130,8 @@ export async function saveScreenshotToFile(
   const finalMd5 = writeFormat !== captured.format ? computeBufferMd5(writeBuf) : p.md5;
   await writeAtomic(approvedSavePath, writeBuf, {
     ...(p.saveTarget ? { saveTarget: p.saveTarget } : {}),
+    ...(p.admitDeps ? { admitDeps: p.admitDeps } : {}),
+    ...(p.isolatedRoot ? { isolatedRoot: p.isolatedRoot } : {}),
     tmpPrefix: ".cs-shot",
   });
 

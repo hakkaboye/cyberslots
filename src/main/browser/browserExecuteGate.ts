@@ -10,6 +10,7 @@ import {
   type BrowserApprovalResult,
   type BrowserExecuteHost,
   type SessionInfoResolver,
+  type ToolPipelineOptions,
 } from "./toolPipeline";
 import type { PageToolResult } from "./toolResult";
 
@@ -19,6 +20,7 @@ export type {
   BrowserApprovalResult,
   BrowserExecuteHost,
   SessionInfoResolver,
+  ToolPipelineOptions,
 };
 
 /** 兼容入口：转发至唯一真源 `ToolPipeline`。 */
@@ -28,20 +30,25 @@ export function executeBrowserToolImpl(
   name: string,
   args: Record<string, unknown>,
   externalSignal?: AbortSignal,
+  opts?: ToolPipelineOptions,
 ): Promise<PageToolResult> {
-  return new ToolPipeline(h, {
-    dispatch: (call) =>
-      h.run(
-        call.sessionId,
-        call.def,
-        call.args,
-        call.uploadRealPath,
-        call.sensitiveApproved,
-        call.sessionEpoch,
-        call.signal,
-        call.execution,
-        call.expectedPage,
-        call.saveTarget,
-      ),
-  }).execute(sessionId, name, args, externalSignal);
+  return new ToolPipeline(
+    h,
+    {
+      dispatch: (call) =>
+        h.run(
+          call.sessionId,
+          call.def,
+          call.args,
+          call.uploadRealPath,
+          call.sensitiveApproved,
+          call.sessionEpoch,
+          call.signal,
+          call.execution,
+          call.expectedPage,
+          call.saveTarget,
+        ),
+    },
+    opts,
+  ).execute(sessionId, name, args, externalSignal);
 }

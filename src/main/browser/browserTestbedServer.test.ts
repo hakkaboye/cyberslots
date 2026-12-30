@@ -64,13 +64,21 @@ describe('browserTestbedServer (Step 0 local characterization fixture)', () => {
     expect(dlBuf.length).toBe(srv.expectedDownloadBytes);
     expect(createHash('sha256').update(dlBuf).digest('hex')).toBe(srv.expectedDownloadSha256);
 
-    // 4. Controlled input + dialog page
+    // 4. Controlled input + dialog + popup pages
     const form = await fetch(srv.urls.formDialog);
     expect(form.status).toBe(200);
     const formHtml = await form.text();
     expect(formHtml).toContain('controlled-input');
     expect(formHtml).toContain(TESTBED_MARKERS.confirmMessage);
     expect(formHtml).toContain(TESTBED_MARKERS.alertMessage);
+
+    const opener = await fetch(srv.urls.popupOpener);
+    expect(opener.status).toBe(200);
+    expect(await opener.text()).toContain('open-popup');
+
+    const child = await fetch(srv.urls.popupChild);
+    expect(child.status).toBe(200);
+    expect(await child.text()).toContain(TESTBED_MARKERS.popupChild);
 
     // Unknown route -> 404
     const missing = await fetch(`${srv.baseUrl}/does-not-exist`);

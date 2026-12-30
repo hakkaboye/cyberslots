@@ -18,6 +18,7 @@ import {
   type BinaryPayloadWriteOptions,
   type BinaryPayloadWriter,
   type MaybePromise,
+  type PayloadBinaryExtension,
   type PayloadWriteOptions,
   type PayloadWriter,
 } from "./artifactBroker";
@@ -33,6 +34,7 @@ export {
   type BinaryPayloadWriteOptions,
   type BinaryPayloadWriter,
   type MaybePromise,
+  type PayloadBinaryExtension,
   type PayloadWriteOptions,
   type PayloadWriter,
 };

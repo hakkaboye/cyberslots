@@ -228,6 +228,7 @@ export async function readRecentConsoleSummary(
   ref: PageRef,
   page: Page,
   limit = 5,
+  levelFilter?: "error",
 ): Promise<Array<{ level: string; text: string; ts: number }> | undefined> {
   try {
     const wb = host.builtinWebBrowser();
@@ -243,8 +244,11 @@ export async function readRecentConsoleSummary(
     const currentDocument = typeof snap.navigationId === "number"
       ? snap.console.filter((entry) => (entry as typeof entry & { navigationId?: number }).navigationId === snap.navigationId)
       : snap.console;
-    if (currentDocument.length === 0) return undefined;
-    return currentDocument.slice(-Math.max(1, limit)).map((entry) => ({
+    const filtered = levelFilter
+      ? currentDocument.filter((entry) => entry.level === levelFilter)
+      : currentDocument;
+    if (filtered.length === 0) return undefined;
+    return filtered.slice(-Math.max(1, limit)).map((entry) => ({
       level: entry.level,
       text: truncate(maskSensitiveInlineText(redactTextUrls(entry.text, "full")), 160),
       ts: entry.ts,
@@ -254,7 +258,7 @@ export async function readRecentConsoleSummary(
   }
 }
 
-/** 供 ToolPipeline 结构化错误信封附着只读脱敏 console 错误摘要（零页面求值、不抛错）。 */
+/** 供 ToolPipeline 结构化错误信封附着只读脱敏 console 错误摘要（零页面求值、不抛错；先按 error 过滤再切片）。 */
 export async function sampleBrowserDiagnostics(
   host: Pick<ConsoleToolHost, "builtinWebBrowser" | "builtinTabIdForPage" | "pwDebug">,
   sessionId: string,
@@ -263,8 +267,14 @@ export async function sampleBrowserDiagnostics(
   limit = 5,
 ): Promise<ErrorEnvelopeDiagnostics | undefined> {
   if (!ref || !page) return undefined;
-  const entries = await readRecentConsoleSummary(host, sessionId, ref, page, limit);
-  const recentConsoleErrors = entries?.filter((entry) => entry.level === "error");
+  const recentConsoleErrors = await readRecentConsoleSummary(
+    host,
+    sessionId,
+    ref,
+    page,
+    limit,
+    "error",
+  );
   if (!recentConsoleErrors?.length) return undefined;
   return { recentConsoleErrors };
 }

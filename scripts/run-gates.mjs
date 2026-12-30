@@ -908,6 +908,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/ci-rolling-push.mjs', '--selftest'],
   },
+  'browser-arch': {
+    label: '内置浏览器 MCP 分层/纯度/单一写盘网关静态 AST 守卫（browser-arch-guard.mjs）',
+    cmd: process.execPath,
+    args: ['scripts/browser-arch-guard.mjs'],
+  },
+  'browser-arch:selftest': {
+    label: '内置浏览器 MCP 架构守卫自检（browser-arch-guard.mjs --selftest）',
+    cmd: process.execPath,
+    args: ['scripts/browser-arch-guard.mjs', '--selftest'],
+  },
 };
 
 /** 命名聚合：本地与 CI 共用同一份声明。 */
@@ -943,6 +953,8 @@ const AGGREGATES = {
     'ui:selftest',
     'pricing-check:selftest',
     'deps:selftest',
+    'browser-arch',
+    'browser-arch:selftest',
     'engine-literals:selftest',
     // 真实扫描与 selftest 必须成对：只有 selftest 时，判据写坏了或存量破窗都无人发现。
     'engine-compatibility-guard',

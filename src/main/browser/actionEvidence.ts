@@ -11,14 +11,23 @@
 import type { Page } from "playwright-core";
 
 import type { WebEvidenceProjection } from "../util/evidenceProjection";
-import { formatActionDeltaHeader } from "./actionDeltaHeader";
+import {
+  appendEvidenceDeltaToResult,
+  formatEvidenceDeltaSuffix,
+  type ActionEvidenceDiff,
+  type EvidenceGapReason,
+} from "./actionDeltaHeader";
 import type { BrowserHostLike } from "./hostTypes";
 import { isBuiltinHost } from "./hostTypes";
 import type { PageRef } from "./pageRef";
 import type { PwDebugCollector } from "./pwDebugCollector";
-import type { PageToolResult } from "./toolResult";
 
-export type EvidenceGapReason = "collector-unavailable" | "cleared" | "evicted" | "page-closed";
+export {
+  appendEvidenceDeltaToResult,
+  formatEvidenceDeltaSuffix,
+  type ActionEvidenceDiff,
+  type EvidenceGapReason,
+};
 
 export interface BuiltinEvidenceKey {
   readonly epoch: number;
@@ -42,13 +51,6 @@ export interface ActionEvidenceBaseline {
   readonly inflightIds: ReadonlyMap<string, { ts: number; hop: number; urlHash: string }>;
   readonly knownNetErrorKeys: ReadonlySet<string>;
   readonly builtinKey?: BuiltinEvidenceKey;
-}
-
-export interface ActionEvidenceDiff {
-  readonly consoleErrorsDelta: number;
-  readonly netErrorsDelta: number;
-  readonly complete: boolean;
-  readonly gaps: readonly EvidenceGapReason[];
 }
 
 function netErrorKey(item: WebEvidenceProjection["network"][number]): string {
@@ -269,38 +271,4 @@ export class ActionEvidenceTracker {
     }
     return diffActionEvidence(handle.baseline, post, { pageClosed: handle.closed });
   }
-}
-
-/** 将动作证据差分压成紧凑单行摘要（复用 `formatActionDeltaHeader`；仅在新增错误或存在缺口时输出）。 */
-export function formatEvidenceDeltaSuffix(diff: ActionEvidenceDiff | undefined): string {
-  if (!diff) return "";
-  const header = formatActionDeltaHeader({
-    consoleErrorsDelta: diff.consoleErrorsDelta,
-    netErrorsDelta: diff.netErrorsDelta,
-  });
-  if (diff.complete) return header;
-  const gapTag = `evidenceGaps=${diff.gaps.join(",")}`;
-  return header ? `${header} ${gapTag}` : `[delta] ${gapTag}`;
-}
-
-/** 仅向纯文本写操作成功回执尾部追加证据差分（绝不污染 JSON 载荷）。 */
-export function appendEvidenceDeltaToResult(
-  result: PageToolResult,
-  diff: ActionEvidenceDiff | undefined,
-  isWrite: boolean,
-): PageToolResult {
-  if (!isWrite) return result;
-  const suffix = formatEvidenceDeltaSuffix(diff);
-  if (!suffix) return result;
-  const first = result.content[0];
-  if (!first || first.type !== "text") return result;
-  const trimmed = first.text.trimStart();
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) return result;
-  return {
-    ...result,
-    content: [
-      { ...first, text: `${first.text}\n${suffix}` },
-      ...result.content.slice(1),
-    ],
-  };
 }

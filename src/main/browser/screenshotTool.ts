@@ -2,18 +2,19 @@
  * screenshotTool —— `take_screenshot` 参数校验、路径准入（filePath 落盘）与 uid 元素裁剪实现。
  */
 
-import { lstatSync, type Stats } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { lstatSync } from "node:fs";
 
 import type { CDPSession, Page } from "playwright-core";
 
-import { assertFsEditAllowed, realpathResolved } from "../fs/guard";
 import type { SaveTargetLike } from "../infra/approvalGate";
 import { withTimeout } from "../util/async";
 import { freshCaptureDiag, type BuiltinCaptureDiagnostics } from "../util/captureSurfacePolicy";
-import { isPathWithin } from "../util/pathFlavor";
 import { sanitizeTargetTitle, sanitizeTargetUrl } from "./actionTargetEcho";
 import {
+  checkSaveGuardRules,
+  checkSaveTargetStats,
+  prepareSavePathCandidate,
+  resolveAdmitTargetWithinRoots,
   saveDeniedText,
   type SaveDenyReason,
   type SavePathDeps,
@@ -74,49 +75,15 @@ import { saveScreenshotToFile } from "./screenshotSave";
 import { textResult, type PageToolResult } from "./toolResult";
 import { L } from "../i18n";
 
-function validRoots(roots: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const r of roots) {
-    if (typeof r !== "string" || !r.trim()) continue;
-    try {
-      out.push(realpathResolved(r));
-    } catch {
-      /* 忽略异常根 */
-    }
-  }
-  return out;
-}
-
-/** `take_screenshot({ filePath })` 安全准入：限制在工作区/下载/载荷目录内，防 symlink 逃逸与 fsGuard 规则拦截。 */
+/** 同步路径准入薄壳（规则逻辑全部复用 `artifactBroker.ts` 唯一真源；保留同步出口兼容直调单测与同步读路径）。 */
 export function admitSavePath(rawPath: string, deps: SavePathDeps): SaveVerdict {
-  if (!rawPath || typeof rawPath !== "string") return { ok: false, reason: "invalid" };
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes("\0") || /^(?:file|https?):/i.test(trimmed)) {
-    return { ok: false, reason: "invalid" };
-  }
-
-  let candidate: string;
-  if (isAbsolute(trimmed)) {
-    candidate = resolve(trimmed);
-  } else {
-    const wsRoot = deps.roots[0]?.trim();
-    if (!wsRoot) return { ok: false, reason: "no-roots" };
-    candidate = resolve(wsRoot, trimmed);
-  }
-
-  const roots = validRoots(deps.roots);
-  if (roots.length === 0) return { ok: false, reason: "no-roots" };
-
-  const checkTargetType = (lst: Stats): SaveDenyReason | undefined => {
-    if (deps.requireDirectory) return lst.isDirectory() ? undefined : "not-directory";
-    if (lst.isFile() || (deps.allowDirectory === true && lst.isDirectory())) return undefined;
-    return "not-regular";
-  };
+  const prep = prepareSavePathCandidate(rawPath, deps);
+  if (!prep.ok) return prep;
+  const { candidate, roots } = prep;
 
   try {
     const lst = lstatSync(candidate);
-    if (lst.isSymbolicLink()) return { ok: false, reason: "symlink" };
-    const typeErr = checkTargetType(lst);
+    const typeErr = checkSaveTargetStats(lst, deps);
     if (typeErr) return { ok: false, reason: typeErr };
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
@@ -124,21 +91,13 @@ export function admitSavePath(rawPath: string, deps: SavePathDeps): SaveVerdict 
     }
   }
 
-  let realTarget: string;
-  try {
-    realTarget = realpathResolved(candidate);
-  } catch {
-    return { ok: false, reason: "invalid" };
-  }
-
-  if (!roots.some((r) => isPathWithin(realTarget, r))) {
-    return { ok: false, reason: "outside-roots" };
-  }
+  const resolved = resolveAdmitTargetWithinRoots(candidate, roots);
+  if (!resolved.ok) return resolved;
+  const { realTarget } = resolved;
 
   try {
     const realLst = lstatSync(realTarget);
-    if (realLst.isSymbolicLink()) return { ok: false, reason: "symlink" };
-    const typeErr = checkTargetType(realLst);
+    const typeErr = checkSaveTargetStats(realLst, deps);
     if (typeErr) return { ok: false, reason: typeErr };
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
@@ -146,13 +105,8 @@ export function admitSavePath(rawPath: string, deps: SavePathDeps): SaveVerdict 
     }
   }
 
-  if (deps.guardRules?.length) {
-    try {
-      assertFsEditAllowed(deps.guardRules, realTarget);
-    } catch {
-      return { ok: false, reason: "guard-denied" };
-    }
-  }
+  const guardErr = checkSaveGuardRules(realTarget, deps);
+  if (guardErr) return { ok: false, reason: guardErr };
 
   return { ok: true, realPath: realTarget };
 }
@@ -608,6 +562,8 @@ export async function runTakeScreenshotTool(
   /** 由 browserToolRunner 显式接线；缺失时超预算只能明确失败，绝不写入 anon 跨会话目录。 */
   sessionId?: string,
   saveTarget?: SaveTargetLike,
+  saveAdmitDeps?: SavePathDeps,
+  saveIsolatedRoot?: string,
 ): Promise<PageToolResult> {
   const format = resolveScreenshotFormat(args);
   const quality = typeof args.quality === "number" ? args.quality : undefined;
@@ -1124,6 +1080,8 @@ export async function runTakeScreenshotTool(
       args,
       approvedSavePath,
       saveTarget,
+      admitDeps: saveAdmitDeps,
+      isolatedRoot: saveIsolatedRoot,
       captured,
       md5,
       captureMd5,

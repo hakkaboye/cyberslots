@@ -27,7 +27,8 @@ import {
   resolveUidObjectId,
   selectorPointMessages,
 } from "./browserDomTools";
-import { BUDGET } from "./budget";
+import { BUDGET, INIT_SCRIPT_MAX_BYTES } from "./budget";
+export { INIT_SCRIPT_MAX_BYTES };
 import {
   dispatchTargetClick,
   type MouseButton,
@@ -1083,8 +1084,6 @@ export async function evaluateInFrame(
     timeoutText,
   );
 }
-
-export const INIT_SCRIPT_MAX_BYTES = 65_536;
 
 /** `navigate_page` / `reload` 缓存绕过与一次性 initScript 作用域包裹（finally 全量还原）。 */
 export async function withNavEnhancements<T>(

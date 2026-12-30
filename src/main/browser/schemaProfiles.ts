@@ -2,7 +2,7 @@
  * browser use MCP 工具分层 Profile（降低默认 Schema 上下文占用，兼顾向后兼容）。
  */
 
-import type { BrowserToolDef } from "./policyCoreSchemas";
+import type { BrowserToolDef } from "./toolDefs";
 
 export type BrowserToolProfile = "full" | "core" | "testing";
 

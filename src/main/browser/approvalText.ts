@@ -7,6 +7,7 @@
  */
 
 import { L } from "../i18n";
+import { effectiveTier, toolDefFromSpec } from "./toolSpec";
 
 export function approvalDisconnectedText(): string {
   return L(
@@ -23,6 +24,27 @@ export function inspectOriginChangedText(): string {
   return L(
     "审批后页面或源站已变化，未读取数据；请重新核对后再试",
     "Page or origin changed after approval; data was not read. Please re-verify and try again",
+  );
+}
+
+/** 审批后页面或落盘目标身份失配的统一文案（L0 单一真源，供 ToolPipeline 与 browserToolRunner 共用）。 */
+export function approvalPageChangedText(
+  tool: string,
+  args?: Record<string, unknown>,
+): string {
+  if (tool === "mock_route") {
+    return L(
+      "审批后页面已变化，未注册 Mock 规则；请重新核对后再试",
+      "Page changed after approval; mock route was not registered. Please re-verify and retry",
+    );
+  }
+  const def = toolDefFromSpec(tool);
+  if (def && effectiveTier(def, args) === "inspect") {
+    return inspectOriginChangedText();
+  }
+  return L(
+    "敏感审批后页面已变化，未执行写入；请重新核对后再试",
+    "Page changed after sensitive approval; write was not executed. Please re-verify and retry",
   );
 }
 

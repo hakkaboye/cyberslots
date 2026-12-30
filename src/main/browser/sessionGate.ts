@@ -8,8 +8,9 @@
 import type { Page } from "playwright-core";
 
 import { L } from "../i18n";
-import type { ActionEvidenceDiff } from "./actionEvidence";
+import type { ActionEvidenceDiff } from "./actionDeltaHeader";
 import type { ActionScope, ActionScopeOutcome } from "./actionScope";
+import type { SavePathDeps } from "./artifactBroker";
 import type { BuiltinTargetIdentity } from "./builtinTargetPlan";
 import type { BrowserToolDef } from "./toolDefs";
 import { actionAbortedError } from "./toolResult";
@@ -45,6 +46,8 @@ export interface ActionPhase {
   expectedInspectOrigin?: string;
   expectedBuiltinTarget?: BuiltinTargetIdentity;
   networkOriginFilter?: { expectedOrigin: string; whitelist?: readonly string[] };
+  saveAdmitDeps?: SavePathDeps;
+  saveIsolatedRoot?: string;
 }
 
 export type ExecutionContext = ActionPhase;

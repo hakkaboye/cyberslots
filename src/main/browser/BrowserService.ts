@@ -166,10 +166,12 @@ import {
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import {
   clearMockRoutes,
+  earlyMockToolResult,
   rebindMockStateOnPageChange,
   resetMockState,
   syncSessionMockRoutesToPage,
 } from "./mockTools";
+import { appendEnvironmentToErrorResult } from "./pageEnvironment";
 import { runNetworkErrorsTool, runNetworkTool, type NetworkToolHost } from "./networkTool";
 import { PwDebugCollector } from "./pwDebugCollector";
 import {
@@ -1995,6 +1997,8 @@ export class BrowserService {
             this.pages.get(sessionId),
             page,
           ),
+        earlyMockResult: earlyMockToolResult,
+        attachErrorEnvironment: appendEnvironmentToErrorResult,
       },
     );
   }
@@ -2984,7 +2988,7 @@ export class BrowserService {
       sessionId,
       envelope,
       summary: approvalText,
-      memKey,
+      memKey: approvalPolicy.effectiveMemKey,
       grantOnAllow: approvalPolicy.grantOnAllow,
     });
     log.info("browser", "approval requested", {

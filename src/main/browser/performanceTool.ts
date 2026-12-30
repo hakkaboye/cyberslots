@@ -15,7 +15,11 @@ import type { CDPSession, Page } from "playwright-core";
 
 import type { SaveTargetLike } from "../infra/approvalGate";
 import { withTimeout } from "../util/async";
-import { allocateIsolatedOutputPath, createSafeWriteStream } from "./artifactBroker";
+import {
+  allocateIsolatedOutputPath,
+  createSafeWriteStream,
+  type SavePathDeps,
+} from "./artifactBroker";
 import { settleDomQuiet } from "./domQuiet";
 import { textResult, type PageToolResult } from "./toolResult";
 import { L } from "../i18n";
@@ -254,6 +258,10 @@ const LIVE_VITALS_PROBE_EXPR = `(() => {
 })()`;
 
 async function writeChunkWithDrain(stream: WriteStream, chunk: string): Promise<void> {
+  if (stream.errored) throw stream.errored;
+  if (stream.destroyed || stream.closed) {
+    throw new Error(L("写入流已提前关闭", "Write stream closed prematurely"));
+  }
   if (stream.write(chunk, "utf8")) return;
   await new Promise<void>((resolve, reject) => {
     const onDrain = (): void => {
@@ -264,24 +272,32 @@ async function writeChunkWithDrain(stream: WriteStream, chunk: string): Promise<
       cleanup();
       reject(err);
     };
+    const onClose = (): void => {
+      cleanup();
+      reject(stream.errored ?? new Error(L("写入流已提前关闭", "Write stream closed prematurely")));
+    };
     const cleanup = (): void => {
       stream.off("drain", onDrain);
       stream.off("error", onErr);
+      stream.off("close", onClose);
     };
     stream.once("drain", onDrain);
     stream.once("error", onErr);
+    stream.once("close", onClose);
   });
 }
 
 async function writeRawTraceAtomic(
   targetPath: string,
   events: readonly TraceEventRaw[],
-  opts?: { isolated?: boolean; saveTarget?: SaveTargetLike },
+  opts?: { isolated?: boolean; saveTarget?: SaveTargetLike; admitDeps?: SavePathDeps; isolatedRoot?: string },
 ): Promise<void> {
   const handle = await createSafeWriteStream(targetPath, {
     encoding: "utf8",
     isolated: opts?.isolated,
     saveTarget: opts?.saveTarget,
+    admitDeps: opts?.admitDeps,
+    isolatedRoot: opts?.isolatedRoot,
     tmpPrefix: ".cs-trace",
   });
   const { stream } = handle;
@@ -291,6 +307,7 @@ async function writeRawTraceAtomic(
   });
 
   try {
+    if (streamErr) throw streamErr;
     await writeChunkWithDrain(stream, '{"traceEvents":[\n');
     const batch: string[] = [];
     for (let i = 0; i < events.length; i++) {
@@ -305,6 +322,7 @@ async function writeRawTraceAtomic(
       if (streamErr) throw streamErr;
       await writeChunkWithDrain(stream, batch.join(""));
     }
+    if (streamErr) throw streamErr;
     await writeChunkWithDrain(stream, "\n]}\n");
     await new Promise<void>((resolve, reject) => {
       if (streamErr) {
@@ -325,7 +343,14 @@ async function stopActiveTraceAndAnalyze(
   sessionId: string,
   ref: PageRef,
   active: ActivePerfTrace,
-  opts: { approvedSavePath?: string; saveRawTrace?: boolean; defaultSaveDir?: string; saveTarget?: SaveTargetLike },
+  opts: {
+    approvedSavePath?: string;
+    saveRawTrace?: boolean;
+    defaultSaveDir?: string;
+    saveTarget?: SaveTargetLike;
+    admitDeps?: SavePathDeps;
+    isolatedRoot?: string;
+  },
 ): Promise<PerfTraceReport | null> {
   const { cdp, page } = active;
   if (active.builtinStop) {
@@ -474,6 +499,8 @@ async function stopActiveTraceAndAnalyze(
     await writeRawTraceAtomic(targetPath, events, {
       isolated: usingIsolated,
       saveTarget: opts.saveTarget,
+      admitDeps: opts.admitDeps,
+      isolatedRoot: opts.isolatedRoot,
     });
     report.rawTracePath = targetPath;
   }
@@ -709,6 +736,8 @@ export async function runPerformanceStopTrace(
   defaultSaveDir?: string,
   spillResult?: (tool: string, text: string) => string | Promise<string>,
   saveTarget?: SaveTargetLike,
+  saveAdmitDeps?: SavePathDeps,
+  saveIsolatedRoot?: string,
 ): Promise<PageToolResult> {
   const active = ref.perfTrace;
   if (!active) {
@@ -737,6 +766,8 @@ export async function runPerformanceStopTrace(
       saveRawTrace: args.saveRawTrace === true,
       defaultSaveDir,
       saveTarget,
+      admitDeps: saveAdmitDeps,
+      isolatedRoot: saveIsolatedRoot,
     });
     if (!report) {
       return textResult(

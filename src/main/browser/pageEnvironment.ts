@@ -8,7 +8,13 @@ import { sanitizeTargetTitle, sanitizeTargetUrl } from "./actionTargetEcho";
 import { isArgOrPolicyErrorEnvelope } from "./errorEnvelope";
 import { invokePageFn } from "./pageEval";
 import { isDegradedScreenshotUrl } from "./screenshotProvenance";
-import type { PageToolResult } from "./toolResult";
+import {
+  hasSkipErrorEnvProbe,
+  markSkipErrorEnvProbe,
+  type PageToolResult,
+} from "./toolResult";
+
+export { hasSkipErrorEnvProbe, markSkipErrorEnvProbe };
 
 export interface PageEnvironment {
   pageVisible?: boolean;
@@ -176,7 +182,6 @@ export function pageEnvironmentNote(env: PageEnvironment): string {
   return `[env] ${JSON.stringify(env)}`;
 }
 
-const SKIP_ERROR_ENV_PROBE = new WeakSet<PageToolResult>();
 const SKIP_ERROR_CODE_SET = new Set([
   "EVAL_TIMEOUT",
   "DEGRADED_PAGE",
@@ -200,17 +205,6 @@ const SKIP_ERROR_CODE_SET = new Set([
   "CERTIFICATE_ERROR_NOT_FOUND",
 ]);
 
-/** 标记该错误回执严禁再注入实时页面探针（如源站漂移、审批目标变更、会话失效、对话框暂停或超时已自探）。 */
-export function markSkipErrorEnvProbe(result: PageToolResult): PageToolResult {
-  SKIP_ERROR_ENV_PROBE.add(result);
-  return result;
-}
-
-/** 查询该回执是否已被标记跳过 `[env]` 实时探针（供 BrowserToolResponse 保真透传）。 */
-export function hasSkipErrorEnvProbe(result: PageToolResult): boolean {
-  return SKIP_ERROR_ENV_PROBE.has(result);
-}
-
 export interface AppendErrorEnvOptions {
   skip?: boolean;
   pageId?: string;
@@ -221,7 +215,7 @@ export async function appendEnvironmentToErrorResult(
   page: Page | undefined,
   opts?: AppendErrorEnvOptions,
 ): Promise<PageToolResult> {
-  if (opts?.skip || SKIP_ERROR_ENV_PROBE.has(result) || !result.isError || !page || page.isClosed()) {
+  if (opts?.skip || hasSkipErrorEnvProbe(result) || !result.isError || !page || page.isClosed()) {
     return result;
   }
   const firstTextItem = result.content.find((item) => item.type === "text");

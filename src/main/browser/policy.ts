@@ -24,6 +24,7 @@ import {
   summarizeReloadArgs,
 } from "./navArgs";
 import {
+  approvalPageChangedText,
   buildBrowserApprovalPolicy,
   decideGate,
   grantKey,
@@ -63,6 +64,7 @@ export {
   BUDGET,
   GrantMemory,
   GRANT_MEMORY_MAX,
+  approvalPageChangedText,
   buildBrowserApprovalPolicy,
   cutText,
   decideGate,

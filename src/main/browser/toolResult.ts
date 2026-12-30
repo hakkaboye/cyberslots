@@ -13,6 +13,8 @@
  * 依赖方向：ArtifactBroker / pageTools / BrowserService / 各工具叶子 → toolResult（禁止反向）。
  */
 
+import type { Page } from "playwright-core";
+
 import { L } from "../i18n";
 
 /** MCP 工具调用结果（MCP content 数组形状，脚本侧原样透传）。 */
@@ -54,4 +56,34 @@ export function actionAbortedError(): Error {
   );
   err.name = "AbortError";
   return err;
+}
+
+const SKIP_ERROR_ENV_PROBE = new WeakSet<PageToolResult>();
+
+/** 标记该错误回执严禁再注入实时页面探针（如源站漂移、审批目标变更、会话失效、对话框暂停或超时已自探）。 */
+export function markSkipErrorEnvProbe(result: PageToolResult): PageToolResult {
+  SKIP_ERROR_ENV_PROBE.add(result);
+  return result;
+}
+
+/** 查询该回执是否已被标记跳过 `[env]` 实时探针（供 BrowserToolResponse 与 ToolPipeline 零 L3 依赖保真透传）。 */
+export function hasSkipErrorEnvProbe(result: PageToolResult): boolean {
+  return SKIP_ERROR_ENV_PROBE.has(result);
+}
+
+/** 仅在执行页上发现未审批敏感写入时抛出；由 ToolPipeline 在锁外转成逐次审批（L0 纯错误类型）。 */
+export class SensitiveWriteApprovalRequired extends Error {
+  override readonly name = "SensitiveWriteApprovalRequired";
+
+  constructor(
+    readonly page: Page,
+    readonly url: string,
+  ) {
+    super(
+      L(
+        "敏感字段（password/支付）必须逐次审批：本次未获敏感审批，已拒绝写入",
+        "Sensitive fields (password/payment) require per-call approval: write rejected without sensitive approval",
+      ),
+    );
+  }
 }

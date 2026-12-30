@@ -93,16 +93,6 @@ const KEY_ALIASES: Readonly<Record<string, string>> = {
   pause: "Pause",
   printscreen: "PrintScreen",
   contextmenu: "ContextMenu",
-  clear: "Clear",
-  help: "Help",
-  select: "Select",
-  execute: "Execute",
-  undo: "Undo",
-  redo: "Redo",
-  cut: "Cut",
-  copy: "Copy",
-  paste: "Paste",
-  find: "Find",
   // Punctuation / physical code names
   backquote: "Backquote",
   minus: "Minus",
@@ -115,7 +105,6 @@ const KEY_ALIASES: Readonly<Record<string, string>> = {
   comma: "Comma",
   period: "Period",
   slash: "Slash",
-  intlbackslash: "IntlBackslash",
   plus: "+",
   // Numpad
   numpadenter: "NumpadEnter",
@@ -124,9 +113,8 @@ const KEY_ALIASES: Readonly<Record<string, string>> = {
   numpadmultiply: "NumpadMultiply",
   numpaddivide: "NumpadDivide",
   numpaddecimal: "NumpadDecimal",
-  // Media keys
+  // Media keys (Playwright USKeyboardLayout supported subset)
   mediaplaypause: "MediaPlayPause",
-  mediastop: "MediaStop",
   mediatracknext: "MediaTrackNext",
   mediatrackprevious: "MediaTrackPrevious",
   audiovolumeup: "AudioVolumeUp",
@@ -134,17 +122,17 @@ const KEY_ALIASES: Readonly<Record<string, string>> = {
   audiovolumemute: "AudioVolumeMute",
 };
 
-const FUNCTION_KEY_RE = /^f([1-9]|1[0-9]|2[0-4])$/i;
-const KEY_CODE_RE = /^Key([A-Z])$/;
-const DIGIT_CODE_RE = /^Digit([0-9])$/;
-const NUMPAD_DIGIT_RE = /^Numpad([0-9])$/;
+const FUNCTION_KEY_RE = /^f([1-9]|1[0-2])$/i;
+const KEY_CODE_RE = /^key([a-z])$/i;
+const DIGIT_CODE_RE = /^digit([0-9])$/i;
+const NUMPAD_DIGIT_RE = /^numpad([0-9])$/i;
 
 function isSinglePrintableChar(token: string): boolean {
   const chars = Array.from(token);
   if (chars.length !== 1) return false;
   const code = chars[0]!.codePointAt(0) ?? 0;
-  // ASCII printable (0x21..0x7E) or non-ASCII graphic character (reject C0/C1 control chars & whitespace)
-  return (code >= 0x21 && code <= 0x7e) || (code >= 0xa1 && !/\s/u.test(chars[0]!));
+  // Playwright keyboard.press() 仅支持 USKeyboardLayout ASCII 可打印字符（0x21..0x7E）；非 ASCII 请用 fill
+  return code >= 0x21 && code <= 0x7e;
 }
 
 /** 规范化单个非修饰键名；非法则返回 undefined。 */
@@ -157,9 +145,12 @@ export function normalizeSingleKey(raw: string): string | undefined {
   if (alias) return alias;
   const fMatch = FUNCTION_KEY_RE.exec(raw);
   if (fMatch) return `F${fMatch[1]}`;
-  if (KEY_CODE_RE.test(raw) || DIGIT_CODE_RE.test(raw) || NUMPAD_DIGIT_RE.test(raw)) {
-    return raw;
-  }
+  const keyMatch = KEY_CODE_RE.exec(raw);
+  if (keyMatch) return `Key${keyMatch[1]!.toUpperCase()}`;
+  const digitMatch = DIGIT_CODE_RE.exec(raw);
+  if (digitMatch) return `Digit${digitMatch[1]}`;
+  const numpadMatch = NUMPAD_DIGIT_RE.exec(raw);
+  if (numpadMatch) return `Numpad${numpadMatch[1]}`;
   return undefined;
 }
 

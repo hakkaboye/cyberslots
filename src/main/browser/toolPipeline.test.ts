@@ -1,10 +1,13 @@
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import type { Dialog, Page } from "playwright-core";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { buildOutcomeUnknownResult } from "./actionReceipt";
 import { executeBrowserToolImpl } from "./browserExecuteGate";
 import { errorEnvelopeResult } from "./errorEnvelope";
-import { hasSkipErrorEnvProbe, markSkipErrorEnvProbe } from "./pageEnvironment";
 import { PageLedger } from "./pageIdentity";
 import type { PageRef } from "./pageRef";
 import { GrantMemory } from "./policy";
@@ -18,8 +21,9 @@ import {
   BrowserToolResponse,
   canAttachDiagnosticsToErrorResult,
   evaluatePendingDialogGuard,
+  resolvePreexistingPendingDialog,
 } from "./toolResponse";
-import { textResult } from "./toolResult";
+import { hasSkipErrorEnvProbe, markSkipErrorEnvProbe, textResult } from "./toolResult";
 
 function firstText(res: { content: Array<{ type: string; text?: string }> }): string {
   const hit = res.content.find((c) => c.type === "text");
@@ -211,7 +215,7 @@ describe("evaluatePendingDialogGuard", () => {
     expect(evaluatePendingDialogGuard(ref, page1, "performance_stop_trace", {})).toBeUndefined();
     expect(evaluatePendingDialogGuard(ref, page1, "code_coverage", { action: "stop" })).toBeUndefined();
 
-    // 变异点：删去内联 dialogAction 豁免 → 以下两处必红
+    // 变异点：删去内联 dialogAction 豁免 → 以下两处必红；不支持 dialogAction 的 click 必须仍被阻断
     expect(
       evaluatePendingDialogGuard(ref, page1, "navigate_page", {
         url: "https://next.example/",
@@ -221,9 +225,33 @@ describe("evaluatePendingDialogGuard", () => {
     expect(
       evaluatePendingDialogGuard(ref, page1, "reload", { dialogAction: "dismiss" }),
     ).toBeUndefined();
+    const clickWithDialogAction = evaluatePendingDialogGuard(ref, page1, "click", {
+      selector: "#ok",
+      dialogAction: "accept",
+    });
+    expect(clickWithDialogAction?.isError).toBe(true);
+    expect(JSON.parse(firstText(clickWithDialogAction!)).errorCode).toBe("PENDING_DIALOG");
 
     // 其他页面的动作不受 page1 的 pendingDialog 阻断
     expect(evaluatePendingDialogGuard(ref, page2, "click", { selector: "#ok" })).toBeUndefined();
+  });
+
+  it("resolvePreexistingPendingDialog 在支持 dialogAction 的动作前真实解决并清空已挂起对话框", async () => {
+    const page1 = fakePage("https://a.example/");
+    const accept = vi.fn(async () => undefined);
+    const dismiss = vi.fn(async () => undefined);
+    const ref: { pendingDialog?: PageRef["pendingDialog"] } = {
+      pendingDialog: {
+        page: page1,
+        dialog: { accept, dismiss } as unknown as Dialog,
+        type: "prompt",
+        openedAt: Date.now(),
+      },
+    };
+    await resolvePreexistingPendingDialog(ref, page1, { action: "accept", promptText: "yes" });
+    expect(ref.pendingDialog).toBeUndefined();
+    expect(accept).toHaveBeenCalledWith("yes");
+    expect(dismiss).not.toHaveBeenCalled();
   });
 });
 
@@ -328,5 +356,190 @@ describe("ToolPipeline", () => {
     expect(firstText(res)).toContain("已点击 #save");
     expect(firstText(res)).toContain("[delta]");
     expect(firstText(res)).toContain("consoleErrors=+2");
+  });
+
+  describe("P0/P1 安全与回归闭环（落盘漂移、锁内重验、press_key 预检与诊断策略门禁）", () => {
+    const tmpDirs: string[] = [];
+    afterEach(() => {
+      for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+    });
+
+    it("锁内拦住工作区新建→已存在漂移、父目录替换漂移与祖先 symlink 逃逸，并透传审批期不可变 saveTarget", async () => {
+      const ws = mkdtempSync(join(tmpdir(), "cs-pipe-ws-"));
+      const iso = mkdtempSync(join(tmpdir(), "cs-pipe-iso-"));
+      const outside = mkdtempSync(join(tmpdir(), "cs-pipe-out-"));
+      tmpDirs.push(ws, iso, outside);
+
+      // 1) 工作区文件审批后被抢先创建：锁内必须拒绝且绝不调用 dispatch（变异点：加回 && saveTarget.isolated → 红）
+      const outFile = join(ws, "shot.png");
+      const dispatch1 = vi.fn(async () => textResult("wrote"));
+      const { host: h1 } = makeHost({
+        uploadRoots: () => [ws],
+        payloadDir: () => iso,
+        requestApproval: vi.fn(async () => {
+          writeFileSync(outFile, "existing-user-file", "utf8");
+          return { approved: true };
+        }),
+      });
+      const r1 = await new ToolPipeline(h1, { dispatch: dispatch1 }).execute("s1", "take_screenshot", {
+        filePath: outFile,
+      });
+      expect(r1.isError).toBe(true);
+      expect(dispatch1).not.toHaveBeenCalled();
+
+      // 2) 审批通过期间父目录被替换（dev:ino 漂移）：锁内必须拒绝且不调用 dispatch
+      const subDir = join(ws, "sub");
+      mkdirSync(subDir);
+      const subFile = join(subDir, "out.png");
+      const dispatch2 = vi.fn(async () => textResult("wrote"));
+      const { host: h2 } = makeHost({
+        uploadRoots: () => [ws],
+        payloadDir: () => iso,
+        requestApproval: vi.fn(async () => {
+          renameSync(subDir, join(ws, "sub-old"));
+          mkdirSync(subDir);
+          return { approved: true };
+        }),
+      });
+      const r2 = await new ToolPipeline(h2, { dispatch: dispatch2 }).execute("s1", "take_screenshot", {
+        filePath: subFile,
+      });
+      expect(r2.isError).toBe(true);
+      expect(dispatch2).not.toHaveBeenCalled();
+
+      // 3) 审批间隙祖先目录被替换为指向工作区外的 symlink：锁内重跑 admitSavePathAsync 必须拦截
+      if (process.platform !== "win32") {
+        const deepDir = join(ws, "a");
+        mkdirSync(deepDir);
+        const deepTarget = join(deepDir, "b", "escape.png");
+        mkdirSync(join(outside, "b"), { recursive: true });
+        const dispatch3 = vi.fn(async () => textResult("wrote"));
+        const { host: h3 } = makeHost({
+          uploadRoots: () => [ws],
+          payloadDir: () => iso,
+          requestApproval: vi.fn(async () => {
+            rmSync(deepDir, { recursive: true, force: true });
+            symlinkSync(outside, deepDir);
+            return { approved: true };
+          }),
+        });
+        const r3 = await new ToolPipeline(h3, { dispatch: dispatch3 }).execute("s1", "take_screenshot", {
+          filePath: deepTarget,
+        });
+        expect(r3.isError).toBe(true);
+        expect(dispatch3).not.toHaveBeenCalled();
+      }
+
+      // 4) 正常工作区写盘：dispatch 收到审批期不可变 saveTarget 与 execution.saveAdmitDeps
+      const cleanFile = join(ws, "clean.png");
+      let seenSaveTarget: unknown;
+      let seenAdmitDeps: unknown;
+      const { host: h4 } = makeHost({
+        uploadRoots: () => [ws],
+        payloadDir: () => iso,
+        requestApproval: vi.fn(async () => ({ approved: true })),
+      });
+      const r4 = await new ToolPipeline(h4, {
+        dispatch: vi.fn(async (call) => {
+          seenSaveTarget = call.saveTarget;
+          seenAdmitDeps = call.execution.saveAdmitDeps;
+          return textResult("ok");
+        }),
+      }).execute("s1", "take_screenshot", { filePath: cleanFile });
+      expect(r4.isError).toBeUndefined();
+      expect(seenSaveTarget).toMatchObject({ canonicalRealPath: cleanFile, isolated: false, exists: false });
+      expect(seenAdmitDeps).toBeDefined();
+    });
+
+    it("press_key 非法键名在 ensure 与审批卡之前即快速返回 UNSUPPORTED_KEY_NAME", async () => {
+      const ensure = vi.fn(async () => ({ status: "running" }) as never);
+      const requestApproval = vi.fn(async () => ({ approved: true }));
+      const dispatch = vi.fn(async () => textResult("should-not-run"));
+      const { host } = makeHost({
+        ensure,
+        requestApproval,
+        getSessionInfo: () => ({ engine: "claude", permissionMode: "default" }),
+      });
+      const res = await new ToolPipeline(host, { dispatch }).execute("s1", "press_key", {
+        keys: "Enter Undo",
+      });
+      expect(res.isError).toBe(true);
+      expect(hasSkipErrorEnvProbe(res)).toBe(true);
+      expect(JSON.parse(firstText(res))).toMatchObject({
+        ok: false,
+        errorCode: "UNSUPPORTED_KEY_NAME",
+        category: "arg",
+      });
+      expect(ensure).not.toHaveBeenCalled();
+      expect(requestApproval).not.toHaveBeenCalled();
+      expect(dispatch).not.toHaveBeenCalled();
+    });
+
+    it("devtoolsReadPolicy=off 时抑制 sampleDiagnostics，OUTCOME_UNKNOWN/POLICY_DENIED 跳过且采样抛错不崩", async () => {
+      const sampleDiagnostics = vi.fn(async () => ({
+        recentConsoleErrors: [{ level: "error", text: "boom", ts: 1 }],
+      }));
+      const { host: offHost } = makeHost({
+        settings: {
+          get: () => ({
+            browserUse: {
+              enabled: true,
+              mode: "managed",
+              warmStart: true,
+              navWhitelist: ["app.example"],
+              devtoolsWhitelist: [],
+              agentTabs: true,
+              devtoolsReadPolicy: "off",
+            },
+            fsGuard: {},
+          }),
+        } as unknown as BrowserExecuteHost["settings"],
+      });
+      const offRes = await new ToolPipeline(
+        offHost,
+        {
+          dispatch: vi.fn(async () =>
+            errorEnvelopeResult({ errorCode: "WAIT_TIMEOUT", category: "timeout", error: "timed out" }),
+          ),
+        },
+        { sampleDiagnostics },
+      ).execute("s1", "wait_for", { selector: "#x" });
+      expect(offRes.isError).toBe(true);
+      expect(sampleDiagnostics).not.toHaveBeenCalled();
+
+      // sampleDiagnostics 抛错时仍正常返回原错误信封；OUTCOME_UNKNOWN 与 POLICY_DENIED 不触发采样
+      const throwingSampler = vi.fn(async () => {
+        throw new Error("diag crashed");
+      });
+      const { host: onHost } = makeHost();
+      const errPipe = new ToolPipeline(
+        onHost,
+        {
+          dispatch: vi.fn(async (call) => {
+            if (call.args.selector === "#unknown") {
+              return buildOutcomeUnknownResult({ reason: "closed", action: "click" });
+            }
+            if (call.args.selector === "#policy") {
+              return errorEnvelopeResult({ errorCode: "POLICY_DENIED", category: "policy", error: "nope" });
+            }
+            return errorEnvelopeResult({ errorCode: "WAIT_TIMEOUT", category: "timeout", error: "timed out" });
+          }),
+        },
+        { sampleDiagnostics: throwingSampler },
+      );
+
+      const uRes = await errPipe.execute("s1", "wait_for", { selector: "#unknown" });
+      expect(uRes.isError).toBe(true);
+      expect(throwingSampler).not.toHaveBeenCalled();
+
+      const pRes = await errPipe.execute("s1", "wait_for", { selector: "#policy" });
+      expect(pRes.isError).toBe(true);
+      expect(throwingSampler).not.toHaveBeenCalled();
+
+      const tRes = await errPipe.execute("s1", "wait_for", { selector: "#timeout" });
+      expect(tRes.isError).toBe(true);
+      expect(throwingSampler).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(firstText(tRes)).errorCode).toBe("WAIT_TIMEOUT");
+    });
   });
 });

@@ -25,7 +25,7 @@ import {
 } from "./screenshotTool";
 export { validateVisualCompareArgs } from "./toolArgSpecs/visualArgs";
 import type { SaveTargetLike } from "../infra/approvalGate";
-import { writeAtomic } from "./artifactBroker";
+import { writeAtomic, type SavePathDeps } from "./artifactBroker";
 import { textResult, type PageToolResult } from "./toolResult";
 import { L, mainLang } from "../i18n";
 import {
@@ -197,6 +197,8 @@ export async function runVisualCompareTool(
   args: Record<string, unknown>,
   approvedDiffPath?: string,
   saveTarget?: SaveTargetLike,
+  saveAdmitDeps?: SavePathDeps,
+  saveIsolatedRoot?: string,
 ): Promise<PageToolResult> {
   const baselinePath = String(args.baselinePath ?? "").trim();
   const verdict = h.admitReadPath(sessionId, baselinePath);
@@ -472,6 +474,8 @@ export async function runVisualCompareTool(
     if (approvedDiffPath) {
       await writeAtomic(approvedDiffPath, encoded, {
         ...(saveTarget ? { saveTarget } : {}),
+        ...(saveAdmitDeps ? { admitDeps: saveAdmitDeps } : {}),
+        ...(saveIsolatedRoot ? { isolatedRoot: saveIsolatedRoot } : {}),
         tmpPrefix: ".cs-vdiff",
       });
       diffPath = approvedDiffPath;

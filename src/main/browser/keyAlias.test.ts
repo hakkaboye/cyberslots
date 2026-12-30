@@ -27,6 +27,8 @@ describe("keyAlias — press_key 键别名、多键序列与前置校验", () =>
     expect(normalizeKeyChord("cmd+shift+k")).toBe("Meta+Shift+k");
     expect(normalizeKeyChord("opt+Tab")).toBe("Alt+Tab");
     expect(normalizeKeyChord("mod+KeyA")).toBe("ControlOrMeta+KeyA");
+    expect(normalizeKeyChord("ctrl+keya")).toBe("Control+KeyA");
+    expect(normalizeKeyChord("ctrl+numpad0")).toBe("Control+Numpad0");
     expect(normalizeKeyChord("Control++")).toBe("Control++");
     expect(normalizeKeyChord("f12")).toBe("F12");
   });
@@ -42,7 +44,20 @@ describe("keyAlias — press_key 键别名、多键序列与前置校验", () =>
       keys: ["Control+a", "Backspace"],
     });
 
-    for (const bad of ["", "   ", "NotARealKey", "Ctrl+BogusKey", "Control+", "Foo+a", "Enter BadKey"]) {
+    for (const bad of [
+      "",
+      "   ",
+      "NotARealKey",
+      "Ctrl+BogusKey",
+      "Control+",
+      "Foo+a",
+      "Enter BadKey",
+      "Undo",
+      "F13",
+      "MediaStop",
+      "中",
+      "Enter Undo",
+    ]) {
       const res = parseKeySequence(bad);
       expect(res.ok, `expected "${bad}" to be rejected`).toBe(false);
       if (!res.ok) {
@@ -65,10 +80,10 @@ describe("keyAlias — press_key 键别名、多键序列与前置校验", () =>
     const def = toolDef("wait_for")!;
     expect(validateArgs(def, { selector: "#ok", timeoutMs: 1 })).toBeUndefined();
     expect(validateArgs(def, { selector: "#ok", timeoutMs: 120_000 })).toBeUndefined();
-    expect(validateArgs(def, { selector: "#ok", timeoutMs: 0 })).toBeDefined();
-    expect(validateArgs(def, { selector: "#ok", timeoutMs: -5 })).toBeDefined();
-    expect(validateArgs(def, { selector: "#ok", timeoutMs: 120_001 })).toBeDefined();
-    expect(validateArgs(def, { selector: "#ok", timeoutMs: Number.NaN })).toBeDefined();
-    expect(validateArgs(def, { selector: "#ok", timeoutMs: "500" })).toBeDefined();
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: 0 })).toContain("timeoutMs");
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: -5 })).toContain("timeoutMs");
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: 120_001 })).toContain("timeoutMs");
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: Number.NaN })).toContain("timeoutMs");
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: "500" })).toContain("timeoutMs");
   });
 });

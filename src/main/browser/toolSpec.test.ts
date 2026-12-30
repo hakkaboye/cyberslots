@@ -12,6 +12,7 @@ import {
   type SaveTargetLike,
 } from "./policy";
 import { NO_OVERLAY_TOOL_NAMES, OVERLAY_TOOL_NAMES } from "./actionOverlay";
+import { GET_CAPABILITIES_TOOL_DEF, runGetCapabilitiesTool } from "./capabilitiesTool";
 import { isDialogBlockedTool } from "./inputTools";
 import { CORE_BROWSER_TOOL_NAMES, filterBrowserToolsByProfile, TESTING_BROWSER_TOOL_NAMES } from "./schemaProfiles";
 import { SessionGate } from "./sessionGate";
@@ -22,6 +23,7 @@ import {
   SAVE_PATH_TOOL_NAMES,
   toolSpec,
 } from "./toolSpec";
+import { mcpInjectedToolHint } from "../engine/mcpToolHints";
 
 const WS_FRESH: SaveTargetLike = {
   canonicalRealPath: "/ws/out.bin",
@@ -69,6 +71,29 @@ describe("ToolSpec SSOT consistency", () => {
     expect(isDevtoolsHiddenWhenOff(toolDef("clear_console")!)).toBe(true);
     expect(isDevtoolsHiddenWhenOff(toolDef("get_network")!)).toBe(true);
     expect(isDevtoolsHiddenWhenOff(toolDef("snapshot")!)).toBe(false);
+
+    // capabilitiesTool 与 mcpToolHints 工具名引用与 BROWSER_TOOL_SPECS 一致
+    expect(BROWSER_TOOL_SPECS.has(GET_CAPABILITIES_TOOL_DEF.name)).toBe(true);
+    const capRes = runGetCapabilitiesTool({
+      sessionId: "s1",
+      host: { mode: "builtin" } as never,
+      browserUse: { agentTabs: true, devtoolsReadPolicy: "ask" },
+      approvalChannelAvailable: true,
+    });
+    const capJson = JSON.parse((capRes.content[0] as { text: string }).text) as {
+      actions: Array<{ fallback?: string }>;
+    };
+    for (const act of capJson.actions) {
+      if (act.fallback) {
+        const m = /^([a-z_]+)\(/.exec(act.fallback);
+        if (m) expect(BROWSER_TOOL_SPECS.has(m[1]!), `capabilities fallback tool unknown: ${m[1]}`).toBe(true);
+      }
+    }
+    const hintsText = mcpInjectedToolHint({ browser: true }, "mcp_double_underscore");
+    for (const anchored of ["navigate_page", "snapshot", "list_pages", "select_page"]) {
+      expect(hintsText).toContain(anchored);
+      expect(BROWSER_TOOL_SPECS.has(anchored)).toBe(true);
+    }
   });
 
   it("enforces effectiveTier across dynamic tier upgrades and write-like detection", () => {
@@ -94,10 +119,11 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
       // Certificate fingerprint
       { tool: "navigate_page", args: { url: "https://a.example", certificateFingerprint: "AA:BB" }, expectPerCall: true },
       { tool: "new_page", args: { url: "https://a.example", certificateFingerprint: "AA:BB" }, expectPerCall: true },
-      // Mock route high-risk & continueHeaders
+      // Mock route high-risk & continueHeaders (top-level + batch)
       { tool: "mock_route", args: { urlPattern: "/api", fetchReal: true }, expectPerCall: true },
       { tool: "mock_route", args: { urlPattern: "/api", headers: { "Set-Cookie": "a=1" } }, expectPerCall: true },
       { tool: "mock_route", args: { urlPattern: "/api", continueHeaders: { "x-a": "1" } }, expectPerCall: true },
+      { tool: "mock_route", args: { batch: [{ urlPattern: "/api", continueHeaders: { "x-a": "1" } }] }, expectPerCall: true },
       // Click repeat > 1
       { tool: "click", args: { selector: "#b", repeat: 3 }, expectPerCall: true },
       // Downloads read
@@ -119,8 +145,10 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
       { tool: "get_network", args: { requestId: "r1", responseFilePath: WS_FRESH.canonicalRealPath }, host: "a.example", saveTarget: WS_FRESH, expectPerCall: true },
       { tool: "get_network", args: { requestId: "r1", responseFilePath: ISO_EXISTING.canonicalRealPath }, host: "a.example", saveTarget: ISO_EXISTING, expectPerCall: true },
       { tool: "get_network", args: { requestId: "r1", responseFilePath: ISO_FRESH.canonicalRealPath }, host: "a.example", saveTarget: ISO_FRESH, expectPerCall: false },
-      // evaluate_script saveToFile
+      // evaluate_script saveToFile across all 4 saveTarget states
+      { tool: "evaluate_script", args: { script: "1", saveToFile: "/ws/out.json" }, saveTarget: undefined, expectPerCall: true },
       { tool: "evaluate_script", args: { script: "1", saveToFile: WS_FRESH.canonicalRealPath }, saveTarget: WS_FRESH, expectPerCall: true },
+      { tool: "evaluate_script", args: { script: "1", saveToFile: ISO_EXISTING.canonicalRealPath }, saveTarget: ISO_EXISTING, expectPerCall: true },
       { tool: "evaluate_script", args: { script: "1", saveToFile: ISO_FRESH.canonicalRealPath }, saveTarget: ISO_FRESH, expectPerCall: false },
     ];
 
@@ -135,6 +163,70 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
         expect(gate.decision, `FORCED per_call MUST require approval even in yolo: ${c.tool}`).toBe("approve");
       }
     }
+
+    // 全量遍历全部 52 个 BROWSER_TOOLS × 参数变体 × saveTarget 4 态，穷举验证全局安全不变量
+    const saveTargetStates: Array<SaveTargetLike | undefined> = [
+      undefined,
+      WS_FRESH,
+      ISO_EXISTING,
+      ISO_FRESH,
+    ];
+    const argVariants: Array<Record<string, unknown>> = [
+      {},
+      { filePath: "/ws/out.bin" },
+      { responseFilePath: "/ws/out.json", requestId: "r1" },
+      { saveToFile: "/ws/out.json", script: "1" },
+      { url: "https://a.example", certificateFingerprint: "AA:BB" },
+      { selector: "#x", repeat: 2 },
+      { values: true, keys: ["token"] },
+      { mode: "heap" },
+      { action: "read", id: "d1" },
+      { dismissOverlays: true, filePath: ISO_FRESH.canonicalRealPath },
+      { urlPattern: "/api", fetchReal: true },
+      { urlPattern: "/api", headers: { "Set-Cookie": "a=1" } },
+      { urlPattern: "/api", continueHeaders: { "x-test": "1" } },
+    ];
+    let checkedCombos = 0;
+    for (const def of BROWSER_TOOLS) {
+      for (const args of argVariants) {
+        for (const st of saveTargetStates) {
+          checkedCombos++;
+          const perCall = requiresPerCallApproval(def, args, "yolo", false, st);
+          if (perCall) {
+            expect(
+              grantKey("s1", def, args, "a.example", st),
+              `[52-tool matrix] ${def.name} ${JSON.stringify(args)} forced per_call MUST yield undefined grantKey`,
+            ).toBeUndefined();
+            expect(
+              decideGate(def, args, ["a.example"], "yolo", false, st).decision,
+              `[52-tool matrix] ${def.name} ${JSON.stringify(args)} forced per_call MUST require approval in yolo`,
+            ).toBe("approve");
+          }
+        }
+      }
+    }
+    expect(checkedCombos).toBe(52 * argVariants.length * saveTargetStates.length);
+  });
+
+  it("prevents grantKey collision between read-only isolated save and write-upgraded/baseline-reading tools", () => {
+    const shotDef = toolDef("take_screenshot")!;
+    const readIsoKey = grantKey("s1", shotDef, { filePath: ISO_FRESH.canonicalRealPath }, undefined, ISO_FRESH);
+    const writeIsoKey = grantKey(
+      "s1",
+      shotDef,
+      { filePath: ISO_FRESH.canonicalRealPath, dismissOverlays: true },
+      undefined,
+      ISO_FRESH,
+    );
+    expect(readIsoKey).toBe("s1|save:take_screenshot:isolated");
+    expect(writeIsoKey).toBe("s1|save:take_screenshot:write:isolated");
+    expect(writeIsoKey).not.toBe(readIsoKey);
+
+    // visual_compare 即使附带隔离 filePath 也不得生成会话免审键（防绕过其他 baselinePath 审批）
+    const vcDef = toolDef("visual_compare")!;
+    expect(
+      grantKey("s1", vcDef, { baselinePath: "/ws/base.png", filePath: ISO_FRESH.canonicalRealPath }, undefined, ISO_FRESH),
+    ).toBeUndefined();
   });
 
   it("enforces distinct isolated grantKeys and domain-binding for get_network(responseFilePath)", () => {
@@ -187,9 +279,10 @@ describe("Zero-bypass save-path & per-call authorization invariants", () => {
     expect(wsPol.hideSessionOption).toBe(true);
     expect(wsPol.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
 
-    // Even if a caller erroneously passed a non-empty memKey, forcedApproval still locks out allow_session!
+    // Even if a caller erroneously passed a non-empty memKey, forcedApproval still locks out allow_session AND clears effectiveMemKey!
     const forgedPol = buildBrowserApprovalPolicy(shotDef, { filePath: WS_FRESH.canonicalRealPath }, "s1|forged", "session", WS_FRESH);
     expect(forgedPol.hideSessionOption).toBe(true);
+    expect(forgedPol.effectiveMemKey).toBeUndefined();
     expect(forgedPol.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
 
     // Sensitive fill passes memKey=undefined -> hides allow_session even though fill itself is not forcedApproval

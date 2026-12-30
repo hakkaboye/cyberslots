@@ -43,3 +43,6 @@ export const BUDGET = {
   /** 落盘模式下结果内联的头部摘录字符上限。 */
   payloadHeadMaxChars: 4_000,
 } as const;
+
+/** `navigate_page` / `reload` 的 `initScript` 字节硬上限（L0 单一真源，防止 L1 反向依赖 L3 frameTools）。 */
+export const INIT_SCRIPT_MAX_BYTES = 65_536;

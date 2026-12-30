@@ -19,7 +19,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { constants, createWriteStream, type Stats, type WriteStream } from "node:fs";
+import { constants, type Stats, type WriteStream } from "node:fs";
 import {
   chmod,
   link,
@@ -31,7 +31,7 @@ import {
   rename,
   rm,
 } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 
 import { app } from "electron";
 
@@ -83,6 +83,15 @@ export class ArtifactDriftError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ArtifactDriftError";
+  }
+}
+
+/** 落盘安全校验拒绝（越界 / symlink / 非普通文件 / fsGuard 拦截）时抛出的哨兵错误，严禁调用方静默降级吞错。 */
+export class ArtifactSecurityError extends Error {
+  readonly code = "ARTIFACT_SECURITY";
+  constructor(message: string) {
+    super(message);
+    this.name = "ArtifactSecurityError";
   }
 }
 
@@ -213,8 +222,11 @@ function validRoots(roots: readonly string[]): string[] {
   return out;
 }
 
-/** 异步路径安全准入（锁内二次复核与 ArtifactBroker 共用，零同步 fs 阻塞）。 */
-export async function admitSavePathAsync(rawPath: string, deps: SavePathDeps): Promise<SaveVerdict> {
+/** 共享纯参数与根目录预检（供 `admitSavePathAsync` 与 `screenshotTool.admitSavePath` 单一真源复用）。 */
+export function prepareSavePathCandidate(
+  rawPath: string,
+  deps: SavePathDeps,
+): { ok: true; candidate: string; roots: string[] } | { ok: false; reason: SaveDenyReason } {
   if (!rawPath || typeof rawPath !== "string") return { ok: false, reason: "invalid" };
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.includes("\0") || /^(?:file|https?):/i.test(trimmed)) {
@@ -232,39 +244,53 @@ export async function admitSavePathAsync(rawPath: string, deps: SavePathDeps): P
 
   const roots = validRoots(deps.roots);
   if (roots.length === 0) return { ok: false, reason: "no-roots" };
+  return { ok: true, candidate, roots };
+}
 
-  const checkTargetType = (lst: Stats): SaveDenyReason | undefined => {
-    if (deps.requireDirectory) return lst.isDirectory() ? undefined : "not-directory";
-    if (lst.isFile() || (deps.allowDirectory === true && lst.isDirectory())) return undefined;
-    return "not-regular";
-  };
+/** 共享文件类型校验（拒绝 symlink 与类型不符目标）。 */
+export function checkSaveTargetStats(lst: Stats, deps: SavePathDeps): SaveDenyReason | undefined {
+  if (lst.isSymbolicLink()) return "symlink";
+  if (deps.requireDirectory) return lst.isDirectory() ? undefined : "not-directory";
+  if (lst.isFile() || (deps.allowDirectory === true && lst.isDirectory())) return undefined;
+  return "not-regular";
+}
 
-  try {
-    const lst = await lstat(candidate);
-    if (lst.isSymbolicLink()) return { ok: false, reason: "symlink" };
-    const typeErr = checkTargetType(lst);
-    if (typeErr) return { ok: false, reason: typeErr };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-      return { ok: false, reason: "invalid" };
-    }
-  }
-
+/** 共享真实路径根内校验。 */
+export function resolveAdmitTargetWithinRoots(
+  candidate: string,
+  roots: readonly string[],
+): { ok: true; realTarget: string } | { ok: false; reason: SaveDenyReason } {
   let realTarget: string;
   try {
     realTarget = realpathResolved(candidate);
   } catch {
     return { ok: false, reason: "invalid" };
   }
-
   if (!roots.some((r) => isPathWithin(realTarget, r))) {
     return { ok: false, reason: "outside-roots" };
   }
+  return { ok: true, realTarget };
+}
+
+/** 共享 fsGuard 安全保护规则校验。 */
+export function checkSaveGuardRules(realTarget: string, deps: SavePathDeps): SaveDenyReason | undefined {
+  if (!deps.guardRules?.length) return undefined;
+  try {
+    assertFsEditAllowed(deps.guardRules, realTarget);
+    return undefined;
+  } catch {
+    return "guard-denied";
+  }
+}
+
+/** 异步路径安全准入（锁内二次复核与 ArtifactBroker 共用，零同步 fs 阻塞）。 */
+export async function admitSavePathAsync(rawPath: string, deps: SavePathDeps): Promise<SaveVerdict> {
+  const prep = prepareSavePathCandidate(rawPath, deps);
+  if (!prep.ok) return prep;
 
   try {
-    const realLst = await lstat(realTarget);
-    if (realLst.isSymbolicLink()) return { ok: false, reason: "symlink" };
-    const typeErr = checkTargetType(realLst);
+    const lst = await lstat(prep.candidate);
+    const typeErr = checkSaveTargetStats(lst, deps);
     if (typeErr) return { ok: false, reason: typeErr };
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
@@ -272,15 +298,23 @@ export async function admitSavePathAsync(rawPath: string, deps: SavePathDeps): P
     }
   }
 
-  if (deps.guardRules?.length) {
-    try {
-      assertFsEditAllowed(deps.guardRules, realTarget);
-    } catch {
-      return { ok: false, reason: "guard-denied" };
+  const resolved = resolveAdmitTargetWithinRoots(prep.candidate, prep.roots);
+  if (!resolved.ok) return resolved;
+
+  try {
+    const realLst = await lstat(resolved.realTarget);
+    const typeErr = checkSaveTargetStats(realLst, deps);
+    if (typeErr) return { ok: false, reason: typeErr };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      return { ok: false, reason: "invalid" };
     }
   }
 
-  return { ok: true, realPath: realTarget };
+  const guardErr = checkSaveGuardRules(resolved.realTarget, deps);
+  if (guardErr) return { ok: false, reason: guardErr };
+
+  return { ok: true, realPath: resolved.realTarget };
 }
 
 function isRetryableFsError(err: unknown): boolean {
@@ -306,7 +340,9 @@ async function assertTargetRegularOrAbsent(targetPath: string): Promise<boolean>
   try {
     const lst = await lstat(targetPath);
     if (lst.isSymbolicLink() || !lst.isFile()) {
-      throw new Error(L("目标路径存在符号链接或非普通文件，拒绝写入", "Target path is a symlink or non-regular file; write rejected"));
+      throw new ArtifactSecurityError(
+        L("目标路径存在符号链接或非普通文件，拒绝写入", "Target path is a symlink or non-regular file; write rejected"),
+      );
     }
     return true;
   } catch (err) {
@@ -345,7 +381,12 @@ async function verifySaveTargetDrift(
       }
     } catch (err) {
       if (err instanceof ArtifactDriftError) throw err;
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new ArtifactDriftError(
+          L("目标父目录在审批后已被删除，拒绝写入；请重新核对并审批", "Target parent directory was deleted after approval; refusing write"),
+        );
+      }
+      throw err;
     }
   }
   return existsNow;
@@ -424,21 +465,55 @@ export async function ensureSafeChildDir(parentReal: string, name: string): Prom
   return realDir;
 }
 
-/** 确保任意已准入输出目录（如 frames 导出目录）安全存在，拒绝 symlink。 */
+/** 确保任意已准入输出目录（如 frames 导出目录）安全存在，拒绝 symlink 与审批后目录漂移。 */
 export async function ensureOutputDirectory(
   targetDir: string,
-  opts?: { isolated?: boolean; admitDeps?: SavePathDeps },
+  opts?: { isolated?: boolean; admitDeps?: SavePathDeps; saveTarget?: SaveTargetLike; isolatedRoot?: string },
 ): Promise<string> {
   if (opts?.admitDeps) {
     const v = await admitSavePathAsync(targetDir, { ...opts.admitDeps, allowDirectory: true, requireDirectory: true });
-    if (!v.ok) throw new Error(saveDeniedText(v.reason));
+    if (!v.ok) throw new ArtifactSecurityError(saveDeniedText(v.reason));
+  }
+  if (opts?.saveTarget?.parentDevIno) {
+    try {
+      const parentSt = await lstat(dirname(targetDir));
+      if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
+        throw new ArtifactDriftError(
+          L("目标父目录已变为符号链接或非目录，拒绝写入", "Target parent directory became a symlink or non-directory"),
+        );
+      }
+      if (`${parentSt.dev}:${parentSt.ino}` !== opts.saveTarget.parentDevIno) {
+        throw new ArtifactDriftError(
+          L("目标父目录在审批后发生变化，拒绝写入；请重新核对并审批", "Target parent directory changed after approval; refusing write"),
+        );
+      }
+    } catch (err) {
+      if (err instanceof ArtifactDriftError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new ArtifactDriftError(
+          L("目标父目录在审批后已被删除，拒绝写入；请重新核对并审批", "Target parent directory was deleted after approval; refusing write"),
+        );
+      }
+      throw err;
+    }
   }
   try {
     const st = await lstat(targetDir);
     if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw new Error(L("目标目录存在符号链接或非目录，拒绝写入", "Target directory is a symlink or non-directory"));
+      throw new ArtifactSecurityError(
+        L("目标目录存在符号链接或非目录，拒绝写入", "Target directory is a symlink or non-directory"),
+      );
+    }
+    if (opts?.saveTarget && !opts.saveTarget.exists) {
+      throw new ArtifactDriftError(
+        L(
+          "目标目录在审批后已存在，拒绝静默写入；请重新核对并审批",
+          "Target directory appeared after approval; refusing silent write — please re-verify and approve",
+        ),
+      );
     }
   } catch (err) {
+    if (err instanceof ArtifactDriftError || err instanceof ArtifactSecurityError) throw err;
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
     await mkdir(targetDir, { recursive: true, ...(opts?.isolated ? { mode: 0o700 } : {}) });
   }
@@ -450,6 +525,14 @@ export async function ensureOutputDirectory(
     }
   }
   const realDir = await realpath(targetDir);
+  if (opts?.isolated && opts?.isolatedRoot) {
+    const realIso = realpathResolved(opts.isolatedRoot);
+    if (!isPathWithin(realDir, realIso)) {
+      throw new ArtifactSecurityError(
+        L("目标目录越出隔离根目录，拒绝写入", "Target directory escaped isolated root"),
+      );
+    }
+  }
   return realDir;
 }
 
@@ -462,7 +545,9 @@ async function ensureParentDirForTarget(
   await mkdir(dir, { recursive: true, ...(isolated ? { mode: 0o700 } : {}) });
   const dirLst = await lstat(dir);
   if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) {
-    throw new Error(L("目标父目录存在符号链接或非目录，拒绝写入", "Target parent directory is a symlink or non-directory"));
+    throw new ArtifactSecurityError(
+      L("目标父目录存在符号链接或非目录，拒绝写入", "Target parent directory is a symlink or non-directory"),
+    );
   }
   if (isolated) {
     try {
@@ -475,22 +560,71 @@ async function ensureParentDirForTarget(
   if (isolated && opts?.isolatedRoot) {
     const realIso = realpathResolved(opts.isolatedRoot);
     if (!isPathWithin(realDir, realIso)) {
-      throw new Error(L("目标目录越出隔离根目录，拒绝写入", "Target directory escaped isolated root"));
+      throw new ArtifactSecurityError(
+        L("目标目录越出隔离根目录，拒绝写入", "Target directory escaped isolated root"),
+      );
     }
   }
   return realDir;
 }
 
+async function waitStreamClosed(stream: WriteStream, timeoutMs = 1_000): Promise<void> {
+  if (stream.closed) return;
+  await Promise.race([
+    new Promise<void>((resolveWait) => {
+      const done = (): void => {
+        stream.off("close", done);
+        resolveWait();
+      };
+      stream.once("close", done);
+      if (stream.closed) {
+        stream.off("close", done);
+        resolveWait();
+      }
+    }),
+    sleep(timeoutMs),
+  ]);
+}
+
 async function publishTempFile(
   tmpPath: string,
   targetPath: string,
-  opts: { allowOverwrite: boolean; saveTarget?: SaveTargetLike; isolated?: boolean },
+  opts: {
+    allowOverwrite: boolean;
+    saveTarget?: SaveTargetLike;
+    isolated?: boolean;
+    admitDeps?: SavePathDeps;
+    isolatedRoot?: string;
+  },
 ): Promise<void> {
+  if (opts.admitDeps) {
+    const verdict = await admitSavePathAsync(targetPath, opts.admitDeps);
+    if (!verdict.ok) {
+      throw new ArtifactSecurityError(saveDeniedText(verdict.reason));
+    }
+    if (verdict.realPath !== targetPath) {
+      throw new ArtifactDriftError(
+        L(
+          "目标路径真实位置在发布前发生漂移，拒绝写入；请重新核对并审批",
+          "Target real path drifted before publish; refusing write — please re-verify and approve",
+        ),
+      );
+    }
+  }
+  if (opts.isolated && opts.isolatedRoot) {
+    const realDir = await realpath(dirname(targetPath));
+    const realIso = realpathResolved(opts.isolatedRoot);
+    if (!isPathWithin(realDir, realIso)) {
+      throw new ArtifactSecurityError(
+        L("目标目录越出隔离根目录，拒绝写入", "Target directory escaped isolated root"),
+      );
+    }
+  }
   await verifySaveTargetDrift(targetPath, opts.saveTarget);
   if (!opts.allowOverwrite) {
     // 非覆写模式严格用 hard-link 原子发布：并发创建或 symlink 必抛 EEXIST，绝不静默覆盖。
     await retryFsOp(() => link(tmpPath, targetPath));
-    await rm(tmpPath, { force: true }).catch(() => undefined);
+    await retryFsOp(() => rm(tmpPath, { force: true })).catch(() => undefined);
     return;
   }
   await retryFsOp(() => rename(tmpPath, targetPath));
@@ -508,18 +642,14 @@ export async function writeAtomic(
   let effectivePath = targetPath;
   if (opts?.admitDeps) {
     const verdict = await admitSavePathAsync(targetPath, opts.admitDeps);
-    if (!verdict.ok) throw new Error(saveDeniedText(verdict.reason));
+    if (!verdict.ok) throw new ArtifactSecurityError(saveDeniedText(verdict.reason));
     effectivePath = verdict.realPath;
   }
 
   const isolated = opts?.isolated === true || opts?.saveTarget?.isolated === true;
-  const existsBefore = await verifySaveTargetDrift(effectivePath, opts?.saveTarget);
-  const allowOverwrite =
-    opts?.allowOverwrite !== undefined
-      ? opts.allowOverwrite
-      : opts?.saveTarget
-        ? opts.saveTarget.exists
-        : existsBefore;
+  await verifySaveTargetDrift(effectivePath, opts?.saveTarget);
+  // 缺审批上下文（未传 allowOverwrite 且未传 saveTarget）恒 fail-closed 禁止覆写既有文件。
+  const allowOverwrite = opts?.allowOverwrite ?? opts?.saveTarget?.exists ?? false;
 
   const realDir = await ensureParentDirForTarget(effectivePath, opts);
   const tmpPrefix = opts?.tmpPrefix ?? ".cs-artifact";
@@ -546,9 +676,13 @@ export async function writeAtomic(
       tmpLst.isSymbolicLink() ||
       !tmpLst.isFile() ||
       !tmpFst.isFile() ||
+      tmpLst.dev !== tmpFst.dev ||
+      tmpLst.ino !== tmpFst.ino ||
       !isPathWithin(tmpReal, realDir)
     ) {
-      throw new Error(L("临时文件安全校验失败，拒绝写入", "Temp file safety check failed; write rejected"));
+      throw new ArtifactSecurityError(
+        L("临时文件安全校验失败，拒绝写入", "Temp file safety check failed; write rejected"),
+      );
     }
     if (isolated) {
       try {
@@ -564,19 +698,21 @@ export async function writeAtomic(
       allowOverwrite,
       saveTarget: opts?.saveTarget,
       isolated,
+      admitDeps: opts?.admitDeps,
+      isolatedRoot: opts?.isolatedRoot,
     });
     return effectivePath;
   } catch (err) {
     if (fh) {
       await fh.close().catch(() => undefined);
     }
-    await rm(tmpPath, { force: true }).catch(() => undefined);
+    await retryFsOp(() => rm(tmpPath, { force: true })).catch(() => undefined);
     throw err;
   }
 }
 
 // =========================================================================
-// 原语 2：createSafeWriteStream（大文件流式原子落盘：trace / heap snapshot）
+// 原语 2：createSafeWriteStream（大文件流式原子落盘：O_NOFOLLOW+fstat + close 同步 + 发布前复核）
 // =========================================================================
 
 export async function createSafeWriteStream(
@@ -586,18 +722,14 @@ export async function createSafeWriteStream(
   let effectivePath = targetPath;
   if (opts?.admitDeps) {
     const verdict = await admitSavePathAsync(targetPath, opts.admitDeps);
-    if (!verdict.ok) throw new Error(saveDeniedText(verdict.reason));
+    if (!verdict.ok) throw new ArtifactSecurityError(saveDeniedText(verdict.reason));
     effectivePath = verdict.realPath;
   }
 
   const isolated = opts?.isolated === true || opts?.saveTarget?.isolated === true;
-  const existsBefore = await verifySaveTargetDrift(effectivePath, opts?.saveTarget);
-  const allowOverwrite =
-    opts?.allowOverwrite !== undefined
-      ? opts.allowOverwrite
-      : opts?.saveTarget
-        ? opts.saveTarget.exists
-        : existsBefore;
+  await verifySaveTargetDrift(effectivePath, opts?.saveTarget);
+  // 缺审批上下文恒 fail-closed 禁止静默覆写。
+  const allowOverwrite = opts?.allowOverwrite ?? opts?.saveTarget?.exists ?? false;
 
   const realDir = await ensureParentDirForTarget(effectivePath, opts);
   const tmpPrefix = opts?.tmpPrefix ?? ".cs-stream";
@@ -605,11 +737,51 @@ export async function createSafeWriteStream(
     realDir,
     `${tmpPrefix}-${process.pid}-${Date.now()}-${randomBytes(8).toString("hex")}.tmp`,
   );
-  const stream = createWriteStream(tmpPath, {
-    encoding: opts?.encoding ?? "utf8",
-    flags: "wx",
-    mode: 0o600,
-  });
+  const openFlags =
+    constants.O_CREAT |
+    constants.O_EXCL |
+    constants.O_WRONLY |
+    (constants.O_NOFOLLOW ?? 0);
+
+  let fh: Awaited<ReturnType<typeof open>> | undefined;
+  let stream: WriteStream;
+  try {
+    fh = await open(tmpPath, openFlags, 0o600);
+    const [tmpLst, tmpFst, tmpReal] = await Promise.all([
+      lstat(tmpPath),
+      fh.stat(),
+      realpath(tmpPath),
+    ]);
+    if (
+      tmpLst.isSymbolicLink() ||
+      !tmpLst.isFile() ||
+      !tmpFst.isFile() ||
+      tmpLst.dev !== tmpFst.dev ||
+      tmpLst.ino !== tmpFst.ino ||
+      !isPathWithin(tmpReal, realDir)
+    ) {
+      throw new ArtifactSecurityError(
+        L("临时流文件安全校验失败，拒绝写入", "Temp stream file safety check failed; write rejected"),
+      );
+    }
+    try {
+      await fh.chmod(0o600);
+    } catch {
+      /* best-effort POSIX 0600 */
+    }
+    stream = fh.createWriteStream({
+      encoding: opts?.encoding ?? "utf8",
+      autoClose: true,
+    });
+    // 所有权移交 WriteStream
+    fh = undefined;
+  } catch (err) {
+    if (fh) {
+      await fh.close().catch(() => undefined);
+    }
+    await retryFsOp(() => rm(tmpPath, { force: true })).catch(() => undefined);
+    throw err;
+  }
 
   let finished = false;
   return {
@@ -620,6 +792,21 @@ export async function createSafeWriteStream(
       if (finished) return;
       finished = true;
       try {
+        await waitStreamClosed(stream, 2_000);
+        if (opts?.admitDeps) {
+          const verdict = await admitSavePathAsync(effectivePath, opts.admitDeps);
+          if (!verdict.ok) {
+            throw new ArtifactSecurityError(saveDeniedText(verdict.reason));
+          }
+          if (verdict.realPath !== effectivePath) {
+            throw new ArtifactDriftError(
+              L(
+                "目标路径真实位置在发布前发生漂移，拒绝写入；请重新核对并审批",
+                "Target real path drifted before publish; refusing write — please re-verify and approve",
+              ),
+            );
+          }
+        }
         try {
           await chmod(tmpPath, 0o600);
         } catch {
@@ -627,15 +814,19 @@ export async function createSafeWriteStream(
         }
         const [tmpLst, tmpReal] = await Promise.all([lstat(tmpPath), realpath(tmpPath)]);
         if (tmpLst.isSymbolicLink() || !tmpLst.isFile() || !isPathWithin(tmpReal, realDir)) {
-          throw new Error(L("临时流文件安全校验失败", "Temp stream file safety check failed"));
+          throw new ArtifactSecurityError(
+            L("临时流文件安全校验失败", "Temp stream file safety check failed"),
+          );
         }
         await publishTempFile(tmpPath, effectivePath, {
           allowOverwrite,
           saveTarget: opts?.saveTarget,
           isolated,
+          admitDeps: opts?.admitDeps,
+          isolatedRoot: opts?.isolatedRoot,
         });
       } catch (err) {
-        await rm(tmpPath, { force: true }).catch(() => undefined);
+        await retryFsOp(() => rm(tmpPath, { force: true })).catch(() => undefined);
         throw err;
       }
     },
@@ -643,11 +834,12 @@ export async function createSafeWriteStream(
       if (finished) return;
       finished = true;
       try {
-        stream.destroy();
+        if (!stream.destroyed && !stream.closed) stream.destroy();
       } catch {
         /* ignore */
       }
-      await rm(tmpPath, { force: true }).catch(() => undefined);
+      await waitStreamClosed(stream, 500);
+      await retryFsOp(() => rm(tmpPath, { force: true })).catch(() => undefined);
     },
   };
 }
@@ -918,7 +1110,7 @@ export async function allocateSameDirTempFile(
   let effectivePath = targetPath;
   if (opts?.admitDeps) {
     const verdict = await admitSavePathAsync(targetPath, opts.admitDeps);
-    if (!verdict.ok) throw new Error(saveDeniedText(verdict.reason));
+    if (!verdict.ok) throw new ArtifactSecurityError(saveDeniedText(verdict.reason));
     effectivePath = verdict.realPath;
   }
   await verifySaveTargetDrift(effectivePath, opts?.saveTarget);
@@ -939,29 +1131,28 @@ export async function publishSameDirTempFile(handle: AllocatedSameDirTempFile): 
   try {
     const [tmpLst, tmpReal] = await Promise.all([lstat(tmpPath), realpath(tmpPath)]);
     if (tmpLst.isSymbolicLink() || !tmpLst.isFile() || !isPathWithin(tmpReal, targetDirReal)) {
-      throw new Error(L("编码临时产物安全校验失败，拒绝发布", "Encoded temp artifact safety check failed"));
+      throw new ArtifactSecurityError(
+        L("编码临时产物安全校验失败，拒绝发布", "Encoded temp artifact safety check failed"),
+      );
     }
-    const existsBefore = await verifySaveTargetDrift(targetPath, opts?.saveTarget);
-    const allowOverwrite =
-      opts?.allowOverwrite !== undefined
-        ? opts.allowOverwrite
-        : opts?.saveTarget
-          ? opts.saveTarget.exists
-          : existsBefore;
+    await verifySaveTargetDrift(targetPath, opts?.saveTarget);
+    const allowOverwrite = opts?.allowOverwrite ?? opts?.saveTarget?.exists ?? false;
     await publishTempFile(tmpPath, targetPath, {
       allowOverwrite,
       saveTarget: opts?.saveTarget,
       isolated,
+      admitDeps: opts?.admitDeps,
+      isolatedRoot: opts?.isolatedRoot,
     });
     return targetPath;
   } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => undefined);
+    await retryFsOp(() => rm(tmpPath, { force: true })).catch(() => undefined);
     throw err;
   }
 }
 
 export async function cleanupSameDirTempFile(handle: AllocatedSameDirTempFile): Promise<void> {
-  await rm(handle.tmpPath, { force: true }).catch(() => undefined);
+  await retryFsOp(() => rm(handle.tmpPath, { force: true })).catch(() => undefined);
 }
 
 /** 生成隔离目录内唯一的默认产物路径（替代全部 os.tmpdir() 兜底）。 */
@@ -995,9 +1186,8 @@ export async function uniqueNonCollidingPath(candidatePath: string): Promise<str
     }
   };
   if (!(await pathExists(candidatePath))) return candidatePath;
-  const dot = candidatePath.lastIndexOf(".");
-  const stem = dot > 0 ? candidatePath.slice(0, dot) : candidatePath;
-  const ext = dot > 0 ? candidatePath.slice(dot) : "";
+  const ext = extname(candidatePath);
+  const stem = ext ? candidatePath.slice(0, -ext.length) : candidatePath;
   for (let i = 1; i <= 32; i++) {
     const next = `${stem}-${i}${ext}`;
     if (!(await pathExists(next))) return next;

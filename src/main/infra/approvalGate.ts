@@ -347,17 +347,31 @@ function computeBrowserGrantKey<TDef extends BrowserGateToolLike>(
   // 全局安全不变量：任何在 yolo 档仍强制逐次审批的调用，绝对禁止归键（grantKey === undefined）。
   if (hooks.requiresPerCallApproval(def, args, 'yolo', false, saveTarget)) return undefined;
 
+  const tier = hooks.effectiveTier ? hooks.effectiveTier(def, args) : def.tier;
+
   if (hooks.hasSavePathArg(def, args)) {
     // 只有明确隔离目录且非覆写文件才可归键；缺 saveTarget 已被上面 requiresPerCallApproval 拦截。
     if (!saveTarget || !saveTarget.isolated || saveTarget.exists) return undefined;
+    // visual_compare 携带工作区 baselinePath 时本身为逐次审批（无 filePath 时 grantKey===undefined），
+    // 不得因附加隔离 filePath 换取跨基线图的会话免审（auto/yolo 仍由 decideGate 直通）。
+    if (
+      def.name === 'visual_compare' &&
+      typeof args.baselinePath === 'string' &&
+      args.baselinePath.trim().length > 0
+    ) {
+      return undefined;
+    }
     if (def.name === 'get_network') {
       const host = (contextHost ?? '').trim().toLowerCase();
       return host ? `${sessionId}|inspect:get_network_body:${host}:isolated` : undefined;
     }
+    // 动态提级写动作（如 take_screenshot(dismissOverlays=true)）必须与只读隔离保存键隔离，防止读授权绕过 DOM 写审批。
+    if (tier !== def.tier) {
+      return `${sessionId}|save:${def.name}:${tier}:isolated`;
+    }
     return `${sessionId}|save:${def.name}:isolated`;
   }
 
-  const tier = hooks.effectiveTier ? hooks.effectiveTier(def, args) : def.tier;
   if (tier === 'write') return `${sessionId}|tool:${def.name}`;
   if (tier === 'navigate') {
     const url = typeof args.url === 'string' ? args.url : '';

@@ -66,6 +66,21 @@ const DIALOG_SAFE = new Set([
   "downloads",
 ]);
 
+const DIALOG_GUARD_EARLY_BYPASS = new Set([
+  "new_page",
+  "screencast_stop",
+  "performance_stop_trace",
+]);
+
+const INLINE_DIALOG_ACTION_TOOLS = new Set([
+  "navigate_page",
+  "go_back",
+  "go_forward",
+  "reload",
+  "close_page",
+  "evaluate_script",
+]);
+
 const OVERLAY_ELIGIBLE = new Set([
   "click",
   "fill",
@@ -202,6 +217,22 @@ export function isDialogBlockedToolSpec(toolName: string): boolean {
   return SPEC_MAP.get(toolName)?.dialogSafe !== true;
 }
 
+/** 无 DOM 阻塞的新建/停采动作在 `pendingDialog` 守卫中提前放行（单一真源：toolSpec.ts）。 */
+export function isDialogGuardBypassToolSpec(
+  toolName: string,
+  args?: Record<string, unknown>,
+): boolean {
+  return (
+    DIALOG_GUARD_EARLY_BYPASS.has(toolName) ||
+    (toolName === "code_coverage" && args?.action === "stop")
+  );
+}
+
+/** 仅真正消费 `dialogOpts`（内联 `dialogAction`）的工具才允许借 `dialogAction` 豁免 `pendingDialog` 守卫。 */
+export function supportsInlineDialogActionSpec(toolName: string): boolean {
+  return INLINE_DIALOG_ACTION_TOOLS.has(toolName);
+}
+
 export function isDevtoolsHiddenWhenOff(def: Pick<BrowserToolDef, "name" | "tier">): boolean {
   const spec = SPEC_MAP.get(def.name);
   return spec ? spec.devtoolsHiddenWhenOff : def.tier === "inspect" || def.name === "clear_console";
@@ -324,7 +355,15 @@ export function requiresPerCallApprovalSpec(
   if (requiresPerCallSaveApproval(def, args, saveTarget)) return true;
   if (def.name === "mock_route") {
     const hasContinueHeaders =
-      args.continueHeaders !== undefined && args.continueHeaders !== null;
+      (args.continueHeaders !== undefined && args.continueHeaders !== null) ||
+      (Array.isArray(args.batch) &&
+        args.batch.some(
+          (item) =>
+            item &&
+            typeof item === "object" &&
+            (item as Record<string, unknown>).continueHeaders !== undefined &&
+            (item as Record<string, unknown>).continueHeaders !== null,
+        ));
     return (
       !isAutoApproveModePure(mode, planMode) ||
       mockRouteRequiresApprovalAnyTier(args) ||

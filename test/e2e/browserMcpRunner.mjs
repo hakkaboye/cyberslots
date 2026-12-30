@@ -10,7 +10,7 @@
  */
 
 import { createRequire } from 'node:module';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -82,6 +82,14 @@ async function finish(code, extra = {}) {
     console.log(`Report -> ${REPORT_PATH}`);
   } catch (err) {
     console.error('[testbed] report write failed:', err);
+  }
+  // 正常通过时清理当次临时 Chromium profile（失败时保留现场以便排查，防止高频回归堆积磁盘）
+  if (code === 0) {
+    try {
+      rmSync(join(WORKDIR, RUN_ID), { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
   }
   app.exit(code);
 }
@@ -332,19 +340,14 @@ async function main() {
     `netErrsLen=${textOf(netErrs).length} extractLen=${textOf(extracted).length}`,
   );
 
-  // C8: Download flow + downloads list/wait/verify
+  // C8: Download flow + downloads list/wait/verify (Step 1.4 已修复 downloadTool this 绑定，硬断言防回归)
   await browser.execute(SID, 'navigate_page', { pageId: pageIdA, url: testbed.urls.tabA });
   await browser.execute(SID, 'click', { pageId: pageIdA, selector: '#tab-a-dl' });
   let dlId = '';
   let lastDlListText = '';
-  let detachedThisBugDetected = false;
   for (let i = 0; i < 20; i++) {
     const dlList = await browser.execute(SID, 'downloads', { action: 'list' });
     lastDlListText = textOf(dlList);
-    if (isErr(dlList) && lastDlListText.includes("reading 'webBrowser'")) {
-      detachedThisBugDetected = true;
-      break;
-    }
     if (!isErr(dlList)) {
       const parsed = JSON.parse(lastDlListText);
       const item = (parsed.downloads ?? parsed.items ?? [])[0];
@@ -364,17 +367,7 @@ async function main() {
     dlVerifyOk = !isErr(verifyRes) && verifyText.includes(testbed.expectedDownloadSha256);
     dlVerifyDetail = verifyText.slice(0, 140);
   }
-  if (detachedThisBugDetected) {
-    results.push({
-      name: 'C8 real download list -> wait -> verify SHA-256 (baseline defect characterized)',
-      status: 'WARN_BASELINE_BUG',
-      detail: `downloadTool.ts:72 detached method call strips 'this' on BuiltinBrowserHost: ${lastDlListText.slice(0, 120)}`,
-    });
-    skipped++;
-    console.log(`[WARN] C8 baseline bug characterized: ${lastDlListText.slice(0, 120)}`);
-  } else {
-    check('C8 real download list -> wait -> verify SHA-256 matches fixture', dlVerifyOk, dlVerifyDetail);
-  }
+  check('C8 real download list -> wait -> verify SHA-256 matches fixture', dlVerifyOk, dlVerifyDetail);
 
   // C9: AbortSignal pre-aborted call fails cleanly without breaking subsequent read
   const abortCtl = new AbortController();

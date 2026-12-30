@@ -522,4 +522,36 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
     expect(pngMeta.captureModes).toEqual({ cast: 0, poll: 0, fallback: 1 });
     expect(readFileSync(pngPath).subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   });
+
+  it("P1-4/P1-5: mp4 目标发生审批后漂移时返回 isError 绝不静默降级 .html；frames 模式缺审批上下文不覆写既有帧文件", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cs-rec-drift-"));
+    tempDirs.push(dir);
+    const ref = makeRef();
+    const page = makePage(new FakeCdp());
+
+    // 1) 审批新建 mp4 后，该文件在 stop 前出现 → ArtifactDriftError 必须返回 isError:true 且绝不降级写出 .html
+    const mp4Path = join(dir, "drift.mp4");
+    const approvedSnap = {
+      canonicalRealPath: mp4Path,
+      isolated: true,
+      exists: false,
+    };
+    await runScreencastStart(makeHost(), "s1", ref, page, { format: "mp4" }, mp4Path, approvedSnap);
+    ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 100, height: 100 });
+    writeFileSync(mp4Path, "pre-existing", "utf8");
+    const driftRes = await runScreencastStop("s1", ref, { format: "mp4" }, undefined, dir);
+    expect(driftRes.isError).toBe(true);
+    expect(readFileSync(mp4Path, "utf8")).toBe("pre-existing");
+    expect(existsSync(join(dir, "drift.html"))).toBe(false);
+
+    // 2) frames 模式无审批上下文（fail-closed）时，目录已有 frame-0001.jpg 必须拒写，绝不静默覆写
+    const framesDir = join(dir, "frames-occupied");
+    mkdirSync(framesDir, { recursive: true });
+    const existingFrame = join(framesDir, "frame-0001.jpg");
+    writeFileSync(existingFrame, "KEEP_ORIGINAL_FRAME", "utf8");
+    await runScreencastStart(makeHost(), "s1", ref, page, { format: "frames" }, framesDir);
+    ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 100, height: 100 });
+    await expect(runScreencastStop("s1", ref, { format: "frames" }, framesDir)).rejects.toThrow();
+    expect(readFileSync(existingFrame, "utf8")).toBe("KEEP_ORIGINAL_FRAME");
+  });
 });

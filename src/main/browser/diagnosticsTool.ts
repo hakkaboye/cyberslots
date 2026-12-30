@@ -13,7 +13,11 @@ import type { SaveTargetLike } from "../infra/approvalGate";
 import { redactUrlForTool, stripUrlSensitive } from "../util/urlRedact";
 import { sleep, withTimeout } from "../util/async";
 import type { WebConsoleEntry } from "@shared/webBrowser";
-import { allocateIsolatedOutputPath, createSafeWriteStream } from "./artifactBroker";
+import {
+  allocateIsolatedOutputPath,
+  createSafeWriteStream,
+  type SavePathDeps,
+} from "./artifactBroker";
 import type { PageRef } from "./pageRef";
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 export { GET_ISSUES_TOOL_DEF, MEMORY_SNAPSHOT_TOOL_DEF } from "./toolDefs";
@@ -307,6 +311,8 @@ export interface MemorySnapshotOptions {
   assertContext?: () => string | undefined;
   signal?: AbortSignal;
   saveTarget?: SaveTargetLike;
+  admitDeps?: SavePathDeps;
+  isolatedRoot?: string;
 }
 
 export async function runMemorySnapshotTool(
@@ -429,6 +435,8 @@ export async function runMemorySnapshotTool(
       encoding: "utf8",
       isolated: usingAppOwnedDir,
       saveTarget: opts?.saveTarget,
+      admitDeps: opts?.admitDeps,
+      isolatedRoot: opts?.isolatedRoot,
       tmpPrefix: ".cs-heap",
     });
   } catch (err) {
@@ -499,9 +507,9 @@ export async function runMemorySnapshotTool(
     }
   };
 
-  await raceAbort(cdp.send("HeapProfiler.enable").catch(() => undefined), opts?.signal);
-  cdp.on?.("HeapProfiler.addHeapSnapshotChunk", onChunk);
   try {
+    await raceAbort(cdp.send("HeapProfiler.enable").catch(() => undefined), opts?.signal);
+    cdp.on?.("HeapProfiler.addHeapSnapshotChunk", onChunk);
     await raceAbort(
       withTimeout(
         cdp.send("HeapProfiler.takeHeapSnapshot", { reportProgress: false }),

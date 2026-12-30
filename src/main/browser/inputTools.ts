@@ -203,7 +203,15 @@ export async function runDragTool(
         const re = await resolveSelectorPointInFrames(page, fromSelector, undefined, undefined, { noScroll: true });
         if (re && !("error" in re)) src = { ok: true, x: re.x, y: re.y };
       } else if (fromUid !== undefined) {
-        const reRect = await h.rectByUid(ref, page, fromUid);
+        let reRect: { x: number; y: number; width: number; height: number } | undefined;
+        try {
+          reRect = await h.rectByUid(ref, page, fromUid);
+        } catch (err) {
+          if (err instanceof SnapshotTargetStaleError) {
+            return err.message;
+          }
+          throw err;
+        }
         if (reRect) src = { ok: true, x: reRect.x + reRect.width / 2, y: reRect.y + reRect.height / 2 };
       }
     }

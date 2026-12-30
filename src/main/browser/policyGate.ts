@@ -15,6 +15,8 @@ import {
   type BrowserGateDecision,
   type SaveTargetLike,
 } from "../infra/approvalGate";
+import { approvalPageChangedText } from "./approvalText";
+export { approvalPageChangedText };
 import { mockRouteGateReason } from "./mockRouteSpec";
 import { parseStorageType, storageLabel } from "./storageArgs";
 import type { BrowserToolDef } from "./toolDefs";
@@ -92,6 +94,8 @@ export interface BrowserApprovalPolicy {
   readonly tier: BrowserToolTier;
   readonly forcedApproval: boolean;
   readonly hideSessionOption: boolean;
+  /** 经双锁收口后实际传入 ApprovalBroker 的 memKey（hideSessionOption=true 时必为 undefined）。 */
+  readonly effectiveMemKey: string | undefined;
   readonly grantOnAllow: boolean;
   readonly options: readonly BrowserApprovalOption[];
 }
@@ -146,6 +150,7 @@ export function buildBrowserApprovalPolicy(
     tier,
     forcedApproval,
     hideSessionOption,
+    effectiveMemKey: hideSessionOption ? undefined : memKey,
     grantOnAllow,
     options,
   };

@@ -20,7 +20,7 @@ import { markSkipErrorEnvProbe } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import type { SaveTargetLike } from "../infra/approvalGate";
-import { writeAtomic } from "./artifactBroker";
+import { writeAtomic, type SavePathDeps } from "./artifactBroker";
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import type { PayloadSpiller } from "./payloadSpill";
 import { hostMatchesWhitelist } from "../infra/approvalGate";
@@ -48,6 +48,8 @@ export interface NetworkToolOptions {
   pageId?: string;
   approvedResponseFilePath?: string;
   saveTarget?: SaveTargetLike;
+  admitDeps?: SavePathDeps;
+  isolatedRoot?: string;
 }
 
 function isNetworkEntryAllowedByOrigin(rawUrl: string, filter: NetworkOriginFilter): boolean {
@@ -213,6 +215,8 @@ export async function runNetworkTool(
       : Buffer.from(outcome.body, "utf8");
     await writeAtomic(opts.approvedResponseFilePath, buf, {
       ...(opts.saveTarget ? { saveTarget: opts.saveTarget } : {}),
+      ...(opts.admitDeps ? { admitDeps: opts.admitDeps } : {}),
+      ...(opts.isolatedRoot ? { isolatedRoot: opts.isolatedRoot } : {}),
       tmpPrefix: ".cs-netbody",
     });
     const contentTypeKey = Object.keys(targetEntry.resHeaders ?? {}).find((k) => k.toLowerCase() === "content-type");

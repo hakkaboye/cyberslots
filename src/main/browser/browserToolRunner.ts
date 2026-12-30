@@ -9,7 +9,9 @@ import type { AgentCertificateError, AgentCertificateTrustResult, AgentTabIdenti
 import { httpsOriginOf } from "../util/certificateTrust";
 import { L, mainLang } from "../i18n";
 import { withTimeout } from "../util/async";
-import { inspectOriginChangedText } from "./approvalText";
+import { approvalPageChangedText } from "./approvalText";
+export { approvalPageChangedText };
+import type { SavePathDeps } from "./artifactBroker";
 import { buildOutcomeUnknownIfAny } from "./actionReceipt";
 import {
   actionConfirmationText,
@@ -54,7 +56,10 @@ import {
   type InputToolsHost,
 } from "./inputTools";
 import { errorEnvelopeResult } from "./errorEnvelope";
-import { evaluatePendingDialogGuard } from "./toolResponse";
+import {
+  evaluatePendingDialogGuard,
+  resolvePreexistingPendingDialog,
+} from "./toolResponse";
 import { createMockBodyPathReader, runMockTool } from "./mockTools";
 import {
   degradedNavErrorResult,
@@ -77,7 +82,7 @@ import { payloadDirOf, type createPayloadSpiller } from "./payloadSpill";
 import { truncate } from "@shared/text";
 import { BUDGET } from "./budget";
 import type { BrowserToolDef } from "./toolDefs";
-import { effectiveTier, toolDefFromSpec } from "./toolSpec";
+import { effectiveTier } from "./toolSpec";
 import { SensitiveWriteApprovalRequired, sensitiveWriteBlocked } from "./probePage";
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
 import { runTakeScreenshotTool } from "./screenshotTool";
@@ -156,26 +161,6 @@ async function appendCertificateEvidence(
         : entry,
     ),
   };
-}
-
-/** 审批后页面身份失配的统一文案。 */
-export function approvalPageChangedText(
-  tool: string,
-  args?: Record<string, unknown>,
-): string {
-  if (tool === "mock_route")
-    return L(
-      "审批后页面已变化，未注册 Mock 规则；请重新核对后再试",
-      "Page changed after approval; mock route was not registered. Please re-verify and retry",
-    );
-  const def = toolDefFromSpec(tool);
-  if (def && effectiveTier(def, args) === "inspect") {
-    return inspectOriginChangedText();
-  }
-  return L(
-    "敏感审批后页面已变化，未执行写入；请重新核对后再试",
-    "Page changed after sensitive approval; write was not executed. Please re-verify and retry",
-  );
 }
 
 export interface InlineDialogOptions {
@@ -363,6 +348,9 @@ export interface BrowserToolRunHost {
       originFilter?: { expectedOrigin: string; whitelist?: readonly string[] };
       signal?: AbortSignal;
       approvedResponseFilePath?: string;
+      saveTarget?: SaveTargetLike;
+      admitDeps?: SavePathDeps;
+      isolatedRoot?: string;
     },
   ) => Promise<PageToolResult>;
   runGetStorage: (
@@ -560,6 +548,8 @@ async function runBrowserToolBodyDispatch(
       payloadDirOf(sessionId),
       admitFinalSave,
       saveTarget,
+      execution.saveAdmitDeps,
+      execution.saveIsolatedRoot,
     );
   }
   if (def.name === "performance_stop_trace") {
@@ -571,6 +561,8 @@ async function runBrowserToolBodyDispatch(
       payloadDirOf(sessionId),
       sessionSpill(h, sessionId),
       saveTarget,
+      execution.saveAdmitDeps,
+      execution.saveIsolatedRoot,
     );
   }
   if (def.name === "code_coverage" && args.action === "stop") {
@@ -592,7 +584,7 @@ async function runBrowserToolBodyDispatch(
         covPage &&
         originKeyOfUrl(covPage.url()) !== execution.expectedInspectOrigin)
     ) {
-      return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
+      return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name, args), true));
     }
     if (covPage && execution.expectedInspectOrigin === undefined) {
       execution.expectedInspectOrigin = originKeyOfUrl(covPage.url());
@@ -623,7 +615,7 @@ async function runBrowserToolBodyDispatch(
       expectedPage.isClosed() ||
       h.pages.get(sessionId)?.page !== expectedPage)
   )
-    return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
+    return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name, args), true));
   if (execution.expectedBuiltinTarget) {
     const meta = ref.builtinPageMeta.get(page);
     const liveIdentity = meta
@@ -672,6 +664,7 @@ async function runBrowserToolBodyDispatch(
             : {}),
         }
       : undefined;
+  await resolvePreexistingPendingDialog(ref, page, dialogOpts);
 
   switch (def.name) {
     case "navigate_page":
@@ -1464,6 +1457,8 @@ async function runBrowserToolBodyDispatch(
         args,
         uploadRealPath,
         saveTarget,
+        execution.saveAdmitDeps,
+        execution.saveIsolatedRoot,
       );
     }
     case "take_screenshot": {
@@ -1496,6 +1491,8 @@ async function runBrowserToolBodyDispatch(
         uploadRealPath,
         sessionId,
         saveTarget,
+        execution.saveAdmitDeps,
+        execution.saveIsolatedRoot,
       );
     }
     case "evaluate_script": {
@@ -1720,8 +1717,10 @@ async function runBrowserToolBodyDispatch(
         expectedOrigin: execution.expectedInspectOrigin,
         originFilter: execution.networkOriginFilter,
         signal,
-        ...(uploadRealPath ? { approvedResponseFilePath: uploadRealPath } : {}),
-        ...(saveTarget ? { saveTarget } : {}),
+        approvedResponseFilePath: uploadRealPath,
+        saveTarget,
+        admitDeps: execution.saveAdmitDeps,
+        isolatedRoot: execution.saveIsolatedRoot,
       });
     case "get_storage":
       return h.runGetStorage(sessionId, ref, page, args, {
@@ -1742,7 +1741,17 @@ async function runBrowserToolBodyDispatch(
         createMockBodyPathReader(h.admitSavePath ? (p) => h.admitSavePath!(sessionId, p) : undefined),
       );
     case "screencast_start":
-      return runScreencastStart(h, sessionId, ref, page, args, uploadRealPath, saveTarget);
+      return runScreencastStart(
+        h,
+        sessionId,
+        ref,
+        page,
+        args,
+        uploadRealPath,
+        saveTarget,
+        execution.saveAdmitDeps,
+        execution.saveIsolatedRoot,
+      );
     case "performance_start_trace": {
       const host = h.host;
       const builtinTracing =
@@ -1792,7 +1801,9 @@ async function runBrowserToolBodyDispatch(
         {
           assertContext: () => inspectGuardError(page),
           signal,
-          ...(saveTarget ? { saveTarget } : {}),
+          saveTarget,
+          admitDeps: execution.saveAdmitDeps,
+          isolatedRoot: execution.saveIsolatedRoot,
         },
       );
     case "code_coverage":
