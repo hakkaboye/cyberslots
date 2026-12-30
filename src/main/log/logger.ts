@@ -411,6 +411,7 @@ class MainAsyncLogBuffer {
   /** 正在 libuv 异步写盘的当前批次及未完成游标（仅 `emergencyExit` 进程退出时同步补写防丢）。 */
   private inFlightBatch: Array<[string, string]> | null = null;
   private inFlightIndex = 0;
+  private inFlightAppendStarted = false;
 
   hasPending(): boolean {
     return this.pending.size > 0;
@@ -479,16 +480,20 @@ class MainAsyncLogBuffer {
             for (let i = 0; i < batch.length; i += 1) {
               this.inFlightIndex = i;
               const [file, chunk] = batch[i]!;
+              this.inFlightAppendStarted = true;
               try {
                 await appendFile(file, chunk + '\n', 'utf8');
               } catch (err) {
+                this.inFlightAppendStarted = false;
                 if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
                   dirReady = false;
                   try {
                     await mkdir(logDir(), { recursive: true });
                     dirReady = true;
+                    this.inFlightAppendStarted = true;
                     await appendFile(file, chunk + '\n', 'utf8');
                   } catch (retryErr) {
+                    this.inFlightAppendStarted = false;
                     if (!writeFailureReported) {
                       writeFailureReported = true;
                       safeConsole('error', '[log] async write failed (further failures muted):', retryErr);
@@ -499,6 +504,7 @@ class MainAsyncLogBuffer {
                   safeConsole('error', '[log] async write failed (further failures muted):', err);
                 }
               }
+              this.inFlightAppendStarted = false;
               this.inFlightIndex = i + 1;
             }
           } catch (err) {
@@ -508,6 +514,7 @@ class MainAsyncLogBuffer {
               safeConsole('error', '[log] async write failed (further failures muted):', err);
             }
           } finally {
+            this.inFlightAppendStarted = false;
             this.inFlightBatch = null;
             this.inFlightIndex = 0;
           }
@@ -521,7 +528,7 @@ class MainAsyncLogBuffer {
     return run;
   }
 
-  flushSync(opts?: { emergencyExit?: boolean }): void {
+  flushSync(opts?: { emergencyExit?: boolean; processSurvives?: boolean }): void {
     if (this.scheduled) {
       clearImmediate(this.scheduled);
       this.scheduled = null;
@@ -531,7 +538,13 @@ class MainAsyncLogBuffer {
       return;
     }
     if (opts?.emergencyExit && this.inFlightBatch) {
-      const remaining = this.inFlightBatch.slice(this.inFlightIndex);
+      // 仅存活进程（uncaughtException）跳过已进入 libuv appendFile 的分片防重复写/交错；
+      // 真正退出路径（will-quit / exit）仍补写当前分片防丢日志（Round-9 P2）。
+      const skipStarted = Boolean(opts.processSurvives && this.inFlightAppendStarted);
+      const startIdx = skipStarted ? this.inFlightIndex + 1 : this.inFlightIndex;
+      const remaining = this.inFlightBatch.slice(startIdx);
+      this.inFlightBatch.length = 0;
+      this.inFlightAppendStarted = false;
       this.inFlightBatch = null;
       this.inFlightIndex = 0;
       for (const [file, chunk] of remaining) {
@@ -578,7 +591,7 @@ function watchProcessExitFlush(): void {
 watchProcessExitFlush();
 
 /** 同步刷盘全部待写主进程异步缓冲日志（供退出链路/崩溃路径调用）。 */
-export function flushLogsSync(opts?: { emergencyExit?: boolean }): void {
+export function flushLogsSync(opts?: { emergencyExit?: boolean; processSurvives?: boolean }): void {
   mainAsyncBuffer.flushSync(opts);
 }
 

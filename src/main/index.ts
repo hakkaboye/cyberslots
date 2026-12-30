@@ -1091,7 +1091,7 @@ function startApp(): void {
     // Electron 默认行为继续；崩溃类异常交给系统 crash reporter）。
     process.on('uncaughtException', (err) => {
       logMainWithCounts('error', 'app.error', 'uncaught exception', undefined, err);
-      flushLogsSync({ emergencyExit: true });
+      flushLogsSync({ emergencyExit: true, processSurvives: true });
     });
     process.on('unhandledRejection', (reason) => log.error('app.error', 'unhandled rejection', undefined, reason));
     // Windows toast 通知按 AUMID 归属应用；须与 electron-builder appId 一致，
