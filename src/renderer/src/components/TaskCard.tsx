@@ -32,6 +32,7 @@ import { useConversationSurfaceState } from './stream/ConversationColumnShell';
 import { isInlineSubagentDetailEnabled } from './stream/conversationSurface';
 import { Collapsible } from './stream/leaves/Collapsible';
 import { ToolImages } from './stream/leaves/ToolImages';
+import { useDeferredToolBlobs } from './stream/leaves/useDeferredToolBlobs';
 
 const TERMINAL_TEXT_CLASS: Record<Exclude<TaskCardTerminalBadge, 'none'>, string> = {
   done: 'inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium subagent-done-text',
@@ -135,8 +136,10 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
     needsDeferredFetch && (!deferredMatches || deferredState?.status === 'loading');
   const deferredError =
     needsDeferredFetch && deferredMatches && deferredState?.status === 'error';
+  const blobs = useDeferredToolBlobs(sessionId, msg, open);
   const transcript = inlineTranscript?.length ? inlineTranscript : (loadedDeferred ?? []);
-  const summary = c?.text;
+  const summary = blobs.text ?? c?.text;
+  const effectiveTaskPrompt = blobs.taskPrompt ?? c?.taskPrompt;
   const wait = c?.bgWait === true;
   const sub = c?.subagent;
   const progressLine = c?.progress?.line;
@@ -171,9 +174,11 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
     background: c?.background,
     bgTracking: c?.bgTracking,
     bgFallbackSettled: c?.bgFallbackSettled,
-    taskPrompt: c?.taskPrompt,
+    taskPrompt: effectiveTaskPrompt,
+    taskPromptDeferred: blobs.hasDeferredTaskPrompt && !effectiveTaskPrompt,
     taskPromptMissing: c?.taskPromptMissing,
     summary,
+    detailDeferred: blobs.hasDeferredText && !summary,
     durationMs: msg.durationMs,
     progressLine,
     activity,
@@ -382,7 +387,7 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
               detached={c?.bgTracking === 'detached'}
               fallbackSettled={c?.bgFallbackSettled}
               statsMissing={statsMissing}
-              taskPromptMissing={Boolean(c?.taskPromptMissing && !c?.taskPrompt)}
+              taskPromptMissing={Boolean(c?.taskPromptMissing && !effectiveTaskPrompt && !blobs.hasDeferredTaskPrompt)}
             />
             {/* 「任务」段（仅没有派发任务书承载的旧卡需要）：排在最前 —— 它是这张卡的输入，
                 不是结果。有任务书时由过程流首段呈现，不出此段。
@@ -399,24 +404,24 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
                 转录的卡走下方旧面板，此处不含 `stats`，否则同一份用量会渲染两遍。 */}
             {needsDeferredFetch && loadedDeferred === undefined ? (
               <>
-                {c?.taskPrompt ? (
+                {effectiveTaskPrompt ? (
                   <SubagentTranscript
                     entries={[]}
                     closed={!active}
-                    taskPrompt={c.taskPrompt}
-                    taskPromptTruncated={c.taskPromptTruncated}
+                    taskPrompt={effectiveTaskPrompt}
+                    taskPromptTruncated={c?.taskPromptTruncated}
                     stats={expandedStats}
                     sessionId={sessionId}
                     expansionScopeKey={subagentExpansionScopeKey(sessionId, msg.id)}
                   />
                 ) : null}
                 <div className="border-t border-line bg-bg-panel px-3 py-2">
-                  {!c?.taskPrompt && expandedStats && (
+                  {!effectiveTaskPrompt && expandedStats && (
                     <div className="mb-2">
                       <SubagentStats stats={expandedStats} />
                     </div>
                   )}
-                  {deferredLoading ? (
+                  {deferredLoading || blobs.loading ? (
                     <p className="text-[11.5px] text-ink-faint">{t('loading')}</p>
                   ) : deferredError ? (
                     <div className="flex items-center gap-2 text-[11.5px] text-ink-faint">
@@ -435,9 +440,15 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
                   <SubagentSection label={resultLabel} text={summary} sessionId={sessionId} />
                 )}
               </>
-            ) : (transcript.length > 0 || !!c?.taskPrompt) ? (
+            ) : (transcript.length > 0 || !!effectiveTaskPrompt || (blobs.hasDeferredTaskPrompt && blobs.loading)) ? (
               <>
-                <SubagentTranscript entries={transcript} closed={!active} taskPrompt={c?.taskPrompt} taskPromptTruncated={c?.taskPromptTruncated} stats={expandedStats} sessionId={sessionId} expansionScopeKey={subagentExpansionScopeKey(sessionId, msg.id)} />
+                {blobs.hasDeferredTaskPrompt && !effectiveTaskPrompt && blobs.loading ? (
+                  <div className="border-t border-line bg-bg-panel px-3 py-2">
+                    <p className="text-[11.5px] text-ink-faint">{t('loading')}</p>
+                  </div>
+                ) : (
+                  <SubagentTranscript entries={transcript} closed={!active} taskPrompt={effectiveTaskPrompt} taskPromptTruncated={c?.taskPromptTruncated} stats={expandedStats} sessionId={sessionId} expansionScopeKey={subagentExpansionScopeKey(sessionId, msg.id)} />
+                )}
                 {/* 收卡摘要（子代理的结论，不属于过程流）：与旧版一致，仅展开时可见 ——
                     折叠态保持「只有标题行 + 进度行」的原样。任务书同文本的卡已在流首
                     渲染为「任务」段（briefOnly），此处不再重复。 */}

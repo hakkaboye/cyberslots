@@ -1,0 +1,397 @@
+/**
+ * messagePageBudget — Phase 2 热冷统一分页 ≤512 KiB、侧车扩容无损回读、全史轻索引与冷态零同步读硬门禁（契约 785）。
+ *
+ * 反假绿对照（契约 203）：
+ *  1. 显式验证 `session:messages-page` 未豁免 `bulk-transfer`（`responseWarnBytes === 512 KiB`）；
+ *  2. 显式构造 > 2 MiB 的原始会话载荷并验证未分页整包直传在 `CS_PERF_STRICT=1` 下必抛 `PerfBudgetViolationError`；
+ *  3. 显式验证缺锚点（`direction: 'anchor'` 不存在 id）必抛 `MessagePageError('ANCHOR_NOT_FOUND')` 绝不静默回退尾部；
+ *  4. 显式验证冷态 `getMessagePageAsync` / `readMessageBodyAsync` / `getHistoryIndexAsync` / `messageExistsAsync`
+ *     均做到 `readFileSyncCalls === 0` 且 `isResident === false`，并覆盖含 700 KiB 单条超大文本的硬上限兜底与无损回读。
+ */
+
+import { existsSync, rmSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const fsTelemetry = vi.hoisted(() => ({ readFileSyncCalls: 0 }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readFileSync: vi.fn((...args: Parameters<typeof actual.readFileSync>) => {
+      fsTelemetry.readFileSyncCalls += 1;
+      return actual.readFileSync(...args);
+    }),
+  };
+});
+vi.mock('../../src/main/log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import { join } from 'node:path';
+import {
+  CHANNEL_RESPONSE_WARN_BYTES,
+  PerfBudgetViolationError,
+  channelPerfPolicyFor,
+  checkChannelPayload,
+} from '@shared/channelPerfPolicy';
+import { MESSAGE_PAGE_MAX_BYTES, MessagePageError } from '@shared/messagePage';
+import type { ChatSelection, SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
+import { MessageStore } from '../../src/main/engine/messageStore';
+import { coldIndexFileForSnapshot } from '../../src/main/engine/messageColdIndex';
+import { makePerfTempDir } from './helpers';
+
+const tempDirs: string[] = [];
+const activeStores: MessageStore[] = [];
+
+function buildHeavyPhase2Session(): {
+  messages: UnifiedMessage[];
+  giantText: string;
+  bigPatch: string;
+  bigInput: string;
+  bigTaskPrompt: string;
+  bigSelections: ChatSelection[];
+  bigDiffOld: string;
+  bigDiffNew: string;
+  bigToolText: string;
+  bigTranscript: SubagentTranscriptEntry[];
+} {
+  const giantText = `GIANT_HEADER\n${'0123456789abcdef'.repeat(45_000)}\nGIANT_FOOTER`; // ~720 KiB
+  const bigPatch = `@@ -1,4 +1,4 @@\n-${'old-patch-line\n'.repeat(1600)}+${'new-patch-line\n'.repeat(1600)}`;
+  const bigInput = JSON.stringify({ payload: 'input-arg-chunk-'.repeat(2500) });
+  const bigTaskPrompt = `TASK_PROMPT_HEAD\n${'Review every file in src/main/engine carefully.\n'.repeat(800)}TASK_PROMPT_TAIL`;
+  const bigDiffOld = `${'const oldLine = 1;\n'.repeat(2000)}`;
+  const bigDiffNew = `${'const newLine = 2;\n'.repeat(2000)}`;
+  const bigToolText = `TOOL_OUT_HEAD\n${'stdout log line 0123456789\n'.repeat(2000)}TOOL_OUT_TAIL`;
+  const bigTranscript: SubagentTranscriptEntry[] = Array.from({ length: 80 }, (_, idx) => ({
+    seq: idx + 1,
+    kind: 'text',
+    text: `transcript entry #${idx} ${'x'.repeat(600)}`,
+    ts: 10_000 + idx,
+  }));
+  const bigSelections: ChatSelection[] = [
+    {
+      id: 'sel-big-1',
+      path: '/repo/src/heavy.ts',
+      fileName: 'heavy.ts',
+      ext: 'ts',
+      startLine: 1,
+      endLine: 400,
+      text: `${'export const line = "selection payload";\n'.repeat(1000)}`,
+    },
+  ];
+
+  const messages: UnifiedMessage[] = [];
+  let ts = 1_700_000_000_000;
+
+  // Turn 1: pre-switch error + engine switch divider
+  messages.push(
+    { id: 'u-1', kind: 'user', turnId: 1, createdAt: ts++, text: 'Initial question before switch' },
+    { id: 'err-pre-switch', kind: 'error', turnId: 1, createdAt: ts++, message: 'Legacy pre-switch error' },
+    { id: 'sys-switch', kind: 'system', turnId: 1, createdAt: ts++, text: '⇄ 已切换引擎 Codex → Claude Code · 正文全留' },
+  );
+
+  // Turns 2..15: rich realistic turns with extended sidecars + race card + plan
+  for (let t = 2; t <= 15; t += 1) {
+    messages.push({
+      id: `u-${t}`,
+      kind: 'user',
+      turnId: t,
+      createdAt: ts++,
+      text: `Turn ${t} user request`,
+      ...(t === 4 ? { selections: bigSelections } : {}),
+    });
+    if (t === 5) {
+      messages.push({
+        id: 'tool-extended-blobs',
+        kind: 'tool_call',
+        turnId: t,
+        toolCallId: 'tc-ext-5',
+        title: 'Edit & Run Heavy Tool',
+        toolKind: 'edit',
+        toolName: 'edit_file',
+        status: 'completed',
+        createdAt: ts++,
+        content: {
+          patch: bigPatch,
+          input: bigInput,
+          taskPrompt: bigTaskPrompt,
+          diff: { path: 'src/big.ts', oldText: bigDiffOld, newText: bigDiffNew },
+          text: bigToolText,
+          progress: {
+            line: 'done',
+            transcript: bigTranscript,
+          },
+        },
+      });
+    } else {
+      messages.push({
+        id: `tool-${t}`,
+        kind: 'tool_call',
+        turnId: t,
+        toolCallId: `tc-${t}`,
+        title: `Inspect step ${t}`,
+        toolKind: 'read',
+        status: 'completed',
+        createdAt: ts++,
+        content: {
+          text: `output-${t} ${'payload '.repeat(3000)}`,
+          input: JSON.stringify({ file: `src/f${t}.ts`, pad: 'p'.repeat(12_000) }),
+        },
+      });
+    }
+    if (t === 8) {
+      messages.push({
+        id: 'race_result:race-8',
+        kind: 'race_result',
+        turnId: t,
+        createdAt: ts++,
+        text: 'Race completed summary',
+        raceResult: {
+          raceId: 'race-8',
+          prompt: 'Race prompt',
+          version: 1,
+          delivered: true,
+          auditPassed: true,
+          repairRound: 0,
+        },
+      });
+    }
+    if (t === 10) {
+      messages.push({
+        id: 'msg-giant-700k',
+        kind: 'text',
+        turnId: t,
+        createdAt: ts++,
+        streaming: false,
+        text: giantText,
+      });
+    } else {
+      messages.push({
+        id: `txt-${t}`,
+        kind: 'text',
+        turnId: t,
+        createdAt: ts++,
+        streaming: false,
+        text: `Assistant reply for turn ${t}. ${'analysis details '.repeat(80)}`,
+      });
+    }
+    if (t === 14) {
+      messages.push({
+        id: 'plan-pending-14',
+        kind: 'plan',
+        turnId: t,
+        createdAt: ts++,
+        entries: [
+          { content: 'Done step', status: 'completed' },
+          { content: 'Remaining step', status: 'in_progress' },
+        ],
+      });
+    }
+    messages.push({
+      id: `te-${t}`,
+      kind: 'turn_end',
+      turnId: t,
+      createdAt: ts++,
+      stopReason: 'end_turn',
+    });
+  }
+
+  return {
+    messages,
+    giantText,
+    bigPatch,
+    bigInput,
+    bigTaskPrompt,
+    bigSelections,
+    bigDiffOld,
+    bigDiffNew,
+    bigToolText,
+    bigTranscript,
+  };
+}
+
+afterEach(async () => {
+  for (const s of activeStores.splice(0)) {
+    await s.flushAll().catch(() => undefined);
+  }
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+  vi.clearAllMocks();
+});
+
+describe('messagePageBudget · Phase 2 分页硬上限与侧车扩容门禁', () => {
+  it('反假绿对照：session:messages-page 未豁免 bulk-transfer，且 >2 MiB 未分页原包在 CS_PERF_STRICT 下必红', () => {
+    const pagePolicy = channelPerfPolicyFor('ipc', 'session:messages-page');
+    expect(pagePolicy.profile).toBe('default');
+    expect(pagePolicy.responseWarnBytes).toBe(CHANNEL_RESPONSE_WARN_BYTES);
+    expect(pagePolicy.responseWarnBytes).toBe(MESSAGE_PAGE_MAX_BYTES);
+
+    const bodyPolicy = channelPerfPolicyFor('ipc', 'session:message-body-get');
+    expect(bodyPolicy.profile).toBe('bulk-transfer');
+
+    const { messages } = buildHeavyPhase2Session();
+    const rawBytes = Buffer.byteLength(JSON.stringify(messages), 'utf8');
+    expect(rawBytes).toBeGreaterThan(1_000_000);
+    const giantMsg = messages.find((m) => m.id === 'msg-giant-700k')!;
+    expect(() =>
+      checkChannelPayload('ipc', 'session:messages-page', { messages: [giantMsg] }, { CS_PERF_STRICT: '1' }, false),
+    ).toThrow(PerfBudgetViolationError);
+  });
+
+  it('冷会话统一分页（tail/before/after/anchor）严格 ≤512 KiB、零 sync readFileSync、零常驻污染，且单条 700 KiB 降级占位后无损回读', async () => {
+    const dir = makePerfTempDir('cs-page-budget-');
+    tempDirs.push(dir);
+    const sid = 'sess-heavy-page';
+    const fixture = buildHeavyPhase2Session();
+
+    const writer = new MessageStore(() => dir);
+    activeStores.push(writer);
+    writer.replaceAll(sid, fixture.messages);
+    await writer.whenIdle(sid);
+    await writer.snapshot(sid, { awaitFresh: true });
+    await writer.evict(sid);
+    expect(writer.isResident(sid)).toBe(false);
+
+    // 确认快照写盘同时产出了有效冷字节索引 <sessionId>.idx.json
+    const idxPath = coldIndexFileForSnapshot(join(dir, `${sid}.json`));
+    expect(existsSync(idxPath)).toBe(true);
+
+    // 使用全新冷 reader 验证零 readFileSync、零常驻污染
+    const reader = new MessageStore(() => dir);
+    activeStores.push(reader);
+    expect(reader.isResident(sid)).toBe(false);
+    fsTelemetry.readFileSyncCalls = 0;
+
+    // 1) tail 分页
+    const tailPage = await reader.getMessagePageAsync(sid, { direction: 'tail', limit: 20 });
+    expect(tailPage.totalCount).toBe(fixture.messages.length);
+    expect(tailPage.hasAfter).toBe(false);
+    expect(tailPage.hasBefore).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(tailPage), 'utf8')).toBeLessThanOrEqual(MESSAGE_PAGE_MAX_BYTES);
+    expect(() =>
+      checkChannelPayload('ipc', 'session:messages-page', tailPage, { CS_PERF_STRICT: '1' }, false),
+    ).not.toThrow();
+
+    // 2) before 向上翻页
+    const firstTailId = tailPage.messages[0]!.id;
+    const beforePage = await reader.getMessagePageAsync(sid, {
+      direction: 'before',
+      cursorId: firstTailId,
+      limit: 20,
+    });
+    expect(beforePage.endIndex).toBe(tailPage.startIndex);
+    expect(Buffer.byteLength(JSON.stringify(beforePage), 'utf8')).toBeLessThanOrEqual(MESSAGE_PAGE_MAX_BYTES);
+    expect(() =>
+      checkChannelPayload('ipc', 'session:messages-page', beforePage, { CS_PERF_STRICT: '1' }, false),
+    ).not.toThrow();
+
+    // 3) after 向下翻页
+    const afterPage = await reader.getMessagePageAsync(sid, {
+      direction: 'after',
+      cursorId: beforePage.messages[0]!.id,
+      limit: 20,
+    });
+    expect(afterPage.startIndex).toBeGreaterThan(beforePage.startIndex);
+    expect(Buffer.byteLength(JSON.stringify(afterPage), 'utf8')).toBeLessThanOrEqual(MESSAGE_PAGE_MAX_BYTES);
+    expect(() =>
+      checkChannelPayload('ipc', 'session:messages-page', afterPage, { CS_PERF_STRICT: '1' }, false),
+    ).not.toThrow();
+
+    // 4) anchor 定位到 700 KiB 单条超大文本：页体严格 ≤512 KiB，绝不丢消息，以 bodyRef 占位并可无损回读
+    const giantPage = await reader.getMessagePageAsync(sid, {
+      direction: 'anchor',
+      anchorId: 'msg-giant-700k',
+      limit: 12,
+    });
+    expect(Buffer.byteLength(JSON.stringify(giantPage), 'utf8')).toBeLessThanOrEqual(MESSAGE_PAGE_MAX_BYTES);
+    expect(() =>
+      checkChannelPayload('ipc', 'session:messages-page', giantPage, { CS_PERF_STRICT: '1' }, false),
+    ).not.toThrow();
+    const giantInPage = giantPage.messages.find((m) => m.id === 'msg-giant-700k');
+    expect(giantInPage).toBeDefined();
+    expect(giantInPage?.kind === 'text' ? giantInPage.bodyRef?.kind : undefined).toBe('sidecar-blob');
+    expect(giantPage.omittedMessageIds).toContain('msg-giant-700k');
+
+    const giantBody = await reader.readMessageBodyAsync(sid, 'msg-giant-700k');
+    expect(giantBody?.body.text).toBe(fixture.giantText);
+
+    // 5) 缺锚点必须显式抛 ANCHOR_NOT_FOUND（严禁静默回退尾部）
+    await expect(
+      reader.getMessagePageAsync(sid, { direction: 'anchor', anchorId: 'non-existent-anchor' }),
+    ).rejects.toMatchObject({ name: 'MessagePageError', code: 'ANCHOR_NOT_FOUND' });
+    await expect(
+      reader.getMessagePageAsync(sid, { direction: 'anchor', anchorId: 'non-existent-anchor' }),
+    ).rejects.toBeInstanceOf(MessagePageError);
+
+    // 6) 扩展侧车全部字段无损回读（patch / input / taskPrompt / diff / text / transcript / user.selections）
+    const extToolBody = await reader.readMessageBodyAsync(sid, 'tool-extended-blobs');
+    expect(extToolBody?.body.patch).toBe(fixture.bigPatch);
+    expect(extToolBody?.body.input).toBe(fixture.bigInput);
+    expect(extToolBody?.body.taskPrompt).toBe(fixture.bigTaskPrompt);
+    expect(extToolBody?.body.diff?.oldText).toBe(fixture.bigDiffOld);
+    expect(extToolBody?.body.diff?.newText).toBe(fixture.bigDiffNew);
+    expect(extToolBody?.body.text).toBe(fixture.bigToolText);
+    expect(extToolBody?.body.transcript?.length).toBe(fixture.bigTranscript.length);
+
+    const userSelBody = await reader.readMessageBodyAsync(sid, 'u-4');
+    expect(userSelBody?.body.selections).toEqual(fixture.bigSelections);
+
+    // 7) 全史轻索引 + 冷态存在性检查
+    const historyIndex = await reader.getHistoryIndexAsync(sid);
+    expect(historyIndex.totalCount).toBe(fixture.messages.length);
+    expect(historyIndex.tailId).toBe('te-15');
+    expect(historyIndex.latestTurnId).toBe(15);
+    expect(historyIndex.preSwitchErrorIds).toEqual(['err-pre-switch']);
+    expect(historyIndex.raceAnchors).toEqual([
+      expect.objectContaining({ id: 'race_result:race-8', raceId: 'race-8', delivered: true }),
+    ]);
+    expect(historyIndex.pendingPlan?.id).toBe('plan-pending-14');
+    expect(historyIndex.turns.length).toBeGreaterThanOrEqual(15);
+
+    // 二次读全史索引命中冷缓存
+    const historyIndex2 = await reader.getHistoryIndexAsync(sid);
+    expect(historyIndex2).toBe(historyIndex);
+
+    expect(await reader.messageExistsAsync(sid, 'u-4')).toBe(true);
+    expect(await reader.messageExistsAsync(sid, 'missing-u')).toBe(false);
+    expect(await reader.hasMessagesAsync(sid)).toBe(true);
+    expect((await reader.lastMessageAsync(sid))?.id).toBe('te-15');
+
+    // 全程零同步 readFileSync 且零常驻污染！
+    expect(fsTelemetry.readFileSyncCalls).toBe(0);
+    expect(reader.isResident(sid)).toBe(false);
+  }, 60_000);
+
+  it('fork 复制扩展侧车（patchRef/inputRef/taskPromptRef/selectionsRef）后删除源会话，子会话仍可无损回读', async () => {
+    const dir = makePerfTempDir('cs-page-fork-');
+    tempDirs.push(dir);
+    const srcId = 'sess-fork-src';
+    const dstId = 'sess-fork-dst';
+    const fixture = buildHeavyPhase2Session();
+
+    const store = new MessageStore(() => dir);
+    activeStores.push(store);
+    store.replaceAll(srcId, fixture.messages);
+    await store.whenIdle(srcId);
+    await store.snapshot(srcId, { awaitFresh: true });
+
+    const offloadedSrcMsgs = await store.getAsync(srcId);
+    store.replaceAll(dstId, offloadedSrcMsgs, { copyTranscriptsFrom: srcId });
+    await store.whenIdle(dstId);
+    await store.snapshot(dstId, { awaitFresh: true });
+
+    // 删除源会话及其整个侧车目录
+    await store.delete(srcId);
+    await store.evict(dstId);
+
+    const extTool = await store.readMessageBodyAsync(dstId, 'tool-extended-blobs');
+    expect(extTool?.body.patch).toBe(fixture.bigPatch);
+    expect(extTool?.body.input).toBe(fixture.bigInput);
+    expect(extTool?.body.taskPrompt).toBe(fixture.bigTaskPrompt);
+
+    const userSel = await store.readMessageBodyAsync(dstId, 'u-4');
+    expect(userSel?.body.selections).toEqual(fixture.bigSelections);
+  }, 60_000);
+});

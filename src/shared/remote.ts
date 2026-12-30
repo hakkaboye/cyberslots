@@ -1236,12 +1236,16 @@ export interface RemoteMessageBody {
   detail?: string;
   command?: string;
   patch?: string;
+  input?: string;
+  taskPrompt?: string;
   diff?: { path: string; oldText?: string; newText?: string };
   progress?: { events?: RemoteSubagentEvent[]; tail?: string[]; transcript?: RemoteTranscriptEntry[] };
   /** 技能提案全文（含被投影层 defer 的 `skillMd`）。 */
   skillProposals?: RemoteSkillProposalsView;
   /** 拆卡 runEpoch / 原卡 wave / 结果来源：延迟正文取回时用于判断 body 是否属于旧 run 或旧波次。 */
   subagent?: { runEpoch?: number; wave?: number; resultSource?: 'output' | 'preview' | 'merge' };
+  /** 用户消息外置选区的完整快照数组（按需水合）。 */
+  selections?: ChatSelection[];
 }
 
 /** 子代理任务卡视图（桌面 TaskCard 同构投影）：仅 task 类工具调用携带
@@ -1250,6 +1254,7 @@ export interface RemoteMessageBody {
 export interface RemoteTaskCardView {
   /** 原始派发任务，与回执/结果分开保留。 */
   taskPrompt?: string;
+  taskPromptDeferred?: true;
   taskPromptTruncated?: boolean;
   /** 引擎未下发任务书（中性占位；与 taskPrompt 互斥）。 */
   taskPromptMissing?: boolean;
@@ -1404,6 +1409,8 @@ export type RemoteMessage =
       diff?: { path: string; oldText?: string; newText?: string };
       /** Unified patch 未随帧下发（终态且超 `REMOTE_BODY_INLINE_MAX`；展开时经 `messageBody` 取回全文）。 */
       patchDeferred?: true;
+      /** 工具调用入参未随帧下发（终态且外置或超 `REMOTE_BODY_INLINE_MAX`；展开时经 `messageBody` 取回全文）。 */
+      inputDeferred?: true;
       /** 结构化 diff 正文未随帧下发（保留 `diff.path` 与预计算的 `additions`/`deletions`，展开时经 `messageBody` 取回全文）。 */
       diffDeferred?: true;
       /** 进行中已耗时（引擎自报；手机端同样只在进行中、≥2s 显示）。 */

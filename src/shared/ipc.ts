@@ -108,6 +108,30 @@ import type { RemoteFsListing } from './remote';
 import type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck } from './worktreeIsolate';
 export type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck };
 import type {
+  MessageBodyPayload,
+  MessageBodyResult,
+  MessageHistoryIndex,
+  MessagePageDirection,
+  MessagePageErrorCode,
+  MessagePageRequest,
+  MessagePageResult,
+  PendingPlanAnchor,
+  RaceAnchorItem,
+  TurnOutlineItem,
+} from './messagePage';
+export type {
+  MessageBodyPayload,
+  MessageBodyResult,
+  MessageHistoryIndex,
+  MessagePageDirection,
+  MessagePageErrorCode,
+  MessagePageRequest,
+  MessagePageResult,
+  PendingPlanAnchor,
+  RaceAnchorItem,
+  TurnOutlineItem,
+};
+import type {
   GitCommitRequest,
   GitCommitResult,
   GitPushRequest,
@@ -182,12 +206,18 @@ export const IPC = {
   sessionRename: 'session:rename',
   sessionDelete: 'session:delete',
   sessionMessagesGet: 'session:messages-get',
+  /** 热冷统一消息分页读取（严格 ≤512 KiB，不豁免 bulk-transfer）。 */
+  sessionMessagesPage: 'session:messages-page',
+  /** 会话全史轻量索引（回合目录 / 待办计划 / 切换前错误 / 赛马锚点，冷态零常驻污染）。 */
+  sessionHistoryIndex: 'session:history-index',
   /** 实况卡片专用轻量尾段读取：只拉最近 N 轮消息（绝不拉全量或污染主进程常驻缓存）。 */
   sessionMessagesTail: 'session:messages-tail',
   /** 按需读取单张子代理卡的完整转录（侧车外置或桌面 IPC 延迟下发时回取全文）。 */
   sessionMessageTranscript: 'session:message-transcript',
-  /** 按需读取单张工具卡的外置 diff / text 侧车正文（零截断）。 */
+  /** 按需读取单张工具卡的外置 diff / text / patch / input / taskPrompt 侧车正文（零截断）。 */
   sessionMessageToolBlobs: 'session:message-tool-blobs',
+  /** 按需读取单条消息的完整外置正文（工具卡/用户选区/超大文本统一无损回读通道）。 */
+  sessionMessageBodyGet: 'session:message-body-get',
   /** 同步桌面当前浏览焦点会话（仅用于主进程消息常驻预算保护，与已读状态解耦）。 */
   sessionSetActive: 'session:set-active',
   sessionSearch: 'session:search',
@@ -2255,6 +2285,10 @@ export interface CyberSlotsApi {
   /** 管理界面删除遗留任务分支（CONFIRM_REQUIRED = 有未合入提交，force 重试）。 */
   worktreeManageDeleteBranch(req: { repoRoot: string; branch: string; force?: boolean }): Promise<void>;
   sessionMessagesGet(sessionId: string): Promise<UnifiedMessage[]>;
+  /** 热冷统一消息分页读取（单页严格 ≤512 KiB，按回合边界对齐）。 */
+  sessionMessagesPage(sessionId: string, req?: MessagePageRequest): Promise<MessagePageResult>;
+  /** 会话全史轻量索引（回合目录、待办计划、跨引擎切换前错误、赛马锚点）。 */
+  sessionHistoryIndex(sessionId: string): Promise<MessageHistoryIndex>;
   /** 实况卡片专用轻量尾段读取：只拉最近 `maxTurns`（默认 2）轮，避免全量读盘与 IPC 阻塞。 */
   sessionMessagesTail(sessionId: string, maxTurns?: number): Promise<SessionMessagesTailResult>;
   /** 按需读取单张子代理工具卡的完整转录（零截断；无转录/未命中返回 null）。 */
@@ -2262,11 +2296,19 @@ export interface CyberSlotsApi {
     sessionId: string,
     messageId: string,
   ): Promise<SubagentTranscriptEntry[] | null>;
-  /** 按需读取单张工具卡的外置 `content.diff` / `content.text` 完整正文（零截断；未命中返回 null）。 */
+  /** 按需读取单张工具卡的外置 `content.diff` / `content.text` / `patch` / `input` / `taskPrompt` 完整正文（零截断；未命中返回 null）。 */
   sessionMessageToolBlobs(
     sessionId: string,
     messageId: string,
-  ): Promise<{ diff?: { path: string; oldText?: string; newText?: string }; text?: string } | null>;
+  ): Promise<{
+    diff?: { path: string; oldText?: string; newText?: string };
+    text?: string;
+    patch?: string;
+    input?: string;
+    taskPrompt?: string;
+  } | null>;
+  /** 按需读取单条消息的完整外置正文（工具卡/用户选区/超大文本统一无损回读；未命中返回 null）。 */
+  sessionMessageBodyGet(sessionId: string, messageId: string): Promise<MessageBodyResult | null>;
   /** 同步桌面当前浏览焦点会话（null 表示切回总览/新建页或无选中，仅作常驻淘汰保护）。 */
   sessionSetActive(sessionId: string | null): Promise<void>;
   /** 「按此计划实施」落标：主进程直写磁盘 + plan-implemented 广播（幂等）。 */

@@ -393,6 +393,8 @@ export interface ToolCallContent {
   diffRef?: SidecarBlobRef;
   /** Unified diff patch text (opencode edit/write metadata; omp hashline/ast_edit). */
   patch?: string;
+  /** 终态大 `patch` 外置到独立 sidecar 文件时的内容寻址引用（数据层零截断，展开按需回读）。 */
+  patchRef?: SidecarBlobRef;
   /** 编辑完成后的行数变更统计（+N / -N 徽章）。 */
   additions?: number;
   deletions?: number;
@@ -529,6 +531,8 @@ export interface ToolCallContent {
    *  经 `@shared/subagentTranscript` 的 `captureTaskPrompt` 统一捕获 ——
    *  非字面字符串（结构化对象）或空串一律不产出该字段。 */
   taskPrompt?: string;
+  /** 终态大 `taskPrompt` 外置到独立 sidecar 文件时的内容寻址引用（数据层零截断，展开/大窗按需回读）。 */
+  taskPromptRef?: SidecarBlobRef;
   /** 引擎**未下发**任务书时的显式中性占位（只在收卡时仍为空才置位，与 taskPrompt 互斥）：
    *  卡面渲染「引擎未下发任务书」，避免空白被误读成界面丢了内容。 */
   taskPromptMissing?: boolean;
@@ -552,6 +556,8 @@ export interface ToolCallContent {
   images?: string[];
   /** 工具调用入参的序列化文本（MCP 等通用工具的参数快照，用于审计、复现与卡片展开展示）。 */
   input?: string;
+  /** 终态大 `input` 外置到独立 sidecar 文件时的内容寻址引用（数据层零截断，展开按需回读）。 */
+  inputRef?: SidecarBlobRef;
 }
 
 /** 动态工作流的一个子代理成员状态。 */
@@ -625,6 +631,8 @@ export interface WorkflowAgentTranscript {
   entries: SubagentTranscriptEntry[];
   /** 派发任务书原文（首条 user 文本）。 */
   taskPrompt?: string;
+  /** 终态大 `taskPrompt` 外置到独立 sidecar 文件时的内容寻址引用（数据层零截断，展开/大窗按需回读）。 */
+  taskPromptRef?: SidecarBlobRef;
   /** 转录文件不存在（引擎已清理 / 老 run 无此目录）。 */
   missing?: boolean;
   /** 无可读转录目录（回执未带 transcriptDir / agentId 非法）。 */
@@ -961,7 +969,7 @@ export function isRaceResultMessage<T extends { kind: string }>(
 
 /** 已纳入既有消息 schema 的顶层字段；新增字段不在此表时才会进入有界未知载荷巡检。 */
 export const UNIFIED_MESSAGE_KNOWN_FIELDS: ReadonlySet<string> = new Set([
-  'id', 'kind', 'turnId', 'createdAt', 'text', 'attachments', 'selections', 'steer', 'sentAsGoal',
+  'id', 'kind', 'turnId', 'createdAt', 'text', 'attachments', 'selections', 'selectionsRef', 'selectionCount', 'pinLabel', 'bodyRef', 'steer', 'sentAsGoal',
   'xagentDispatch', 'sessionLinks', 'sessionLink', 'webDebugCard', 'raceResult', 'handoff', 'streaming', 'messageId', 'planDoc', 'planImplemented',
   'planExitRequestId', 'continuedAfterStop', 'durationMs', 'toolCallId', 'title', 'toolKind', 'toolName',
   'status', 'content', 'locations', 'reopenedAt', 'entries', 'sessionLevel', 'requestId', 'body',
@@ -984,6 +992,14 @@ export type UnifiedMessage =
       /** 随这条提问发送的选区引用（气泡里显示为卡片；
        *  发送时已序列化进 prompt，此处仅供 UI 回显）。 */
       selections?: ChatSelection[];
+      /** 超大 `selections` 外置到独立 sidecar 文件时的内容寻址引用（undo/详情点击时无损回读）。 */
+      selectionsRef?: SidecarBlobRef;
+      /** 外置 `selections` 的条目计数（不读正文即可渲染魔法贴数量）。 */
+      selectionCount?: number;
+      /** 轻量气泡/目录摘要标签（≤120 字，选区或正文外置时供快速回显）。 */
+      pinLabel?: string;
+      /** 单条超大文本在分页传输中临时延迟外置时的按需引用（经 `session:message-body-get` 无损回读）。 */
+      bodyRef?: SidecarBlobRef;
       createdAt: number;
       steer?: boolean;
       /** 该条提问是作为 Goal 发送的（气泡下方标注 Sent as goal）。 */
@@ -1005,6 +1021,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       text: string;
+      /** 单条超大文本在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       createdAt: number;
       raceResult: RaceResultPayload;
       /** 主进程内部接力同步态（远端投影时剥离，不暴露给手机端）。 */
@@ -1015,6 +1033,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       text: string;
+      /** 单条超大文本在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       streaming: boolean;
       createdAt: number;
       /** 引擎侧 assistant 消息 id（omp message_start/update 的帧顶层 id）。
@@ -1035,6 +1055,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       text: string;
+      /** 单条超大思考正文在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       streaming: boolean;
       createdAt: number;
       durationMs?: number;
@@ -1334,6 +1356,12 @@ export interface EngineEventEnvelope {
   /** turn.ended 专属：主进程消息库的对账摘要（count:lastId:totalChars）。
    *  渲染层应用 ops 后比对，不一致即重新水合自愈。 */
   digest?: string;
+  /** 主进程消息库当前修订号（供分页视图基于 rev 对账，不再假设渲染层持有全量数组）。 */
+  storeRev?: number;
+  /** 主进程消息库全量条数（供分页视图感知总长度与尾页偏移）。 */
+  totalCount?: number;
+  /** 主进程消息库最后一条消息 id（供分页尾页校验）。 */
+  tailId?: string | null;
   /** 主进程消息折叠异常降级标记：省略 half-baked ops 并通知端侧触发重新水合 / 失效刷新，
    *  避免单次异常演变为桌面与手机端持久分叉。 */
   resync?: true;

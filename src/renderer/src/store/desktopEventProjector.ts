@@ -74,6 +74,7 @@ import { captureInteractionRequestTime, reconcileInteractionSessions } from './i
 import { useWebAcceptStore } from './webAcceptStore';
 import { extractSessionCardSummary, findPendingRequest, summarizePlanEntries, type SessionPlanProgress } from './sessionCardSummary';
 import type { SyncPlanVisibilityOptions } from './chatStorePlanVisibility';
+import { isPagedSessionWindow, reconcilePagedTurnEnd, useSessionPageStore } from './chatStorePageState';
 import type { ChatGetFn, ChatSetFn, SessionUiState } from './chatStoreTypes';
 
 export type DesktopSetFn = ChatSetFn;
@@ -444,6 +445,7 @@ function handleTurnEnded(
   sessionId: string,
   event: Extract<EngineEvent, { type: 'turn.ended' }>,
   digest: string | undefined,
+  revMeta?: { storeRev?: number; totalCount?: number; tailId?: string | null },
 ): void {
   const latestTurn = host.activityLatestTurn.get(sessionId);
   if (latestTurn === undefined || event.turnId >= latestTurn) {
@@ -526,7 +528,18 @@ function handleTurnEnded(
         : { cardSummary: undefined }),
     };
   });
-  if (digest && get().ui[sessionId]?.hydrated && messagesDigest(get().ui[sessionId]!.messages) !== digest) {
+  const uiForReconcile = get().ui[sessionId];
+  const pagedVerdict = uiForReconcile?.hydrated
+    ? reconcilePagedTurnEnd(sessionId, uiForReconcile.messages, revMeta ?? {})
+    : 'not-paged';
+  if (pagedVerdict === 'refresh-tail') {
+    void get().hydrateSessionPage(sessionId, { direction: 'tail' }).catch(() => undefined);
+  } else if (
+    pagedVerdict === 'not-paged' &&
+    digest &&
+    uiForReconcile?.hydrated &&
+    messagesDigest(uiForReconcile.messages) !== digest
+  ) {
     projectorPerfTracker.noteRehydrate('digestMismatch');
     rlog.warn('chat', 'message view digest mismatch; rehydrate', { sessionId });
     get().hydrateSession(sessionId, { force: true });
@@ -890,7 +903,10 @@ function processDesktopEnvelope(
   host: DesktopProjectorHost,
   envelope: EngineEventEnvelope,
 ): void {
-  const { sessionId, event, ops, digest, resync, runtimePatch } = envelope;
+  const { sessionId, event, ops, digest, resync, runtimePatch, storeRev, totalCount, tailId } = envelope;
+  if (storeRev !== undefined || totalCount !== undefined || tailId !== undefined) {
+    useSessionPageStore.getState().noteEnvelopeMeta(sessionId, { storeRev, totalCount, tailId });
+  }
 
   if (resync) {
     host.mutateUi(set, sessionId, (ui) => touchActivity(ui, Date.now()));
@@ -925,7 +941,7 @@ function processDesktopEnvelope(
     let next: SessionUiState = touchActivity(ui, now);
     if (ops?.length) {
       const applied = applyOpsWithFileToolTick(next.messages, ops, (op) => {
-        if (next.hydrated) {
+        if (next.hydrated && !isPagedSessionWindow(sessionId)) {
           projectorPerfTracker.noteRehydrate('missingAnchor');
           scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
         }
@@ -1140,7 +1156,7 @@ function processDesktopEnvelope(
       handleRetryEvent(set, get, sessionId, event);
       return;
     case 'turn.ended':
-      handleTurnEnded(set, get, host, sessionId, event, digest);
+      handleTurnEnded(set, get, host, sessionId, event, digest, { storeRev, totalCount, tailId });
       return;
     case 'error':
       host.noteActivity(set, get, sessionId, event);

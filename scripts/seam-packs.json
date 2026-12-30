@@ -501,6 +501,7 @@
         "test/perf/messageFlowStructureBudget.test.tsx",
         "test/perf/gitMultiSubscriberCeiling.test.ts",
         "test/perf/messageStoreSyncReadGuard.test.ts",
+        "test/perf/messagePageBudget.test.ts",
         "src/shared/engineEventPerfPolicy.test.ts",
         "src/shared/channelPerfPolicy.test.ts",
         "src/shared/sessionScopedRegistry.test.ts",

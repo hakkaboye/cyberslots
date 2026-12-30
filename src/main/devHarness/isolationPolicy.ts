@@ -191,15 +191,6 @@ function inside(child: string, root: string): boolean {
   return isAbsolute(child) && isPathWithinPhysical(child, root);
 }
 
-function requireRecordArg(channel: string, value: unknown, detail: string): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) deny(channel, detail);
-  return value as Record<string, unknown>;
-}
-
-function strArg(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
-
 function requireSandboxPath(channel: string, value: unknown, opts: { sourceOnly?: boolean } = {}): void {
   if (typeof value === 'string' && inside(value, state.sandboxDir)) return;
   const managedRoot = state.workspaceAccess ? join(state.workspaceAccess.userDataDir, 'worktrees') : undefined;
@@ -434,9 +425,12 @@ const HARNESS_ALLOWED_IPC = new Set<string>([
   IPC.sessionClose,
   IPC.sessionRename,
   IPC.sessionMessagesGet,
+  IPC.sessionMessagesPage,
+  IPC.sessionHistoryIndex,
   IPC.sessionMessagesTail,
   IPC.sessionMessageTranscript,
   IPC.sessionMessageToolBlobs,
+  IPC.sessionMessageBodyGet,
   IPC.sessionWorkflowTranscript,
   IPC.sessionBackgroundTasks,
   IPC.sessionSetActive,

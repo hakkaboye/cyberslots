@@ -2323,6 +2323,12 @@ export class SessionManager implements SessionPort {
     return this.lifecycleOpsCoordinator.messageExists(sessionId, messageId);
   }
 
+  /** 冷态感知的消息存在性查询（零同步读盘、零常驻污染，供 `session:message-exists` IPC）。 */
+  async messageExistsAsync(sessionId: string, messageId: string): Promise<boolean> {
+    if (!this.sessions.has(sessionId)) return false;
+    return this.messageStore.messageExistsAsync(sessionId, messageId);
+  }
+
   /**
    * 回退到某个提问：还原文件 → 截断消息（先全量备份）→ 重置引擎
    * 上下文（下次 prompt 以截断后历史作 contextSeed 新建引擎会话）。
@@ -3317,6 +3323,62 @@ export class SessionManager implements SessionPort {
     return this.messageStore.getForDesktopAsync(sessionId);
   }
 
+  /** 热冷统一消息分页读取（单页严格 ≤512 KiB，冷态零同步读盘、不污染常驻缓存）。 */
+  getMessagePage(
+    sessionId: string,
+    req?: import('@shared/messagePage').MessagePageRequest,
+  ): Promise<import('@shared/messagePage').MessagePageResult> {
+    if (!this.sessions.has(sessionId)) {
+      return Promise.resolve({
+        sessionId,
+        storeRev: 0,
+        totalCount: 0,
+        startIndex: 0,
+        endIndex: 0,
+        hasBefore: false,
+        hasAfter: false,
+        messages: [],
+        approxBytes: 0,
+      });
+    }
+    return this.messageStore.getMessagePageAsync(sessionId, req);
+  }
+
+  /** 会话全史轻索引（回合目录 / 待办计划 / 切换前错误 / 赛马锚点，冷态不触发常驻污染）。 */
+  getHistoryIndex(sessionId: string): Promise<import('@shared/messagePage').MessageHistoryIndex> {
+    if (!this.sessions.has(sessionId)) {
+      return Promise.resolve({
+        sessionId,
+        storeRev: 0,
+        totalCount: 0,
+        tailId: null,
+        latestTurnId: 0,
+        turns: [],
+        preSwitchErrorIds: [],
+        raceAnchors: [],
+      });
+    }
+    return this.messageStore.getHistoryIndexAsync(sessionId);
+  }
+
+  /** 按需读取单条消息的完整外置正文（工具卡/用户选区/超大文本统一无损回读）。 */
+  async readMessageBody(
+    sessionId: string,
+    messageId: string,
+  ): Promise<import('@shared/messagePage').MessageBodyResult | null> {
+    if (!this.sessions.has(sessionId)) return null;
+    return (await this.messageStore.readMessageBodyAsync(sessionId, messageId)) ?? null;
+  }
+
+  /** 按需同步读取单条用户消息的外置选区（供手机端 `session.messageBody` 复用）。 */
+  readUserSelectionsSync(
+    sessionId: string,
+    msg: Extract<UnifiedMessage, { kind: 'user' }>,
+  ): import('@shared/types').ChatSelection[] | undefined {
+    if (!this.sessions.has(sessionId)) return undefined;
+    return this.messageStore.readUserSelectionsSync(sessionId, msg);
+  }
+
   /** 实况卡片专用轻量尾段读取：只取最近 `maxTurns`（默认 2）轮，避免全量读盘与常驻抖动。 */
   getRecentTurnsForDesktop(sessionId: string, maxTurns = 2): Promise<SessionMessagesTailResult> {
     if (!this.sessions.has(sessionId)) {
@@ -3343,20 +3405,34 @@ export class SessionManager implements SessionPort {
     return this.messageStore.readTranscriptSync(sessionId, messageId);
   }
 
-  /** 按需异步读取单张工具卡的外置 `content.diff` / `content.text`（支持内联与侧车外置，零截断）。 */
+  /** 按需异步读取单张工具卡的外置 `diff` / `text` / `patch` / `input` / `taskPrompt`（支持内联与侧车外置，零截断）。 */
   async readMessageToolBlobs(
     sessionId: string,
     messageId: string,
-  ): Promise<{ diff?: { path: string; oldText?: string; newText?: string }; text?: string } | null> {
+  ): Promise<{
+    diff?: { path: string; oldText?: string; newText?: string };
+    text?: string;
+    patch?: string;
+    input?: string;
+    taskPrompt?: string;
+  } | null> {
     if (!this.sessions.has(sessionId)) return null;
     return (await this.messageStore.readToolBlobsAsync(sessionId, messageId)) ?? null;
   }
 
-  /** 按需同步读取单张工具卡的外置 `content.diff` / `content.text`（供手机端 `session.messageBody` / `race.messageBody` 复用）。 */
+  /** 按需同步读取单张工具卡的外置 `diff` / `text` / `patch` / `input` / `taskPrompt`（供手机端 `session.messageBody` / `race.messageBody` 复用）。 */
   readMessageToolBlobsSync(
     sessionId: string,
     messageId: string,
-  ): { diff?: { path: string; oldText?: string; newText?: string }; text?: string } | undefined {
+  ):
+    | {
+        diff?: { path: string; oldText?: string; newText?: string };
+        text?: string;
+        patch?: string;
+        input?: string;
+        taskPrompt?: string;
+      }
+    | undefined {
     if (!this.sessions.has(sessionId)) return undefined;
     return this.messageStore.readToolBlobsSync(sessionId, messageId);
   }

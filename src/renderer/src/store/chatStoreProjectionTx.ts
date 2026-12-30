@@ -29,6 +29,7 @@ import { projectorPerfTracker } from '../log/perfMonitor';
 import type { DesktopGetFn, DesktopProjectorHost, DesktopSetFn } from './desktopEventProjector';
 import type { SessionUiState } from './chatStoreTypes';
 import { syncPlanVisibilityMap, type SessionPlanVisibilityProjection } from './chatStorePlanVisibility';
+import { isPagedSessionWindow, reconcilePagedTurnEnd, useSessionPageStore } from './chatStorePageState';
 import { applyOpsWithFileToolTick, bumpFileToolTick } from './fileToolTick';
 import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
 import { useWebAcceptStore } from './webAcceptStore';
@@ -241,7 +242,7 @@ export function processProjectionTxBatch(
     if (run.ops.length > 0) {
       const prevMsgs = nextUi.messages;
       const applied = applyOpsWithFileToolTick(prevMsgs, run.ops, (op) => {
-        if (nextUi.hydrated) {
+        if (nextUi.hydrated && !isPagedSessionWindow(sid)) {
           tx.postCommitEffects.push(() => {
             projectorPerfTracker.noteRehydrate('missingAnchor');
             deps.scheduleMissingAnchorHydration(get, sid, op.afterId ?? '');
@@ -306,7 +307,11 @@ export function processProjectionTxBatch(
   };
 
   for (const envelope of envelopes) {
-    const { sessionId, event, ops, digest, runtimePatch } = envelope;
+    const { sessionId, event, ops, digest, runtimePatch, storeRev, totalCount, tailId } = envelope;
+    if (storeRev !== undefined || totalCount !== undefined || tailId !== undefined) {
+      const revMeta = { storeRev, totalCount, tailId };
+      tx.postCommitEffects.push(() => useSessionPageStore.getState().noteEnvelopeMeta(sessionId, revMeta));
+    }
     const isQueueOnly = deps.isMainOwnedQueueEvent(event);
     const hasOps = Boolean(ops?.length);
     // 连续交错的纯流式增量（text.delta / thinking.delta）按会话聚合后单遍 applyOps，
@@ -356,7 +361,7 @@ export function processProjectionTxBatch(
     if (hasOps) {
       const prevMsgs = nextUi.messages;
       const applied = applyOpsWithFileToolTick(prevMsgs, ops!, (op) => {
-        if (nextUi.hydrated) {
+        if (nextUi.hydrated && !isPagedSessionWindow(sessionId)) {
           tx.postCommitEffects.push(() => {
             projectorPerfTracker.noteRehydrate('missingAnchor');
             deps.scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
@@ -564,9 +569,12 @@ export function processProjectionTxBatch(
           };
         }
         writeUi(sessionId, nextUi);
+        const pagedMode = isPagedSessionWindow(sessionId);
         const digestMismatch = Boolean(
-          digest && nextUi.hydrated && messagesDigest(nextUi.messages) !== digest,
+          !pagedMode && digest && nextUi.hydrated && messagesDigest(nextUi.messages) !== digest,
         );
+        const turnEndRevMeta = { storeRev, totalCount, tailId };
+        const committedMsgsSnap = nextUi.messages;
         let planPreviewMsgId: string | undefined;
         if (nextUi.modes.planMode === true && event.stopReason !== 'error') {
           for (let i = nextUi.messages.length - 1; i >= 0; i -= 1) {
@@ -593,7 +601,12 @@ export function processProjectionTxBatch(
             deps.markActiveSessionRead(sessionId, activeView);
           }
           deps.clearPromptDispatchEpoch(sessionId);
-          if (digestMismatch) {
+          if (pagedMode && nextUi.hydrated) {
+            const verdict = reconcilePagedTurnEnd(sessionId, committedMsgsSnap, turnEndRevMeta);
+            if (verdict === 'refresh-tail') {
+              void get().hydrateSessionPage(sessionId, { direction: 'tail' }).catch(() => undefined);
+            }
+          } else if (digestMismatch) {
             projectorPerfTracker.noteRehydrate('digestMismatch');
             rlog.warn('chat', 'message view digest mismatch; rehydrate', { sessionId });
             get().hydrateSession(sessionId, { force: true });

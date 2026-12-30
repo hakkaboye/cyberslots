@@ -271,6 +271,14 @@ describe('unoffloaded large field inspection', () => {
       id: 'tc-big-patch',
       content: { patch: 'p'.repeat(80 * 1024) },
     };
+    const bigReplyMsg: Extract<UnifiedMessage, { kind: 'text' }> = {
+      kind: 'text',
+      id: 'txt-big-reply',
+      turnId: 1,
+      text: 'r'.repeat(80 * 1024),
+      streaming: false,
+      createdAt: 2,
+    };
     const runningTool: UnifiedMessage = { ...bigTool, id: 'tc-run', status: 'in_progress' };
     const findings = inspectLargeKnownSubfields([bigTool, runningTool]);
     expect(findings).toHaveLength(1);
@@ -283,10 +291,11 @@ describe('unoffloaded large field inspection', () => {
     vi.stubEnv('NODE_ENV', 'development');
     expect(() => logLargeKnownSubfieldsIfNeeded('s-strict', [bigTool])).toThrow('unoffloaded known large subfield');
     expect(() => logLargeKnownSubfieldsIfNeeded('s-strict', [bigTextTool])).toThrow('unoffloaded known large subfield');
-    expect(() => logLargeKnownSubfieldsIfNeeded('s-strict', [bigPatchTool])).not.toThrow();
+    expect(() => logLargeKnownSubfieldsIfNeeded('s-strict', [bigPatchTool])).toThrow('unoffloaded known large subfield');
+    expect(() => logLargeKnownSubfieldsIfNeeded('s-strict', [bigReplyMsg])).not.toThrow();
 
     vi.stubEnv('CS_PERF_STRICT', '0');
-    expect(() => logLargeKnownSubfieldsIfNeeded('s-normal', [bigTool, bigTextTool])).not.toThrow();
+    expect(() => logLargeKnownSubfieldsIfNeeded('s-normal', [bigTool, bigTextTool, bigPatchTool])).not.toThrow();
   });
   it('offloadTerminalToolBlobs 外置终态大 diff/text（保留 diff.path 与 additions/deletions），支持读写、复制与 IPC 预剥离', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'cs-blob-sidecar-'));

@@ -75,6 +75,7 @@ export const CHANNEL_PERF_OVERRIDES: readonly ChannelPerfOverride[] = Object.fre
   { channel: 'session:messages-tail', transport: 'ipc', profile: 'bulk-transfer', reason: 'explicit live-card recent-turn tail read is a bulk transfer' },
   { channel: 'session:message-transcript', transport: 'ipc', profile: 'bulk-transfer', reason: 'explicit transcript expansion is a bulk transfer' },
   { channel: 'session:message-tool-blobs', transport: 'ipc', profile: 'bulk-transfer', reason: 'explicit tool diff/text sidecar expansion is a bulk transfer' },
+  { channel: 'session:message-body-get', transport: 'ipc', profile: 'bulk-transfer', reason: 'explicit single-message body sidecar expansion is a bulk transfer' },
   { channel: 'session:workflow-transcript', transport: 'ipc', profile: 'bulk-transfer', reason: 'explicit workflow transcript expansion is a bulk transfer' },
   { channel: 'fs:read', transport: 'ipc', profile: 'bulk-transfer', reason: 'explicit file reads may return a large file' },
   { channel: 'session:turn-file-diff', transport: 'ipc', profile: 'bulk-transfer', reason: 'per-turn read-only snapshot diff returns before/after file contents' },

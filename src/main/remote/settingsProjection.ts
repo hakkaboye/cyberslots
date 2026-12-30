@@ -431,11 +431,12 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
     // 会造成「桌面读旗标说没截、手机被打出已截断」的两端口径分裂（实测 5228 字的
     // 派发任务书正是这样被截成 4096 并打出「已截断」）。
     taskPrompt: c?.taskPrompt ? c.taskPrompt : undefined,
+    taskPromptDeferred: !c?.taskPrompt && isSidecarBlobRef(c?.taskPromptRef) ? true : undefined,
     // 旗标**按源透传**（不再按长度自行合成）：捕获层恒 false，true 只可能来自
     // 引擎侧 preview 兜底（codex `thread/started` 的必然不完整摘要）。
     taskPromptTruncated: c?.taskPrompt ? !!c.taskPromptTruncated : undefined,
     // 中性占位同帧透传（引擎确实没下发任务书时手机端也要如实说明，而不是留白）。
-    taskPromptMissing: c?.taskPrompt ? undefined : c?.taskPromptMissing || undefined,
+    taskPromptMissing: c?.taskPrompt || isSidecarBlobRef(c?.taskPromptRef) ? undefined : c?.taskPromptMissing || undefined,
     // 本视图内三态标记一律 **truthy 透传**：显式 false 折成 undefined（消费端一律
     // truthy / `=== true` 判定，两者等价）—— 没有必要区分「显式清除」与「从未设置」
     // 的消费点；与下方消息级 `background`（原样保 false）口径不同但等价。
@@ -608,7 +609,10 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         const commandDeferred = shouldDeferBody(raw.content?.command, raw.status);
         const rawPatch = raw.content?.patch;
         const rawDiff = raw.content?.diff;
-        const patchDeferred = !!rawPatch && shouldDeferEditPayload(rawPatch.length, raw.status);
+        const patchDeferred =
+          isSidecarBlobRef(raw.content?.patchRef) ||
+          (!!rawPatch && shouldDeferEditPayload(rawPatch.length, raw.status));
+        const inputDeferred = isSidecarBlobRef(raw.content?.inputRef);
         const diffBodyLen = (rawDiff?.oldText?.length ?? 0) + (rawDiff?.newText?.length ?? 0);
         const diffDeferred =
           isSidecarBlobRef(raw.content?.diffRef) ||
@@ -653,6 +657,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           deletions,
           patch: patchDeferred ? undefined : rawPatch,
           patchDeferred: patchDeferred || undefined,
+          ...(inputDeferred ? { inputDeferred: true } : {}),
           diff: diffDeferred && rawDiff ? { path: rawDiff.path } : rawDiff,
           diffDeferred: diffDeferred || undefined,
           // elapsed 只在进行中有意义（手机端同样按 active 门控渲染）；
@@ -833,6 +838,9 @@ function toRemoteMonitorView(
  *  的事件/转录形状会与投影路径逐渐分叉（双源漂移）。
  *  仅对 `tool_call` 有意义；调用方保证 id 命中，未命中由 RPC 抛 message_not_found。 */
 export function toRemoteMessageBody(raw: UnifiedMessage): RemoteMessageBody {
+  if (raw.kind === 'user') {
+    return raw.selections?.length ? { selections: raw.selections } : {};
+  }
   if (raw.kind !== 'tool_call') return {};
   const c = raw.content;
   const rawTx = c?.progress?.transcript;
@@ -843,6 +851,8 @@ export function toRemoteMessageBody(raw: UnifiedMessage): RemoteMessageBody {
     detail: c?.text,
     command: c?.command,
     ...(c?.patch ? { patch: c.patch } : {}),
+    ...(c?.input !== undefined ? { input: c.input } : {}),
+    ...(c?.taskPrompt !== undefined ? { taskPrompt: c.taskPrompt } : {}),
     ...(c?.diff ? { diff: c.diff } : {}),
     ...(events || tail || transcript ? { progress: { events, tail, transcript } } : {}),
     // 技能提案全文：投影层 defer 掉的 `skillMd` 在这里整份取回（含元数据，幂等）。

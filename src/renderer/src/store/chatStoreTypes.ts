@@ -5,6 +5,9 @@ import type { PlanVisibilitySnapshot } from '@shared/planVisibility';
 import type {
   AntigravityCatalogSnapshot,
   CronRailActResult,
+  MessageHistoryIndex,
+  MessagePageRequest,
+  MessagePageResult,
   OpenerAvailability,
   PiCatalogSnapshot,
   SessionCreateRequest,
@@ -661,6 +664,10 @@ export interface ChatState {
    *  返回切换后的档位（调用方用于 toast）。 */
   toggleFoldProfile(sessionId: string): FoldProfile;
   hydrateSession(id: string, opts?: { force?: boolean }): void;
+  /** 热冷统一分页加载（单页严格 ≤512 KiB；配合 `useSessionPageStore` 维护分页窗口与 `storeRev` 对账）。 */
+  hydrateSessionPage(id: string, req?: MessagePageRequest): Promise<MessagePageResult | null>;
+  /** 加载全史轻索引（回合目录 / 待办计划 / 切引擎前错误 / 赛马锚点，冷会话零常驻污染）。 */
+  loadHistoryIndex(id: string): Promise<MessageHistoryIndex | null>;
   /** 单例防抖预热指定会话（独立 missionWarmUpTimer + WARM_UP_DELAY，不与 selectSession 互相踩踏）。 */
   warmUpSessionDebounced(sessionId: string): void;
   /** 取消总控台挂起的防抖预热（收起输入栏 / 关闭 Quick Zoom / 导航离开时调用）。 */

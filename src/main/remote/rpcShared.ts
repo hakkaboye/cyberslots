@@ -295,13 +295,25 @@ export function msgLang(deps: RpcDeps): 'zh' | 'en' {
   return deps.settings.get().language === 'en' ? 'en' : 'zh';
 }
 
-/** 按 id 取单条 tool_call 的全文正文（两个 RPC 共用；守卫由调用方各自把关）。 */
+/** 按 id 取单条 tool_call / user 的全文正文（两个 RPC 共用；守卫由调用方各自把关）。 */
 export function messageBodyOf(deps: RpcDeps, sessionId: string, messageIdRaw: unknown): RemoteMessageBody {
   const messageId = str(messageIdRaw, 'messageId', 64);
   const msg = deps.sessions
     .getMessages(sessionId)
-    .find((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.id === messageId);
+    .find(
+      (m): m is Extract<UnifiedMessage, { kind: 'tool_call' | 'user' }> =>
+        (m.kind === 'tool_call' || m.kind === 'user') && m.id === messageId,
+    );
   if (!msg) throw new RemoteError(4000, 'message_not_found');
+  if (msg.kind === 'user') {
+    if (msg.selectionsRef && !msg.selections?.length) {
+      const hydrated = deps.sessions.readUserSelectionsSync?.(sessionId, msg);
+      if (hydrated && hydrated.length > 0) {
+        return toRemoteMessageBody({ ...msg, selections: hydrated });
+      }
+    }
+    return toRemoteMessageBody(msg);
+  }
   const progress = msg.content?.progress;
   let effectiveMsg = msg;
   if (progress?.transcriptRef && !progress.transcript?.length) {
@@ -319,7 +331,10 @@ export function messageBodyOf(deps: RpcDeps, sessionId: string, messageIdRaw: un
   const content = effectiveMsg.content;
   if (
     (content?.diffRef && content.diff?.oldText === undefined && content.diff?.newText === undefined) ||
-    (content?.textRef && content.text === undefined)
+    (content?.textRef && content.text === undefined) ||
+    (content?.patchRef && content.patch === undefined) ||
+    (content?.inputRef && content.input === undefined) ||
+    (content?.taskPromptRef && content.taskPrompt === undefined)
   ) {
     const blobs = deps.sessions.readMessageToolBlobsSync?.(sessionId, messageId);
     if (blobs) {
@@ -329,6 +344,9 @@ export function messageBodyOf(deps: RpcDeps, sessionId: string, messageIdRaw: un
           ...content,
           ...(blobs.diff ? { diff: blobs.diff } : {}),
           ...(blobs.text !== undefined ? { text: blobs.text } : {}),
+          ...(blobs.patch !== undefined ? { patch: blobs.patch } : {}),
+          ...(blobs.input !== undefined ? { input: blobs.input } : {}),
+          ...(blobs.taskPrompt !== undefined ? { taskPrompt: blobs.taskPrompt } : {}),
         },
       };
     }

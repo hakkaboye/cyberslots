@@ -3,7 +3,7 @@
  */
 
 import { BrowserWindow, ipcMain } from 'electron';
-import type { AnswerPermissionRequest, MarkReadOptions, OutboxEnqueueRequest, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, TrustCheckRequest, TrustConfirmRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, MarkReadOptions, MessagePageRequest, OutboxEnqueueRequest, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, TrustCheckRequest, TrustConfirmRequest } from '@shared/ipc';
 import { CONFIRM_REBUILD_ERROR_TAG, CONFIRM_REBUILD_REQUIRED_CODE, type SwitchProviderRequest } from '@shared/codexProvider';
 import { IPC } from '@shared/ipc';
 import { isValidTurnChangesMessageId } from '@shared/turnChanges';
@@ -126,6 +126,10 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
     apps.sessionLifecycle.delete(sessionId, opts),
   );
   handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessagesForDesktop(sessionId));
+  handle(IPC.sessionMessagesPage, (_e, sessionId: string, req?: MessagePageRequest) =>
+    sessions.getMessagePage(sessionId, req),
+  );
+  handle(IPC.sessionHistoryIndex, (_e, sessionId: string) => sessions.getHistoryIndex(sessionId));
   handle(IPC.sessionMessagesTail, (_e, sessionId: string, maxTurns?: number) =>
     sessions.getRecentTurnsForDesktop(sessionId, maxTurns),
   );
@@ -134,6 +138,9 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   );
   handle(IPC.sessionMessageToolBlobs, (_e, sessionId: string, messageId: string) =>
     sessions.readMessageToolBlobs(sessionId, messageId),
+  );
+  handle(IPC.sessionMessageBodyGet, (_e, sessionId: string, messageId: string) =>
+    sessions.readMessageBody(sessionId, messageId),
   );
   handle(IPC.sessionSetActive, (_e, sessionId: string | null) => {
     sessions.noteDesktopActiveSession(sessionId ?? undefined);
@@ -145,7 +152,11 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   handle(IPC.sessionExport, async (e, sessionId: string) => {
     const meta = sessions.list().find((m) => m.id === sessionId);
     if (!meta) throw new Error('Session not found');
-    return exportSessionToMarkdown(BrowserWindow.fromWebContents(e.sender) ?? undefined, meta, sessions.getMessages(sessionId));
+    return exportSessionToMarkdown(
+      BrowserWindow.fromWebContents(e.sender) ?? undefined,
+      meta,
+      await sessions.getHydratedMessagesAsync(sessionId),
+    );
   });
   handle(IPC.sessionExportLogs, async (e, sessionId: string) => {
     const meta = sessions.list().find((m) => m.id === sessionId);
@@ -214,7 +225,7 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
     return sessions.turnFileDiff(sessionId, messageId, path);
   });
   handle(IPC.sessionMessageExists, (_e, sessionId: string, messageId: string) =>
-    sessions.messageExists(sessionId, messageId),
+    sessions.messageExistsAsync(sessionId, messageId),
   );
   handle(IPC.sessionUndo, (_e, sessionId: string, messageId: string) =>
     sessions.undoToMessage(sessionId, messageId),

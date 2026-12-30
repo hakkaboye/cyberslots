@@ -30,6 +30,15 @@ import { isTerminalToolStatus } from '@shared/workflowSettle';
 
 import { log } from '../log/logger';
 import { renameWithRetry, writeFileAtomic } from '../util/atomicFile';
+import {
+  collectExtendedSidecarRefs,
+  hasOffloadableExtendedBlobs,
+  hydrateExtendedSidecarsAsync,
+  offloadExtendedMessageBlobs,
+  projectExtendedBlobsForDesktop,
+  resolveExtendedToolBlobsAsync,
+  resolveExtendedToolBlobsWithReaderSync,
+} from './messageBodySidecar';
 
 /** 触发侧车外置与桌面 IPC 延迟下发的转录估算体量下限（16 KiB）。
  *  小转录（几条短过程）留内联零额外文件开销；大转录（数十 KB ~ 数 MB）全部外置。 */
@@ -42,6 +51,9 @@ export const UNOFFLOADED_LARGE_FIELD_MIN_BYTES = 64 * 1024;
 export interface ToolBlobPayload {
   readonly diff?: { readonly path: string; readonly oldText?: string; readonly newText?: string };
   readonly text?: string;
+  readonly patch?: string;
+  readonly input?: string;
+  readonly taskPrompt?: string;
 }
 export const MESSAGE_FIELD_INSPECTION_MAX_DEPTH = 4;
 export const MESSAGE_FIELD_INSPECTION_MAX_NODES = 128;
@@ -117,7 +129,13 @@ const KNOWN_LARGE_TOOL_SUBFIELDS = [
   'findings',
 ] as const;
 
-const OFFLOAD_CONTRACT_LARGE_SUBFIELDS = new Set<string>(['content.diff', 'content.text']);
+const OFFLOAD_CONTRACT_LARGE_SUBFIELDS = new Set<string>([
+  'content.diff',
+  'content.text',
+  'content.patch',
+  'content.input',
+  'content.taskPrompt',
+]);
 
 let lastKnownSubfieldWarnAt = 0;
 
@@ -467,6 +485,9 @@ export async function copyTranscriptSidecars(
     const textRef = msg.content?.textRef?.ref;
     if (isSafeSidecarRef(textRef)) refs.add(textRef);
   }
+  for (const extRef of collectExtendedSidecarRefs(messages)) {
+    refs.add(extRef);
+  }
   if (refs.size === 0) return;
   const fromDir = transcriptSidecarDir(messagesDir, fromSessionId);
   const toDir = transcriptSidecarDir(messagesDir, toSessionId);
@@ -519,7 +540,7 @@ export function isOffloadableToolText(
   return typeof msg.content?.text === 'string' && msg.content.text.length >= minBytes;
 }
 
-/** 消息数组是否包含可外置的终态大 `content.diff` / `content.text`。 */
+/** 消息数组是否包含可外置的终态大 `content.diff` / `content.text` / `patch` / `input` / `taskPrompt` 或用户大 `selections`。 */
 export function hasOffloadableToolBlobs(
   messages: readonly UnifiedMessage[],
   minBytes: number = OFFLOAD_TOOL_BLOB_MIN_BYTES,
@@ -527,7 +548,7 @@ export function hasOffloadableToolBlobs(
   for (const msg of messages) {
     if (isOffloadableToolDiff(msg, minBytes) || isOffloadableToolText(msg, minBytes)) return true;
   }
-  return false;
+  return hasOffloadableExtendedBlobs(messages, minBytes);
 }
 
 /**
@@ -682,12 +703,27 @@ function asValidToolDiff(raw: unknown): ToolBlobPayload['diff'] | undefined {
 function finalizeToolBlobs(
   diff: ToolBlobPayload['diff'] | undefined,
   text: string | undefined,
+  ext?: { readonly patch?: string; readonly input?: string; readonly taskPrompt?: string },
 ): ToolBlobPayload | undefined {
-  if (diff === undefined && text === undefined) return undefined;
-  return { ...(diff ? { diff } : {}), ...(text !== undefined ? { text } : {}) };
+  if (
+    diff === undefined &&
+    text === undefined &&
+    ext?.patch === undefined &&
+    ext?.input === undefined &&
+    ext?.taskPrompt === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(diff ? { diff } : {}),
+    ...(text !== undefined ? { text } : {}),
+    ...(ext?.patch !== undefined ? { patch: ext.patch } : {}),
+    ...(ext?.input !== undefined ? { input: ext.input } : {}),
+    ...(ext?.taskPrompt !== undefined ? { taskPrompt: ext.taskPrompt } : {}),
+  };
 }
 
-/** 从消息列表按 id 异步还原单张工具卡的外置 `content.diff` / `content.text`（支持内联与外置侧车，数据零截断）。 */
+/** 从消息列表按 id 异步还原单张工具卡的外置 `content.diff` / `content.text` / `patch` / `input` / `taskPrompt`（数据零截断）。 */
 export async function resolveToolBlobsAsync(
   messagesDir: string,
   sessionId: string,
@@ -712,10 +748,11 @@ export async function resolveToolBlobsAsync(
     const raw = await readToolBlobSidecarAsync(messagesDir, sessionId, content.textRef.ref);
     if (typeof raw === 'string') text = raw;
   }
-  return finalizeToolBlobs(diff, text);
+  const ext = await resolveExtendedToolBlobsAsync(messagesDir, sessionId, content);
+  return finalizeToolBlobs(diff, text, ext);
 }
 
-/** 从消息列表按 id 同步还原单张工具卡的外置 `content.diff` / `content.text`（供手机端 `session.messageBody` 等同步路径）。 */
+/** 从消息列表按 id 同步还原单张工具卡的外置 `content.diff` / `content.text` / `patch` / `input` / `taskPrompt`（供手机端同步路径）。 */
 export function resolveToolBlobsSync(
   messagesDir: string,
   sessionId: string,
@@ -740,18 +777,19 @@ export function resolveToolBlobsSync(
     const raw = readToolBlobSidecarSync(messagesDir, sessionId, content.textRef.ref);
     if (typeof raw === 'string') text = raw;
   }
-  return finalizeToolBlobs(diff, text);
+  const ext = resolveExtendedToolBlobsWithReaderSync(
+    (ref) => readToolBlobSidecarSync(messagesDir, sessionId, ref),
+    content,
+  );
+  return finalizeToolBlobs(diff, text, ext);
 }
 
-/** 串联执行终态大 `content.diff`/`content.text` 外置，并将结果合并进前置转录外置映射。 */
-export async function offloadTerminalToolBlobsAndMerge(
-  messagesDir: string,
-  sessionId: string,
+function mergeOffloadResults(
   prior: OffloadTranscriptResult,
-): Promise<OffloadTranscriptResult> {
-  const blobsOffloaded = await offloadTerminalToolBlobs(messagesDir, sessionId, prior.messages);
+  next: OffloadTranscriptResult,
+): OffloadTranscriptResult {
   const replacements = new Map(prior.replacements);
-  for (const [origMsg, blobSlim] of blobsOffloaded.replacements) {
+  for (const [origMsg, nextSlim] of next.replacements) {
     let matchedOrig = origMsg;
     for (const [k, v] of prior.replacements) {
       if (v === origMsg) {
@@ -759,14 +797,26 @@ export async function offloadTerminalToolBlobsAndMerge(
         break;
       }
     }
-    replacements.set(matchedOrig, blobSlim);
+    replacements.set(matchedOrig, nextSlim);
   }
   return {
-    messages: blobsOffloaded.messages,
+    messages: next.messages,
     replacements,
-    offloadedCards: prior.offloadedCards + blobsOffloaded.offloadedCards,
-    offloadedBytes: prior.offloadedBytes + blobsOffloaded.offloadedBytes,
+    offloadedCards: prior.offloadedCards + next.offloadedCards,
+    offloadedBytes: prior.offloadedBytes + next.offloadedBytes,
   };
+}
+
+/** 串联执行终态大 `diff`/`text`/`patch`/`input`/`taskPrompt` 与用户大 `selections` 外置，并合并进前置映射。 */
+export async function offloadTerminalToolBlobsAndMerge(
+  messagesDir: string,
+  sessionId: string,
+  prior: OffloadTranscriptResult,
+): Promise<OffloadTranscriptResult> {
+  const blobsOffloaded = await offloadTerminalToolBlobs(messagesDir, sessionId, prior.messages);
+  const merged = mergeOffloadResults(prior, blobsOffloaded);
+  const extOffloaded = await offloadExtendedMessageBlobs(messagesDir, sessionId, merged.messages);
+  return mergeOffloadResults(merged, extOffloaded);
 }
 
 /**
@@ -825,7 +875,7 @@ export function projectMessagesForDesktop(
     out ??= messages.slice();
     out[i] = { ...msg, content: nextContent };
   }
-  return out ?? messages.slice();
+  return projectExtendedBlobsForDesktop(out ?? messages.slice(), blobMinBytes);
 }
 
 /**
@@ -892,7 +942,9 @@ export async function hydrateMessagesTranscriptsAsync(
     if (predicate && !predicate(msg)) continue;
     targets.push({ index: i, msg, progress, ref });
   }
-  if (targets.length === 0) return messages as UnifiedMessage[];
+  if (targets.length === 0) {
+    return predicate ? (messages as UnifiedMessage[]) : hydrateExtendedSidecarsAsync(messagesDir, sessionId, messages);
+  }
   const loaded = await Promise.all(
     targets.map((t) => readTranscriptSidecarAsync(messagesDir, sessionId, t.ref)),
   );
@@ -911,7 +963,8 @@ export async function hydrateMessagesTranscriptsAsync(
       },
     };
   }
-  return out ?? (messages as UnifiedMessage[]);
+  const result = out ?? (messages as UnifiedMessage[]);
+  return predicate ? result : hydrateExtendedSidecarsAsync(messagesDir, sessionId, result);
 }
 
 /** 选择性还原指定外置卡片的转录（供 Antigravity hydrateSubagents / 历史变更补采 / 未完成交接等少数主进程路径使用）。 */

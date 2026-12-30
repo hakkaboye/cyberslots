@@ -1,7 +1,7 @@
 import { resolveTrustTargetCwd } from '@shared/customAcp';
 import { isCustomAcpEngine } from '@shared/engines';
 import type { EngineSwitchPlan, PermissionMode, SessionMeta, UnifiedMessage } from '@shared/types';
-import type { SessionSubagentModelResult } from '@shared/ipc';
+import type { MessageHistoryIndex, MessagePageRequest, MessagePageResult, SessionSubagentModelResult } from '@shared/ipc';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import { isConfirmRebuildError } from '@shared/codexProvider';
 import { sidechatPromoteFingerprint } from '@shared/sidechatMessages';
@@ -43,6 +43,7 @@ import { makeShellView } from './shellRoute';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { confirmPendingMessages } from './pendingMessages';
 import { syncPlanVisibilityMap } from './chatStorePlanVisibility';
+import { useSessionPageStore } from './chatStorePageState';
 import { captureInteractionRequestTime } from './interactionStateStore';
 import { inheritDerivedSessionMemory } from './sessionMemoryLifecycle';
 import { markSessionMemoryLive } from './rightPanelMemoryStore';
@@ -82,6 +83,8 @@ export function resetCodexProviderCatalogLoaderForTest(): void {
 export type ChatSessionActions = Pick<
   ChatState,
   | 'hydrateSession'
+  | 'hydrateSessionPage'
+  | 'loadHistoryIndex'
   | 'forkToEngine'
   | 'forkSession'
   | 'adoptBranchedSession'
@@ -443,6 +446,7 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
             return { dropped, overflowSeed };
           };
           const { dropped, overflowSeed } = commit(messages);
+          useSessionPageStore.getState().clearSession(id);
           if (overflowSeed) clearOverflowDismissIfResolved(set, get, id, overflowSeed);
           touchHistory(id);
           scheduleEvictSessionHistories(set, get);
@@ -471,6 +475,70 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
             mutateUi(set, id, (ui) => ({ ...ui, hydrateError: detail || fallback }));
           }
         });
+    },
+
+    async hydrateSessionPage(id: string, req?: MessagePageRequest): Promise<MessagePageResult | null> {
+      const pageFn = window.cyberslots?.sessionMessagesPage;
+      if (typeof pageFn !== 'function') {
+        get().hydrateSession(id, { force: true });
+        return null;
+      }
+      const meta = get().sessions.find((m) => m.id === id);
+      try {
+        const page = await pageFn(id, req);
+        if (!get().sessions.some((m) => m.id === id)) return null;
+        const cardSummary = extractSessionCardSummary(page.messages);
+        const pendingRequest = findPendingRequest(page.messages);
+        const persistedIds = new Set(page.messages.map((m) => m.id));
+        useSessionPageStore.getState().setPage(id, page);
+        set((s) => {
+          const nextPlanVisibility = syncPlanVisibilityMap(
+            s.planVisibilityBySession,
+            id,
+            s.ui[id]?.messages,
+            page.messages,
+          );
+          return {
+            ...confirmPendingMessages(s, id, persistedIds),
+            ui: {
+              ...s.ui,
+              [id]: {
+                ...seedMetaMode(s.ui[id], meta),
+                messages: page.messages,
+                hydrated: true,
+                hydrateError: undefined,
+                planProgress: cardSummary.plan,
+                pendingRequest,
+                cardSummary,
+              },
+            },
+            ...(nextPlanVisibility !== s.planVisibilityBySession
+              ? { planVisibilityBySession: nextPlanVisibility }
+              : {}),
+          };
+        });
+        bumpFileToolTick(id);
+        touchHistory(id);
+        scheduleEvictSessionHistories(set, get);
+        return page;
+      } catch (err) {
+        rlog.warn('chat', 'sessionMessagesPage ipc failed', { sessionId: id, err: stripIpcError(err) });
+        throw err;
+      }
+    },
+
+    async loadHistoryIndex(id: string): Promise<MessageHistoryIndex | null> {
+      const idxFn = window.cyberslots?.sessionHistoryIndex;
+      if (typeof idxFn !== 'function') return null;
+      try {
+        const index = await idxFn(id);
+        if (!get().sessions.some((m) => m.id === id)) return null;
+        useSessionPageStore.getState().setHistoryIndex(id, index);
+        return index;
+      } catch (err) {
+        rlog.warn('chat', 'sessionHistoryIndex ipc failed', { sessionId: id, err: stripIpcError(err) });
+        return null;
+      }
     },
 
     async forkToEngine(id, engine, opts) {

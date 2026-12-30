@@ -14,7 +14,7 @@ import {
   applyPrependSnapshot,
   capturePrependSnapshot,
   type PrependSnapshot,
-} from '../mission/prependScrollAnchor';
+} from './mission/prependScrollAnchor';
 
 export interface WindowAnchorGuardProps {
   enabled: boolean;

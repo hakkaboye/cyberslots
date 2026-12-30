@@ -1,6 +1,7 @@
 /**
- * useDeferredToolBlobs — 桌面工具卡（EditCard / ShellCard / ToolLine）外置 `diffRef` / `textRef`
- * 按需懒加载 Hook（数据层零截断，仅在展开态首次触发 IPC 回取完整正文）。
+ * useDeferredToolBlobs — 桌面工具卡（EditCard / ShellCard / ToolLine / TaskCard）外置
+ * `diffRef` / `textRef` / `patchRef` / `inputRef` / `taskPromptRef` 按需懒加载 Hook
+ * （数据层零截断，仅在展开态首次触发 IPC 回取完整正文）。
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -14,10 +15,26 @@ type DeferredDiff = { path: string; oldText?: string; newText?: string };
 export interface DeferredToolBlobsResult {
   readonly hasDeferredDiff: boolean;
   readonly hasDeferredText: boolean;
+  readonly hasDeferredPatch: boolean;
+  readonly hasDeferredInput: boolean;
+  readonly hasDeferredTaskPrompt: boolean;
   readonly diff: DeferredDiff | undefined;
   readonly text: string | undefined;
+  readonly patch: string | undefined;
+  readonly input: string | undefined;
+  readonly taskPrompt: string | undefined;
   readonly loading: boolean;
   readonly error: boolean;
+}
+
+interface HydratedBlobState {
+  identity: string;
+  status: 'idle' | 'loading' | 'loaded' | 'error';
+  diff?: DeferredDiff;
+  text?: string;
+  patch?: string;
+  input?: string;
+  taskPrompt?: string;
 }
 
 export function useDeferredToolBlobs(
@@ -30,33 +47,52 @@ export function useDeferredToolBlobs(
   const c = msg.content;
   const diffRef = isSidecarBlobRef(c?.diffRef) ? c.diffRef.ref : undefined;
   const textRef = isSidecarBlobRef(c?.textRef) ? c.textRef.ref : undefined;
+  const patchRef = isSidecarBlobRef(c?.patchRef) ? c.patchRef.ref : undefined;
+  const inputRef = isSidecarBlobRef(c?.inputRef) ? c.inputRef.ref : undefined;
+  const taskPromptRef = isSidecarBlobRef(c?.taskPromptRef) ? c.taskPromptRef.ref : undefined;
 
   const hasDeferredDiff = Boolean(
     diffRef && c?.diff?.oldText === undefined && c?.diff?.newText === undefined,
   );
   const hasDeferredText = Boolean(textRef && c?.text === undefined);
-  const needsFetch = Boolean(resolvedSessionId && (hasDeferredDiff || hasDeferredText));
-  const identity = `${resolvedSessionId ?? ''}\0${msg.id}\0${diffRef ?? ''}\0${textRef ?? ''}`;
+  const hasDeferredPatch = Boolean(patchRef && c?.patch === undefined);
+  const hasDeferredInput = Boolean(inputRef && c?.input === undefined);
+  const hasDeferredTaskPrompt = Boolean(taskPromptRef && c?.taskPrompt === undefined);
+  const needsFetch = Boolean(
+    resolvedSessionId &&
+      (hasDeferredDiff || hasDeferredText || hasDeferredPatch || hasDeferredInput || hasDeferredTaskPrompt),
+  );
+  const identity = `${resolvedSessionId ?? ''}\0${msg.id}\0${diffRef ?? ''}\0${textRef ?? ''}\0${patchRef ?? ''}\0${inputRef ?? ''}\0${taskPromptRef ?? ''}`;
 
-  const [state, setState] = useState<{
-    identity: string;
-    status: 'idle' | 'loading' | 'loaded' | 'error';
-    diff?: DeferredDiff;
-    text?: string;
-  }>({ identity: '', status: 'idle' });
+  const [state, setState] = useState<HydratedBlobState>({ identity: '', status: 'idle' });
   const loadedIdentityRef = useRef('');
 
   useEffect(() => {
     if (!open || !needsFetch || !resolvedSessionId) return;
     if (loadedIdentityRef.current === identity) return;
-    const fetchFn = window.cyberslots?.sessionMessageToolBlobs;
-    if (typeof fetchFn !== 'function') {
+    const bodyGetFn = window.cyberslots?.sessionMessageBodyGet;
+    const toolBlobsFn = window.cyberslots?.sessionMessageToolBlobs;
+    if (typeof bodyGetFn !== 'function' && typeof toolBlobsFn !== 'function') {
       setState({ identity, status: 'error' });
       return;
     }
     let alive = true;
     setState({ identity, status: 'loading' });
-    void fetchFn(resolvedSessionId, msg.id)
+    const req =
+      typeof bodyGetFn === 'function'
+        ? bodyGetFn(resolvedSessionId, msg.id).then((res) =>
+            res
+              ? {
+                  diff: res.body.diff,
+                  text: res.body.text,
+                  patch: res.body.patch,
+                  input: res.body.input,
+                  taskPrompt: res.body.taskPrompt,
+                }
+              : null,
+          )
+        : toolBlobsFn!(resolvedSessionId, msg.id);
+    void req
       .then((res) => {
         if (!alive) return;
         loadedIdentityRef.current = identity;
@@ -64,7 +100,15 @@ export function useDeferredToolBlobs(
           setState({ identity, status: 'error' });
           return;
         }
-        setState({ identity, status: 'loaded', diff: res.diff, text: res.text });
+        setState({
+          identity,
+          status: 'loaded',
+          diff: res.diff,
+          text: res.text,
+          patch: res.patch,
+          input: res.input,
+          taskPrompt: res.taskPrompt,
+        });
       })
       .catch(() => {
         if (!alive) return;
@@ -81,12 +125,21 @@ export function useDeferredToolBlobs(
       ? c.diff
       : (matched?.diff ?? c?.diff);
   const resolvedText = c?.text !== undefined ? c.text : matched?.text;
+  const resolvedPatch = c?.patch !== undefined ? c.patch : matched?.patch;
+  const resolvedInput = c?.input !== undefined ? c.input : matched?.input;
+  const resolvedTaskPrompt = c?.taskPrompt !== undefined ? c.taskPrompt : matched?.taskPrompt;
 
   return {
     hasDeferredDiff,
     hasDeferredText,
+    hasDeferredPatch,
+    hasDeferredInput,
+    hasDeferredTaskPrompt,
     diff: resolvedDiff,
     text: resolvedText,
+    patch: resolvedPatch,
+    input: resolvedInput,
+    taskPrompt: resolvedTaskPrompt,
     loading: Boolean(open && needsFetch && matched?.status === 'loading'),
     error: Boolean(open && needsFetch && matched?.status === 'error'),
   };

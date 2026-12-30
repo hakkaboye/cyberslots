@@ -20,7 +20,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
-import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState, WorkflowAgentTranscript } from '@shared/types';
+import { isSidecarBlobRef, type SubagentTranscriptEntry, type UnifiedMessage, type WorkflowAgentState, type WorkflowAgentTranscript } from '@shared/types';
 import { agentStateOfToolStatus } from '@shared/agentState';
 import { swarmMemberWorkflowState } from '@shared/swarmRail';
 import { hasToolCallFallbackSettled, isToolCallActive } from '@shared/toolCallActivity';
@@ -235,6 +235,52 @@ export default function ExecTranscriptModalHost({
   const [deferredRetryNonce, setDeferredRetryNonce] = useState(0);
   const deferredLoadedRef = useRef<{ identity: string; ref: string; retryNonce: number } | null>(null);
 
+  const taskPromptRef =
+    kind === 'task' && !legacyBatch && !msg?.content?.taskPrompt && isSidecarBlobRef(msg?.content?.taskPromptRef)
+      ? msg.content.taskPromptRef.ref
+      : undefined;
+  const taskTextRef =
+    kind === 'task' && !legacyBatch && msg?.content?.text === undefined && isSidecarBlobRef(msg?.content?.textRef)
+      ? msg.content.textRef.ref
+      : undefined;
+  const taskBlobIdentity =
+    mine && msgId && (taskPromptRef || taskTextRef)
+      ? `${sessionId}|${msgId}|tp:${taskPromptRef ?? ''}|tx:${taskTextRef ?? ''}`
+      : '';
+  const [deferredBlobs, setDeferredBlobs] = useState<{
+    identity: string;
+    taskPrompt?: string;
+    text?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!taskBlobIdentity || !msgId) {
+      setDeferredBlobs(null);
+      return;
+    }
+    const bodyGetFn = window.cyberslots?.sessionMessageBodyGet;
+    const toolBlobsFn = window.cyberslots?.sessionMessageToolBlobs;
+    if (typeof bodyGetFn !== 'function' && typeof toolBlobsFn !== 'function') return;
+    let cancelled = false;
+    const req =
+      typeof bodyGetFn === 'function'
+        ? bodyGetFn(sessionId, msgId).then((res) =>
+            res ? { taskPrompt: res.body.taskPrompt, text: res.body.text } : null,
+          )
+        : toolBlobsFn!(sessionId, msgId).then((res) =>
+            res ? { taskPrompt: res.taskPrompt, text: res.text } : null,
+          );
+    void req
+      .then((res) => {
+        if (cancelled || !res) return;
+        setDeferredBlobs({ identity: taskBlobIdentity, taskPrompt: res.taskPrompt, text: res.text });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [taskBlobIdentity, sessionId, msgId]);
+
   // task 卡外置转录按需读取：仅在打开 ⤢ 大窗且需要回退读取侧车时拉取，关窗立即释放。
   useEffect(() => {
     if (!shouldFetchDeferred || !taskDeferredRef || !msgId) {
@@ -399,7 +445,8 @@ export default function ExecTranscriptModalHost({
         ) as ReactNode,
       };
     }
-    const summary = msg.content?.text;
+    const matchedBlobs = deferredBlobs && deferredBlobs.identity === taskBlobIdentity ? deferredBlobs : undefined;
+    const summary = matchedBlobs?.text ?? msg.content?.text;
     if (kind === 'task') {
       const deferredMatches = Boolean(
         deferredLive &&
@@ -456,7 +503,9 @@ export default function ExecTranscriptModalHost({
         notice = t('workflowProcessUnavailable');
       }
       const entries = full ?? liveEntries;
-      const taskPrompt = dataFor?.taskPrompt ?? (legacyBatch ? undefined : msg.content?.taskPrompt);
+      const taskPrompt =
+        dataFor?.taskPrompt ??
+        (legacyBatch ? undefined : (matchedBlobs?.taskPrompt ?? msg.content?.taskPrompt));
       const receipt = legacyBatch ? false : msg.content?.receipt;
       const effectiveSummary = legacyBatch ? undefined : summary;
       const events = legacyBatch ? [] : (msg.content?.progress?.events ?? []);
@@ -472,8 +521,10 @@ export default function ExecTranscriptModalHost({
         bgTracking: msg.content?.bgTracking,
         bgFallbackSettled: msg.content?.bgFallbackSettled,
         taskPrompt,
+        taskPromptDeferred: Boolean(taskPromptRef && !taskPrompt),
         taskPromptMissing: msg.content?.taskPromptMissing,
         summary: effectiveSummary,
+        detailDeferred: Boolean(taskTextRef && !effectiveSummary),
         durationMs: msg.durationMs,
         progressLine: msg.content?.progress?.line,
         activity: msg.content?.progress?.activity,
@@ -631,6 +682,10 @@ export default function ExecTranscriptModalHost({
     hasInlineTranscript,
     swarmMember,
     deferredLive,
+    deferredBlobs,
+    taskBlobIdentity,
+    taskPromptRef,
+    taskTextRef,
     taskDeferredRef,
     taskDeferredIdentity,
     shouldFetchDeferred,

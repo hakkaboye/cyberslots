@@ -26,10 +26,16 @@ import { rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import type { SessionMessagesTailResult } from '@shared/ipc';
+import type {
+  MessageBodyResult,
+  MessageHistoryIndex,
+  MessagePageRequest,
+  MessagePageResult,
+} from '@shared/messagePage';
 import { foldMessages, tryFoldTailAppend, type FoldCtx } from '@shared/messageFold';
 import { diffMessages, MessageDigestAccumulator, type MessageOp } from '@shared/messageOps';
 import { sliceRecentTurns } from '@shared/turnSlice';
-import type { EngineEvent, SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
+import type { ChatSelection, EngineEvent, SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
 import { PerfBudgetViolationError } from '@shared/channelPerfPolicy';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
 import { perfLoggingEnabled } from '@shared/perfBudgets';
@@ -114,6 +120,7 @@ import {
   projectMessagesForDesktop,
   readTranscriptSidecarAsync,
   readTranscriptSidecarSync,
+  readToolBlobSidecarSync,
   rehydrateToolCardForFoldSync,
   resolveToolBlobsAsync,
   resolveToolBlobsSync,
@@ -121,6 +128,24 @@ import {
   type ToolBlobPayload,
   type ToolCallMsg,
 } from './transcriptSidecar';
+import {
+  hydrateUserSelectionsAsync,
+  hydrateUserSelectionsWithReaderSync,
+} from './messageBodySidecar';
+import {
+  writeColdIndexAfterSnapshotAsync,
+  type MessageByteOffset,
+} from './messageColdIndex';
+import { MessageHistoryIndexService, type MessageHistoryIndexHost } from './messageHistoryIndex';
+import {
+  hasMessagesColdAwareAsync,
+  lastMessageColdAwareAsync,
+  messageExistsColdAwareAsync,
+  readMessageBodyColdAwareAsync,
+  readMessagePageAsync,
+  residentSummaryFrom,
+  type MessagePageHost,
+} from './messagePageReader';
 
 export type { MessageLoadReconcile, MessageStartupFacts };
 
@@ -238,6 +263,16 @@ export class MessageStore {
   ) {}
 
   private readonly states = new Map<string, SessionState>();
+  private readonly historyIndexService = new MessageHistoryIndexService();
+  private readonly pageHost: MessagePageHost & MessageHistoryIndexHost = {
+    messagesDir: () => this.dir(),
+    snapshotFile: (sessionId) => this.snapshotFile(sessionId),
+    journalFile: (sessionId) => this.journalFile(sessionId),
+    isDeleting: (sessionId) => this.deleting.has(sessionId),
+    peekResident: (sessionId) => this.states.get(sessionId),
+    readMessagesStampAsync: (sessionId) => this.readMessagesStampAsync(sessionId),
+    readMessagesColdAsync: (sessionId) => this.readMessagesColdAsync(sessionId),
+  };
 
   /** 常驻上限（双闸：会话数 + 字节预算）。字节闸是主闸 —— 单会话可达数十 MB，
    *  只按条数封顶挡不住「24 个大会话 = 1GB」这种形态（本机实测 514 快照 1283MB）。
@@ -338,6 +373,62 @@ export class MessageStore {
     const st = await this.stateAsync(sessionId);
     if (cold) this.noteColdLoad(sessionId, startedAt, st);
     return projectMessagesForDesktop(st.messages);
+  }
+
+  /** 热冷统一消息分页读取（严格 ≤512 KiB，冷态不污染常驻缓存）。 */
+  getMessagePageAsync(sessionId: string, req?: MessagePageRequest): Promise<MessagePageResult> {
+    return readMessagePageAsync(this.pageHost, sessionId, req);
+  }
+
+  /** 全史轻索引读取（有界 LRU 缓存，冷态不触发同步读盘与常驻污染）。 */
+  getHistoryIndexAsync(sessionId: string): Promise<MessageHistoryIndex> {
+    return this.historyIndexService.readAsync(this.pageHost, sessionId);
+  }
+
+  /** 按需异步读取单条消息的完整外置正文（工具卡/用户选区/超大文本统一通道）。 */
+  readMessageBodyAsync(sessionId: string, messageId: string): Promise<MessageBodyResult | undefined> {
+    return readMessageBodyColdAwareAsync(this.pageHost, sessionId, messageId);
+  }
+
+  /** 冷态感知的消息存在性查询（零同步读盘、零常驻污染）。 */
+  messageExistsAsync(sessionId: string, messageId: string): Promise<boolean> {
+    return messageExistsColdAwareAsync(this.pageHost, sessionId, messageId);
+  }
+
+  /** 非驻留异步检查会话是否存在消息。 */
+  hasMessagesAsync(sessionId: string): Promise<boolean> {
+    return hasMessagesColdAwareAsync(this.pageHost, sessionId);
+  }
+
+  /** 非驻留异步读取会话最后一条消息。 */
+  lastMessageAsync(sessionId: string): Promise<UnifiedMessage | undefined> {
+    return lastMessageColdAwareAsync(this.pageHost, sessionId);
+  }
+
+  /** 按需同步读取单条用户消息的外置选区（供手机端 `session.messageBody` 复用）。 */
+  readUserSelectionsSync(
+    sessionId: string,
+    msg: Extract<UnifiedMessage, { kind: 'user' }>,
+  ): ChatSelection[] | undefined {
+    return hydrateUserSelectionsWithReaderSync(
+      (ref) => readToolBlobSidecarSync(this.dir(), sessionId, ref),
+      msg,
+    );
+  }
+
+  /** 按需异步读取单条用户消息的外置选区（供 `undoToMessage` 复用）。 */
+  hydrateUserSelectionsAsync(
+    sessionId: string,
+    msg: Extract<UnifiedMessage, { kind: 'user' }>,
+  ): Promise<ChatSelection[] | undefined> {
+    return hydrateUserSelectionsAsync(this.dir(), sessionId, msg);
+  }
+
+  /** 非阻塞读取驻留会话轻摘要（供 `EngineEventEnvelope` 附带 `storeRev`/`totalCount`/`tailId`）。 */
+  residentSummaryOfIfResident(
+    sessionId: string,
+  ): { storeRev: number; totalCount: number; tailId: string | null } | undefined {
+    return residentSummaryFrom(this.states.get(sessionId));
   }
 
   /** 实况卡片专用轻量尾段读取：只返最近 `maxTurns`（默认 2）轮消息，冷态局部读文件尾且不污染常驻缓存。 */
@@ -1216,8 +1307,9 @@ export class MessageStore {
         if (this.states.get(sessionId) === st) this.states.delete(sessionId);
       }
       this.metaIndex?.delete(sessionId);
+      this.historyIndexService.invalidate(sessionId);
       const base = this.snapshotFile(sessionId).replace(/\.json$/, '');
-      for (const f of [`${base}.json`, `${base}.journal.jsonl`, `${base}.undo-bak.json`]) {
+      for (const f of [`${base}.json`, `${base}.journal.jsonl`, `${base}.undo-bak.json`, `${base}.idx.json`]) {
         try {
           await rm(f, { force: true });
         } catch (err) {
@@ -2143,7 +2235,19 @@ export class MessageStore {
     mkdirSync(this.dir(), { recursive: true });
     const t0 = performance.now();
     const snapFile = this.snapshotFile(sessionId);
-    const writeRes = await writeJsonArrayAtomic(snapFile, messages);
+    const offsets: MessageByteOffset[] = new Array(messages.length);
+    const writeRes = await writeJsonArrayAtomic(snapFile, messages, {
+      onItemOffset: (index, byteStart, byteEnd) => {
+        offsets[index] = { byteStart, byteEnd };
+      },
+    });
+    await writeColdIndexAfterSnapshotAsync({
+      sessionId,
+      snapFile,
+      messages,
+      offsets,
+      reconcile: this.reconcile,
+    });
     this.bumpStateGen(sessionId);
     const stringifyMs = writeRes.stringifyMs;
     const writeMs = performance.now() - t0;

@@ -57,6 +57,7 @@ import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverForEngine } from '../compactionHistory';
 import { forkIdentityForMeta } from '../historySeed';
 import type { MessageStore } from '../messageStore';
+import { hydrateUserSelectionsAsync } from '../messageBodySidecar';
 import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
@@ -1319,10 +1320,15 @@ export class SessionLifecycleOpsCoordinator {
       });
 
       completed = true;
+      const hydratedSelections = await hydrateUserSelectionsAsync(
+        join(this.host.userDataDir, 'messages'),
+        sessionId,
+        target,
+      );
       return {
         text: target.text,
         attachments: target.attachments,
-        selections: target.selections,
+        selections: hydratedSelections,
         sentAsGoal: target.sentAsGoal,
         xagentDispatch: target.xagentDispatch,
         ...(target.sessionLinks?.length ? { sessionLinks: target.sessionLinks } : {}),

@@ -43,7 +43,7 @@ export function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
   const c = msg.content;
   const fullPath = msg.locations?.[0] ?? msg.title;
   const file = fullPath.split(/[\\/]/).pop() ?? fullPath;
-  const hasDetail = !active && !!(c?.patch || c?.diff || c?.diffRef || c?.text || c?.textRef || c?.bgFallbackSettled);
+  const hasDetail = !active && !!(c?.patch || c?.patchRef || c?.diff || c?.diffRef || c?.text || c?.textRef || c?.bgFallbackSettled);
   const blobs = useDeferredToolBlobs(sessionId, msg, open);
   const counts = useMemo(() => (active ? null : editChangeCounts(c)), [active, c]);
   const isWork = useChatStore((s) => s.sessions.find((x) => x.id === sessionId)?.chatMode === 'work');
@@ -129,8 +129,17 @@ export function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
       <Collapsible open={open && hasDetail}>
         <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
           {c?.bgFallbackSettled && <p className="mb-2 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>}
-          {c?.patch ? (
-            <PatchView patch={c.patch} />
+          {c?.patch || c?.patchRef ? (
+            blobs.patch ? (
+              <PatchView patch={blobs.patch} />
+            ) : blobs.loading ? (
+              <div className="flex items-center gap-1.5 py-1 text-[11px] text-ink-faint">
+                <BrandSpinner size={12} />
+                <span>{t('loading')}</span>
+              </div>
+            ) : blobs.error ? (
+              <p className="text-[11px] text-err">{t('readFailed')}</p>
+            ) : null
           ) : c?.diff || c?.diffRef ? (
             blobs.diff && (blobs.diff.oldText !== undefined || blobs.diff.newText !== undefined) ? (
               <DiffView oldText={blobs.diff.oldText} newText={blobs.diff.newText} path={blobs.diff.path} />

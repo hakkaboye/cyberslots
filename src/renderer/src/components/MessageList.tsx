@@ -75,7 +75,7 @@ import {
   UserBubbleStatusContext,
 } from './stream/MessageContexts';
 import { WorkedRow } from './stream/WorkedRow';
-import { WindowAnchorGuard } from './stream/WindowAnchorGuard';
+import { WindowAnchorGuard } from './WindowAnchorGuard';
 import { BrandSpinner } from './brand';
 import {
   collapseSnapshotRuns,
