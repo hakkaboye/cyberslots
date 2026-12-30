@@ -204,18 +204,22 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
     designateStrategy = rawStrategy as RaceAdoptStrategy;
   }
   const designateComment = typeof params.designateComment === 'string' ? params.designateComment.trim().slice(0, 2000) : undefined;
-  let maxRepairRounds: number = sanitizeRaceMaxRepairRounds(defaults.defaultMaxRepairRounds);
+  const hasRepairLoop = flowSpec.loopEdge !== undefined;
+  let maxRepairRounds: number = hasRepairLoop
+    ? sanitizeRaceMaxRepairRounds(defaults.defaultMaxRepairRounds)
+    : 0;
   if (params.maxRepairRounds !== undefined) {
     const rawRounds = params.maxRepairRounds;
+    const minRounds = hasRepairLoop ? 1 : 0;
     if (
       typeof rawRounds !== 'number' ||
       !Number.isInteger(rawRounds) ||
       !(RACE_MAX_REPAIR_OPTIONS as readonly number[]).includes(rawRounds) &&
-        (rawRounds < 1 || rawRounds > 20)
+        (rawRounds < minRounds || rawRounds > 20)
     ) {
       throw new RemoteError(-32602, 'invalid_params: maxRepairRounds');
     }
-    maxRepairRounds = rawRounds;
+    maxRepairRounds = hasRepairLoop ? rawRounds : 0;
   }
 
   const activeRoles = participatingRoles({ mode: workflowMode, roles: cfg });
