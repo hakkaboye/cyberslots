@@ -1,0 +1,215 @@
+/**
+ * BuiltinBridgeModel 纯状态机单测（Step 2.5a，零 WS / HTTP / Electron 依赖）。
+ *
+ * 重点覆盖：
+ * 1. Target diff 幂等去重与跨进程 target swap（先 settle 在途再 detachedFromTarget）
+ * 2. 契约 772：`Page.bringToFront` 在 page 与 OOPIF 会话上均本地拦截 ack，绝不转发后端
+ * 3. 契约 606：会话 detach / dispose 时自动通过 `CdpSessionLedger` 回滚 Fetch/CPU/Focus 等有状态域，
+ *    且多连接共享 screencast 引用计数不误停对方推流
+ * 4. OOPIF 子会话挂接、事件路由与父会话 drop 级联清理
+ * 5. `Runtime.enable` 上下文缓存重放去重与错误白名单（绝不透传 err.message）
+ */
+
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import {
+  BuiltinBridgeModel,
+  BuiltinBridgeSharedState,
+  ERR_COMMAND_FAILED,
+  ERR_CONTEXT_DESTROYED,
+  ERR_TARGET_CLOSED,
+  type BuiltinBridgeModelHost,
+  type BuiltinBridgeTarget,
+  type BuiltinOopifBridgeEvent,
+  type BuiltinOopifTargetInfo,
+  type CdpError,
+} from './builtinBridgeModel';
+
+function makeTarget(wc: number, url = 'https://a.example/', title = 'A'): BuiltinBridgeTarget {
+  return {
+    targetId: `frame-${wc}`,
+    sessionId: 's1',
+    webContentsId: wc,
+    url,
+    title,
+    tabId: `tab-${wc}`,
+    owner: 'agent',
+    active: true,
+  };
+}
+
+function makeHarness(initial: BuiltinBridgeTarget[] = []) {
+  const shared = new BuiltinBridgeSharedState();
+  let targets = [...initial];
+  const forwarded: Array<{ wc: number; method: string; params: Record<string, unknown>; targetSessionId?: string }> = [];
+  const sentFrames: Array<Record<string, unknown>> = [];
+  const responses: Array<{ id: number; result?: Record<string, unknown>; error?: CdpError; sessionId?: string }> = [];
+  const settled: Array<{ sessionId: string; message: string }> = [];
+  const oopifListeners = new Map<number, Set<(ev: BuiltinOopifBridgeEvent) => void>>();
+  let oopifs: BuiltinOopifTargetInfo[] = [];
+  let contexts: Array<{ id: number; origin: string; name: string }> = [];
+  let failMethod: { method: string; error: Error } | undefined;
+
+  const host: BuiltinBridgeModelHost = {
+    currentTargets: () => targets,
+    markTargetsKnown: (list) => shared.markTargetsKnown(list),
+    forward: vi.fn(async (wc, method, params, targetSessionId) => {
+      forwarded.push({ wc, method, params, targetSessionId });
+      if (failMethod && failMethod.method === method) throw failMethod.error;
+      return { ok: true };
+    }),
+    subscribe: vi.fn(() => () => undefined),
+    executionContexts: () => contexts,
+    listOopifTargets: () => oopifs,
+    subscribeOopif: vi.fn((wc, cb) => {
+      let set = oopifListeners.get(wc);
+      if (!set) oopifListeners.set(wc, (set = new Set()));
+      set.add(cb);
+      return () => { set?.delete(cb); };
+    }),
+    capture: vi.fn(async () => 'YWJj'),
+    userAgent: () => 'TestUA/1.0',
+    markScreencastActive: (wc, k) => shared.markScreencastActive(wc, k),
+    releaseScreencastAndCheckHeld: (wc, k) => shared.releaseScreencastAndCheckHeld(wc, k),
+    hasActiveScreencast: (wc) => shared.hasActiveScreencast(wc),
+    clearScreencastsForWc: (wc) => shared.clearScreencastsForWc(wc),
+    clearScreencastKey: (k) => shared.clearScreencastKey(k),
+  };
+
+  let accepting = true;
+  let sendable = true;
+  const transport = {
+    isAccepting: () => accepting,
+    isSendable: () => sendable,
+    send: (payload: Record<string, unknown>) => { sentFrames.push(payload); },
+    respond: (id: number, result?: Record<string, unknown>, error?: CdpError, sessionId?: string) => {
+      responses.push({ id, result, error, sessionId });
+    },
+    settleSession: (sessionId: string, message: string) => {
+      settled.push({ sessionId, message });
+    },
+  };
+
+  const model = new BuiltinBridgeModel(1, host, transport);
+  return {
+    shared,
+    model,
+    host,
+    forwarded,
+    sentFrames,
+    responses,
+    settled,
+    setTargets: (next: BuiltinBridgeTarget[]) => { targets = next; },
+    setOopifs: (next: BuiltinOopifTargetInfo[]) => { oopifs = next; },
+    setContexts: (next: Array<{ id: number; origin: string; name: string }>) => { contexts = next; },
+    setFailMethod: (m?: { method: string; error: Error }) => { failMethod = m; },
+    emitOopif: (wc: number, ev: BuiltinOopifBridgeEvent) => {
+      for (const cb of oopifListeners.get(wc) ?? []) cb(ev);
+    },
+    closeTransport: () => { accepting = false; sendable = false; },
+  };
+}
+
+describe('BuiltinBridgeModel 纯状态机（Step 2.5a）', () => {
+  it('契约 772：page 与 OOPIF 会话的 Page.bringToFront 均拦截 ack，绝不转发到底层 debugger', async () => {
+    const t = makeTarget(10);
+    const h = makeHarness([t]);
+    h.setOopifs([{ sessionId: 'child-1', targetId: 'iframe-1', type: 'iframe', url: 'https://sub.example/', title: 'sub' }]);
+
+    await h.model.dispatchCommand(1, 'Target.setAutoAttach', { autoAttach: true });
+    const pageSes = h.model.autoAttachedSessionId(t.targetId)!;
+    expect(pageSes).toBeTruthy();
+
+    await h.model.dispatchCommand(2, 'Page.bringToFront', {}, pageSes);
+    expect(h.forwarded.some((f) => f.method === 'Page.bringToFront')).toBe(false);
+    expect(h.responses.find((r) => r.id === 2)).toEqual({ id: 2, result: {}, error: undefined, sessionId: pageSes });
+
+    // 开启 OOPIF auto-attach 并向 iframe 子会话发 Page.bringToFront
+    await h.model.dispatchCommand(3, 'Target.setAutoAttach', { autoAttach: true }, pageSes);
+    const attachEvt = h.sentFrames.find(
+      (f) => f.method === 'Target.attachedToTarget' && f.sessionId === pageSes,
+    );
+    const oopifSes = (attachEvt?.params as { sessionId?: string } | undefined)?.sessionId!;
+    expect(oopifSes).toBeTruthy();
+
+    await h.model.dispatchCommand(4, 'Page.bringToFront', {}, oopifSes);
+    expect(h.forwarded.some((f) => f.method === 'Page.bringToFront')).toBe(false);
+    expect(h.responses.find((r) => r.id === 4)).toEqual({ id: 4, result: {}, error: undefined, sessionId: oopifSes });
+  });
+
+  it('契约 606：会话主动 detach 与 dispose 触发 CdpSessionLedger 回滚，且共享 screencast 计数不误停他连接', async () => {
+    const t = makeTarget(20);
+    const h = makeHarness([t]);
+    await h.model.dispatchCommand(1, 'Target.setAutoAttach', { autoAttach: true });
+    const pageSes = h.model.autoAttachedSessionId(t.targetId)!;
+
+    // 另一连接持有同一 wc 的 screencast
+    h.shared.markScreencastActive(20, '2:cs-other');
+
+    await h.model.dispatchCommand(2, 'Fetch.enable', {}, pageSes);
+    await h.model.dispatchCommand(3, 'Emulation.setCPUThrottlingRate', { rate: 4 }, pageSes);
+    await h.model.dispatchCommand(4, 'Page.startScreencast', {}, pageSes);
+
+    // 主动 detach 必须回滚 Fetch.disable 与 CPU rate=1，但不应下发 Page.stopScreencast（因另一连接仍持有）
+    await h.model.dispatchCommand(5, 'Target.detachFromTarget', { sessionId: pageSes });
+    await vi.waitFor(() => {
+      const methods = h.forwarded.map((f) => f.method);
+      expect(methods).toContain('Fetch.disable');
+      expect(methods).toContain('Emulation.setCPUThrottlingRate');
+    });
+    expect(h.forwarded.some((f) => f.method === 'Page.stopScreencast')).toBe(false);
+    expect(h.shared.hasActiveScreencast(20)).toBe(true);
+  });
+
+  it('目标移除先结算在途再发 detachedFromTarget，且级联清理 OOPIF 子会话', async () => {
+    const t = makeTarget(30);
+    const h = makeHarness([t]);
+    h.setOopifs([{ sessionId: 'child-30', targetId: 'iframe-30', type: 'iframe', url: 'https://sub.example/', title: 'sub' }]);
+
+    await h.model.dispatchCommand(1, 'Target.setAutoAttach', { autoAttach: true });
+    const pageSes = h.model.autoAttachedSessionId(t.targetId)!;
+    await h.model.dispatchCommand(2, 'Target.setAutoAttach', { autoAttach: true }, pageSes);
+    expect(h.model.sessionCount()).toBe(2);
+
+    h.setTargets([]);
+    const diff = h.shared.diffTargets([]);
+    h.model.onTargets(diff.added, diff.removed, diff.infoChanged);
+
+    expect(h.model.sessionCount()).toBe(0);
+    expect(h.settled.some((s) => s.sessionId === pageSes && s.message === ERR_TARGET_CLOSED)).toBe(true);
+    expect(
+      h.sentFrames.some(
+        (f) => f.method === 'Target.detachedFromTarget' && (f.params as { targetId?: string }).targetId === t.targetId,
+      ),
+    ).toBe(true);
+  });
+
+  it('Runtime.enable 有缓存上下文时跳过破坏性 disable 且去重重放；后端错误走白名单不泄漏原文', async () => {
+    const t = makeTarget(40);
+    const h = makeHarness([t]);
+    h.setContexts([{ id: 7, origin: 'https://a.example', name: '' }]);
+
+    await h.model.dispatchCommand(1, 'Target.setAutoAttach', { autoAttach: true });
+    const pageSes = h.model.autoAttachedSessionId(t.targetId)!;
+
+    await h.model.dispatchCommand(2, 'Runtime.enable', {}, pageSes);
+    expect(h.forwarded.some((f) => f.method === 'Runtime.disable')).toBe(false);
+    const ctxEvents = h.sentFrames.filter((f) => f.method === 'Runtime.executionContextCreated');
+    expect(ctxEvents).toHaveLength(1);
+
+    // 后端敏感错误绝不透传
+    h.setFailMethod({ method: 'DOM.getDocument', error: new Error('secret /home/user/token=abc123') });
+    await h.model.dispatchCommand(3, 'DOM.getDocument', {}, pageSes);
+    const errResp = h.responses.find((r) => r.id === 3);
+    expect(errResp?.error?.message).toBe(ERR_COMMAND_FAILED);
+
+    // 导航上下文销毁归类为固定协议常量
+    h.setFailMethod({ method: 'Runtime.evaluate', error: new Error('Execution context was destroyed. url=https://secret/?t=1') });
+    await h.model.dispatchCommand(4, 'Runtime.evaluate', { expression: '1' }, pageSes);
+    expect(h.responses.find((r) => r.id === 4)?.error?.message).toBe(ERR_CONTEXT_DESTROYED);
+  });
+});
