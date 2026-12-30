@@ -54,6 +54,7 @@ export interface ActionPreviewHost {
   isActionContextTainted?(
     sessionId: string,
     args: Record<string, unknown>,
+    toolName?: string,
   ): boolean;
 }
 
@@ -66,7 +67,7 @@ export async function buildActionPreview(
   sessionId: string,
   taintedOverride?: boolean,
 ): Promise<BrowserActionPreview> {
-  if (taintedOverride === true || host.isActionContextTainted?.(sessionId, args)) {
+  if (taintedOverride === true || host.isActionContextTainted?.(sessionId, args, def.name)) {
     return buildTaintedApprovalPreview(
       def,
       args,

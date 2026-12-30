@@ -354,8 +354,8 @@ export function resolvePageSecretContextId(
 }
 
 /** 预解析某次工具调用目标的 `SecretContextId`（优先显式 `page` / `args.pageId`，回落会话活动页；
- *  `new_page` 优先解析具名 `args.isolatedContext` 且不受伪造 `args.pageId` 干扰；
- *  `handle_dialog` 省略 `pageId` 时优先解析当前挂起弹窗实际目标页）。 */
+ *  仅 `new_page` 消费 `args.isolatedContext` 且不受伪造 `args.pageId` 干扰，其余工具一律忽略伪造 `isolatedContext`；
+ *  `handle_dialog` 省略 `pageId` 时优先解析当前挂起弹窗实际目标页，多弹窗时优先命中已 tainted 上下文）。 */
 export function resolveToolSecretContextId(
   host: BrowserHostLike,
   pages: ReadonlyMap<string, SessionBucket>,
@@ -364,6 +364,7 @@ export function resolveToolSecretContextId(
   args: Record<string, unknown>,
   resolvedPage?: Page,
   toolName?: string,
+  secretRegistry?: SecretContextRegistry,
 ): SecretContextId | undefined {
   const driver = resolvePageDriver(host);
   const bucket = pages.get(sessionId);
@@ -381,7 +382,7 @@ export function resolveToolSecretContextId(
     // 显式已解析页面以该页自身隔离归属为准（普通页返回 undefined，绝不回落至活动页的 tainted 上下文！）
     return resolvePageSecretContextId(bucket, resolvedPage, driver, sessionId);
   }
-  // `new_page` 不消费 `args.pageId`：先按具名 `isolatedContext` 推导规范上下文，且绝不允许附带伪造 `pageId` 绕过预检/审批脱敏。
+  // 仅 `new_page` 消费 `args.isolatedContext`：先按具名 `isolatedContext` 推导规范上下文，且绝不允许附带伪造 `pageId` 绕过预检/审批脱敏。
   if (toolName === "new_page") {
     if (namedIsolated) return resolveNamedIsolated(namedIsolated);
     if (args.isolatedContext === true) return undefined;
@@ -412,19 +413,22 @@ export function resolveToolSecretContextId(
       // 显式传入 pageId 但该页不属于本会话隔离上下文：绝不借用活动页污点身份
       return undefined;
     }
-    if (namedIsolated) return resolveNamedIsolated(namedIsolated);
-    // `handle_dialog` 省略 `pageId` 时以当前挂起弹窗实际目标页为准（与锁内路由同源），
-    // 防普通活动页 + 后台 tainted 页弹窗时审批卡未脱敏、未绑定 `rejectContext` 或跨页越权放行。
+    // `handle_dialog` 省略 `pageId` 时以当前挂起弹窗实际目标页为准（与锁内路由同源）；
+    // 多弹窗时优先命中已 tainted 上下文，防先登记的干净隔离页遮蔽 tainted 候选页导致审批卡或 DIALOG_AMBIGUOUS 泄漏。
     if (toolName === "handle_dialog" && bucket) {
       const liveDialogs = bucket.livePendingDialogs();
       if (liveDialogs.length === 1) {
         return resolvePageSecretContextId(bucket, liveDialogs[0]!.page, driver, sessionId);
       }
       if (liveDialogs.length > 1) {
+        let firstIsolated: SecretContextId | undefined;
         for (const d of liveDialogs) {
           const c = resolvePageSecretContextId(bucket, d.page, driver, sessionId);
-          if (c) return c;
+          if (!c) continue;
+          if (secretRegistry?.isContextTainted(c)) return c;
+          firstIsolated ??= c;
         }
+        if (firstIsolated) return firstIsolated;
       }
     }
   }
@@ -1399,6 +1403,7 @@ export async function buildApprovalPayloadWithTaintGuard(opts: {
     args,
     undefined,
     def.name,
+    secretRegistry,
   );
   const genBefore = secretRegistry?.taintedGeneration() ?? 0;
   const isSecretFill = def.name === "fill" && parseSecretLeaseRef(args.value).kind === "valid";
@@ -1426,6 +1431,7 @@ export async function buildApprovalPayloadWithTaintGuard(opts: {
       args,
       undefined,
       def.name,
+      secretRegistry,
     );
   const taintedAfter =
     Boolean(ctxAfter && secretRegistry?.isContextTainted(ctxAfter)) ||
@@ -1707,6 +1713,7 @@ export function evaluateInLockTaintTransition(opts: {
           args,
           resolvedPageForCtx,
           toolName,
+          secretRegistry,
         );
   const pageIdForErr = explicitPageId ?? (opts.targetPage ? opts.ledger.idOf(opts.targetPage) : undefined);
 

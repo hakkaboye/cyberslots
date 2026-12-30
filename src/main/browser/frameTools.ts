@@ -183,6 +183,7 @@ export async function resolveChainFrame(page: Page, chain: readonly string[]): P
 
 const FRAME_PROBE_COOLDOWN_MS = 10_000;
 const FRAME_PROBE_MAX_INFLIGHT = 4;
+const FRAME_PROBE_MAX_UNSETTLED = 8;
 
 interface PendingFrameProbeEntry {
   promise: Promise<boolean | { hit?: boolean; syntaxError?: boolean }>;
@@ -190,6 +191,7 @@ interface PendingFrameProbeEntry {
 }
 
 const pendingFrameProbes = new WeakMap<Frame, Map<string, PendingFrameProbeEntry>>();
+const unsettledFrameProbes = new WeakMap<Frame, number>();
 
 async function findMatchingFrame(
   frames: readonly Frame[],
@@ -198,10 +200,11 @@ async function findMatchingFrame(
 ): Promise<{ found: boolean; frame?: Frame; invalidCss?: boolean }> {
   const probeFrame = async (f: Frame): Promise<{ hit: boolean; invalidCss?: boolean }> => {
     try {
-      // 单飞去重 + 冷却失效 + 单帧并发上限：
+      // 单飞去重 + 冷却失效 + 真实未落定并发上限：
       // 1) 若某挂起子帧的同选择器求值仍在冷却窗内（10s），复用原 Promise 防轮询风暴叠压；
-      // 2) 若旧 Promise 永不 settle，过冷却窗后自动淘汰并允许恢复重试，绝不永久锁死子帧探测；
-      // 3) 单帧不同选择器活跃在途探测超过上限时快速退避，防挂起子帧被不同选择器无限叠压。
+      // 2) 若旧 Promise 永不 settle，过冷却窗后允许恢复重试，但同时受真实未落定总数上限（8）硬约束，
+      //    防止永久死锁子帧跨多轮冷却窗持续泄漏无界 CDP evaluate；
+      // 3) 单帧不同选择器活跃在途探测超过上限（4）时快速退避。
       let bySel = pendingFrameProbes.get(f);
       if (!bySel) {
         bySel = new Map();
@@ -215,7 +218,8 @@ async function findMatchingFrame(
       }
       let inflight = bySel.get(selector)?.promise;
       if (!inflight) {
-        if (bySel.size >= FRAME_PROBE_MAX_INFLIGHT) {
+        const unsettled = unsettledFrameProbes.get(f) ?? 0;
+        if (bySel.size >= FRAME_PROBE_MAX_INFLIGHT || unsettled >= FRAME_PROBE_MAX_UNSETTLED) {
           return { hit: false };
         }
         inflight = invokePageFn<boolean | { hit?: boolean; syntaxError?: boolean }>(
@@ -225,12 +229,16 @@ async function findMatchingFrame(
         );
         const tracked = inflight;
         bySel.set(selector, { promise: tracked, startedAt: now });
+        unsettledFrameProbes.set(f, unsettled + 1);
         const clearTracked = (): void => {
           const cur = pendingFrameProbes.get(f);
           if (cur?.get(selector)?.promise === tracked) {
             cur.delete(selector);
             if (cur.size === 0) pendingFrameProbes.delete(f);
           }
+          const nextUnsettled = (unsettledFrameProbes.get(f) ?? 1) - 1;
+          if (nextUnsettled <= 0) unsettledFrameProbes.delete(f);
+          else unsettledFrameProbes.set(f, nextUnsettled);
         };
         void tracked.then(clearTracked, clearTracked);
       }

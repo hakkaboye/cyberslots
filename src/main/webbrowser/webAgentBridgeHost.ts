@@ -197,7 +197,7 @@ export class WebAgentBridgeHost {
         tab.frozen ||
         !tab.view ||
         tab.view.webContents.isDestroyed() ||
-        isTargetExposed(this.env.captureFlags(tab))
+        isTargetExposedForBridge(tab, isTargetExposed(this.env.captureFlags(tab)))
       ) {
         return;
       }
@@ -229,7 +229,7 @@ export class WebAgentBridgeHost {
       tab.initPromise ||
       !tab.view ||
       tab.view.webContents.isDestroyed() ||
-      isTargetExposed(this.env.captureFlags(tab))
+      isTargetExposedForBridge(tab, isTargetExposed(this.env.captureFlags(tab)))
     ) {
       return;
     }
@@ -623,12 +623,12 @@ export class WebAgentBridgeHost {
     }
     const wc = tab.view?.webContents;
     if (!wc || wc.isDestroyed()) return null;
-    if (!isTargetExposed(this.env.captureFlags(tab))) {
+    if (!isTargetExposedForBridge(tab, isTargetExposed(this.env.captureFlags(tab)))) {
       await this.env.ensureDebugger(g, tab).catch(() => undefined);
       const deadline = Date.now() + 2_000;
-      while (!isTargetExposed(this.env.captureFlags(tab)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+      while (!isTargetExposedForBridge(tab, isTargetExposed(this.env.captureFlags(tab))) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
     }
-    if (!isTargetExposed(this.env.captureFlags(tab))) {
+    if (!isTargetExposedForBridge(tab, isTargetExposed(this.env.captureFlags(tab)))) {
       log.warn('web.view', 'agentEnsureActiveTab: main frame id unavailable', buildAgentTabLogFields(groupSessionId, sessionId, { tabId: tab.id }));
       return null;
     }

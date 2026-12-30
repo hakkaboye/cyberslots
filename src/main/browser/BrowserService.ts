@@ -3368,8 +3368,21 @@ export class BrowserService {
     this.broker.answer(requestId, optionId);
   }
 
-  private isActionContextTainted(sessionId: string, args: Record<string, unknown>): boolean {
-    const ctxId = resolveToolSecretContextId(this.host, this.pages, this.ledger, sessionId, args);
+  private isActionContextTainted(
+    sessionId: string,
+    args: Record<string, unknown>,
+    toolName?: string,
+  ): boolean {
+    const ctxId = resolveToolSecretContextId(
+      this.host,
+      this.pages,
+      this.ledger,
+      sessionId,
+      args,
+      undefined,
+      toolName,
+      this.secretRegistry,
+    );
     return Boolean(ctxId && this.secretRegistry?.isContextTainted(ctxId));
   }
 

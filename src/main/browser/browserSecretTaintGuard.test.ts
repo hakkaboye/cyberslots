@@ -993,10 +993,19 @@ describe("browserSecretTaintGuard (Wave 4 Step 4.1c)", () => {
 
       // A-P1-1: 活动页是普通页时，new_page({ isolatedContext: 'secret-e2e', initScript }) 必须仍解析为已 tainted 的 ctxId 并被策略拦截
       expect(
-        resolveToolSecretContextId(host, pages, ledger, "s1", {
-          isolatedContext: "secret-e2e",
-          initScript: "window.__PWN = 1",
-        }),
+        resolveToolSecretContextId(
+          host,
+          pages,
+          ledger,
+          "s1",
+          {
+            isolatedContext: "secret-e2e",
+            initScript: "window.__PWN = 1",
+          },
+          undefined,
+          "new_page",
+          registry,
+        ),
       ).toBe(ctxId);
       expect(evaluateTaintedToolPolicy("new_page", { isolatedContext: "secret-e2e" }).allowed).toBe(false);
 
@@ -1230,6 +1239,78 @@ describe("browserSecretTaintGuard (Wave 4 Step 4.1c)", () => {
         ledger,
       });
       expect(closeNormalResCtx).toEqual({ page: undefined, pageId: recNormal.id });
+
+      // 4. Round-4 回归（Kimi P1 + Antigravity P2）：
+      //    4a) 非 new_page 工具（如 handle_dialog / click / 未传 toolName）夹带伪造 isolatedContext:"clean" 不得遮蔽真实 tainted 上下文
+      expect(
+        resolveToolSecretContextId(
+          host,
+          pages,
+          ledger,
+          "s1",
+          { action: "accept", isolatedContext: "clean" },
+          undefined,
+          "handle_dialog",
+          registry,
+        ),
+      ).toBe(ctxId);
+      expect(
+        resolveToolSecretContextId(
+          host,
+          pages,
+          ledger,
+          "s1",
+          { selector: "#btn", isolatedContext: "clean" },
+          undefined,
+          "click",
+          registry,
+        ),
+      ).toBe(ctxId);
+      expect(
+        resolveToolSecretContextId(
+          host,
+          pages,
+          ledger,
+          "s1",
+          { selector: "#btn", isolatedContext: "clean" },
+          undefined,
+          undefined,
+          registry,
+        ),
+      ).toBe(ctxId);
+
+      //    4b) 多挂起弹窗时，即使干净隔离页 A 先于 tainted 页 B 登记，resolveToolSecretContextId 仍优先返回已 tainted 的 B 上下文
+      const multiBucket = createSessionBucket();
+      const multiLedger = newPageLedger();
+      const cleanIsoPage = makeFakePage("https://clean-iso.example/");
+      const taintedDialogPage = makeFakePage("https://secret.example/modal");
+      const recCleanIso = multiLedger.bind(cleanIsoPage, { origin: "builtin", owner: "s1", ownsPage: true });
+      const recTaintedDlg = multiLedger.bind(taintedDialogPage, { origin: "builtin", owner: "s1", ownsPage: true });
+      multiBucket.setActivePage(cleanIsoPage, recCleanIso.id);
+      multiBucket.ensurePageSession(cleanIsoPage).secretContextId = formatBuiltinSecretContextId("iso-agent-n:s1:clean-iso");
+      multiBucket.ensurePageSession(taintedDialogPage).secretContextId = ctxId;
+      multiBucket.registerPendingDialog(
+        cleanIsoPage,
+        { accept: vi.fn(), dismiss: vi.fn(), message: () => "clean?", type: () => "alert" } as never,
+        { pageId: recCleanIso.id },
+      );
+      multiBucket.registerPendingDialog(
+        taintedDialogPage,
+        { accept: vi.fn(), dismiss: vi.fn(), message: () => "secret?", type: () => "confirm" } as never,
+        { pageId: recTaintedDlg.id },
+      );
+      expect(
+        resolveToolSecretContextId(
+          host,
+          new Map([["s1", multiBucket]]),
+          multiLedger,
+          "s1",
+          { action: "accept" },
+          undefined,
+          "handle_dialog",
+          registry,
+        ),
+      ).toBe(ctxId);
     });
   });
 });

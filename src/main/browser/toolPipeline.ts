@@ -741,6 +741,7 @@ export class ToolPipeline {
       args,
       undefined,
       def.name,
+      h.secretRegistry,
     );
     let taintedCall = isSecretFillCall || Boolean(secretCtxId && h.secretRegistry?.isContextTainted(secretCtxId));
     const syncTaintToExecution = (): void => {
@@ -861,6 +862,7 @@ export class ToolPipeline {
         args,
         execution.explicitTarget?.page,
         def.name,
+        h.secretRegistry,
       );
       taintedCall =
         isSecretFillCall || Boolean(secretCtxId && h.secretRegistry?.isContextTainted(secretCtxId));
@@ -878,6 +880,7 @@ export class ToolPipeline {
             args,
             secretTargetPage,
             def.name,
+            h.secretRegistry,
           ) ??
           secretCtxId;
         if (writerCtxId && h.sessionGate.acquireSecretContextWrite) {

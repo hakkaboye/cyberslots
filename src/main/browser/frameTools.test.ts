@@ -464,6 +464,21 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
       const p5 = await probeFrameForSelector(mainPage as unknown as Page, "#s5");
       expect(p5).toEqual({ frame: undefined, leafSelector: "#s5" });
       expect(childEval).toHaveBeenCalledTimes(4);
+
+      // Round-4 Kimi-P2: 跨多轮 10s 冷却窗的永不 settle 探测，真实未落定总数达到上限 8 后硬截断不再无限泄漏
+      const eternalEval = vi.fn(() => new Promise<{ hit: boolean }>(() => {}));
+      const eternalFrame = {
+        url: () => "https://eternally-wedged.example/child",
+        evaluate: eternalEval,
+      } as unknown as Frame;
+      mainPage.frames = () => [mainPage as unknown as Frame, eternalFrame];
+      for (let i = 0; i < 10; i++) {
+        const p = probeFrameForSelector(mainPage as unknown as Page, "#eternal");
+        await vi.advanceTimersByTimeAsync(2_000);
+        await p;
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
+      expect(eternalEval).toHaveBeenCalledTimes(8);
     } finally {
       vi.useRealTimers();
     }
