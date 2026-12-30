@@ -147,18 +147,25 @@ export default function AppUpdateDialog(): JSX.Element | null {
         </IconButton>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain scroll-quiet">
-        {notes ? (
-          <section>
-            <div className="mb-1.5 text-[11px] text-ink-faint">{t('appUpdateReleaseNotes')}</div>
-            <div className="rounded-xl border border-line bg-bg-panel px-3 py-2.5">
-              <MdRender text={notes} className="md-body text-[12.5px]" a={ReleaseLink} img={ReleaseImage} />
-            </div>
-          </section>
-        ) : (
-          <p className="text-[11.5px] leading-5 text-ink-soft">{t('appUpdateNoNotes')}</p>
-        )}
+      {/* 变更说明区占剩余高度并内部滚动；下载区与平台指引固定在底栏上方（展开「其他下载」或矮窗时限高内滚，避免顶出底栏）。 */}
+      {notes ? (
+        <section className="flex min-h-0 flex-1 flex-col">
+          <div className="mb-1.5 shrink-0 text-[11px] text-ink-faint">{t('appUpdateReleaseNotes')}</div>
+          <div
+            data-app-update-notes
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain scroll-quiet rounded-xl border border-line bg-bg-panel px-3 py-2.5"
+          >
+            <MdRender text={notes} className="md-body text-[12.5px]" a={ReleaseLink} img={ReleaseImage} />
+          </div>
+        </section>
+      ) : (
+        <p className="shrink-0 text-[11.5px] leading-5 text-ink-soft">{t('appUpdateNoNotes')}</p>
+      )}
 
+      <div
+        data-app-update-downloads
+        className="mt-3 max-h-[45vh] shrink-0 space-y-3 overflow-y-auto overscroll-contain scroll-quiet"
+      >
         <section>
           <div className="mb-1.5 flex items-center justify-between gap-2">
             <span className="text-[11px] text-ink-faint">{t('appUpdateDownloads')}</span>

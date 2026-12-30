@@ -258,6 +258,41 @@ describe('AppUpdateDialog', () => {
     expect(d.textContent).toContain('重新开启');
   });
 
+  it('布局分区：变更说明区独立内部滚动，下载与安装指引固定在底栏上方且不随说明滚走', () => {
+    setState({ host: { platform: 'win32', arch: 'x64', translated: false } });
+    const d = dialog()!;
+    const notesBox = d.querySelector<HTMLElement>('[data-app-update-notes]')!;
+    const downloadsBox = d.querySelector<HTMLElement>('[data-app-update-downloads]')!;
+    const footer = d.querySelector<HTMLElement>('[data-app-update-later]')!.parentElement!;
+
+    expect(notesBox).not.toBeNull();
+    expect(downloadsBox).not.toBeNull();
+    expect(notesBox.contains(downloadsBox)).toBe(false);
+    expect(downloadsBox.contains(notesBox)).toBe(false);
+    expect(notesBox.querySelector('.md-body')).not.toBeNull();
+    expect(notesBox.className).toContain('min-h-0');
+    expect(notesBox.className).toContain('flex-1');
+    expect(notesBox.className).toContain('overflow-y-auto');
+    expect(notesBox.className).toContain('overscroll-contain');
+    expect(notesBox.className).toContain('scroll-quiet');
+
+    expect(downloadsBox.parentElement).toBe(d);
+    expect(downloadsBox.nextElementSibling).toBe(footer);
+    expect(downloadsBox.className).toContain('shrink-0');
+    expect(downloadsBox.className).toContain('max-h-[45vh]');
+    expect(downloadsBox.className).toContain('overflow-y-auto');
+    expect(downloadsBox.querySelector('[data-app-update-recommended]')).not.toBeNull();
+    expect(downloadsBox.querySelector('details')).not.toBeNull();
+    expect(downloadsBox.textContent).toContain('未知发布者');
+
+    // 无更新说明时不再渲染空白滚动框，下载区仍固定在底栏上方
+    setState({ degraded: true, release: { ...makeState().release!, body: '', assets: [] } });
+    expect(dialog()!.querySelector('[data-app-update-notes]')).toBeNull();
+    expect(dialog()!.querySelector('[data-app-update-downloads]')!.nextElementSibling).toBe(
+      dialog()!.querySelector('[data-app-update-later]')!.parentElement,
+    );
+  });
+
   it('降级快照（无说明、无资产）：如实提示并只给 GitHub 入口', () => {
     setState({ degraded: true, release: { ...makeState().release!, body: '', assets: [] } });
     const d = dialog()!;
